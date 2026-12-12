@@ -5,15 +5,14 @@
 //! takes its place. It goes through GPUI's input handler, so it receives text the same way the
 //! editor does, IME compositions included.
 
-use std::{any::Any, ops::Range, rc::Rc, sync::Arc};
+use std::{any::Any, ops::Range, sync::Arc};
 
 use gpui::{
-    Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    KeyBindingContextPredicate, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    rems, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ShapedLine, SharedString, Style, Subscription, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, rems, size,
 };
 use theme::ActiveTheme;
 use ui_input::{ErasedEditor, ErasedEditorEvent};
@@ -54,35 +53,24 @@ const MASK: char = '•';
 
 /// Binds the field's keys and makes it the editor of `ui_input` fields.
 pub fn init(cx: &mut App) {
-    let context = KeyBindingContextPredicate::parse(KEY_CONTEXT)
-        .map(Rc::new)
-        .inspect_err(|error| log::error!("invalid key context {KEY_CONTEXT}: {error:#}"))
-        .ok();
-    let bindings: [(&str, Box<dyn Action>); 12] = [
-        ("backspace", Box::new(Backspace)),
-        ("delete", Box::new(Delete)),
-        ("left", Box::new(Left)),
-        ("right", Box::new(Right)),
-        ("shift-left", Box::new(SelectLeft)),
-        ("shift-right", Box::new(SelectRight)),
-        ("home", Box::new(Home)),
-        ("end", Box::new(End)),
-        ("secondary-a", Box::new(SelectAll)),
-        ("secondary-v", Box::new(Paste)),
-        ("secondary-x", Box::new(Cut)),
-        ("secondary-c", Box::new(Copy)),
-    ];
-    // `load`, unlike `KeyBinding::new`, resolves `secondary` to cmd or ctrl for the host's OS,
-    // which the browser reports.
-    let bindings = bindings
-        .into_iter()
-        .filter_map(|(keystrokes, action)| {
-            KeyBinding::load(keystrokes, action, context.clone(), false, None, cx)
-                .inspect_err(|error| log::error!("invalid key binding {keystrokes}: {error}"))
-                .ok()
-        })
-        .collect::<Vec<_>>();
-    cx.bind_keys(bindings);
+    let context = Some(KEY_CONTEXT);
+    crate::bind_keys(
+        vec![
+            ("backspace", Box::new(Backspace), context),
+            ("delete", Box::new(Delete), context),
+            ("left", Box::new(Left), context),
+            ("right", Box::new(Right), context),
+            ("shift-left", Box::new(SelectLeft), context),
+            ("shift-right", Box::new(SelectRight), context),
+            ("home", Box::new(Home), context),
+            ("end", Box::new(End), context),
+            ("secondary-a", Box::new(SelectAll), context),
+            ("secondary-v", Box::new(Paste), context),
+            ("secondary-x", Box::new(Cut), context),
+            ("secondary-c", Box::new(Copy), context),
+        ],
+        cx,
+    );
 
     let factory = |window: &mut Window, cx: &mut App| -> Arc<dyn ErasedEditor> {
         Arc::new(ErasedTextField(cx.new(|cx| TextField::new(window, cx))))

@@ -23666,10 +23666,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "component",
  "gpui",
  "gpui_platform",
  "gpui_platform_web",
  "log",
+ "menu",
  "theme",
  "ui",
  "ui_input",
