@@ -4,7 +4,7 @@ use std::{net::TcpListener, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context as _, Result};
 use remote::web_transport::{
-    self, InvalidToken, MAX_ENVELOPE_LEN, OriginNotAllowed, SessionCloseReason,
+    self, InvalidToken, MAX_ENVELOPE_LEN, OriginNotAllowed, SessionCloseReason, StreamResetReason,
     WebTransportConnectionOptions, read_envelope, write_envelope,
 };
 use rpc::proto::{self, Envelope, EnvelopedMessage as _};
@@ -477,6 +477,78 @@ async fn oversized_messages_close_the_session() -> Result<()> {
         .await?;
     assert_eq!(
         session.close_reason().await,
+        Some(SessionCloseReason::ProtocolError)
+    );
+    Ok(())
+}
+
+/// Opens a stream that starts with `type_byte`, and returns how the server reset it.
+async fn reset_reason_of_stream(
+    connection: &wtransport::Connection,
+    type_byte: u8,
+) -> Result<Option<StreamResetReason>> {
+    let (mut send, mut recv) = connection.open_bi().await?.await?;
+    send.write_all(&[type_byte]).await?;
+    let mut buffer = [0; 16];
+    match tokio::time::timeout(TIMEOUT, recv.read(&mut buffer))
+        .await
+        .context("timed out waiting for the stream to be reset")?
+    {
+        Err(wtransport::error::StreamReadError::Reset(code)) => {
+            Ok(StreamResetReason::from_code(code))
+        }
+        result => anyhow::bail!("the stream was not reset: {result:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_of_unknown_types_are_refused() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = server.open("it-stream-types", false).await?;
+    session
+        .send(proto::RemoteStarted {}.into_envelope(0, None, None))
+        .await?;
+    session.receive_ack(0).await?;
+
+    for type_byte in [0x00, 0x03, 0xff] {
+        assert_eq!(
+            reset_reason_of_stream(&session.connection, type_byte).await?,
+            Some(StreamResetReason::UnknownType),
+            "type {type_byte:#04x}"
+        );
+    }
+    assert_eq!(
+        reset_reason_of_stream(&session.connection, 0x01).await?,
+        Some(StreamResetReason::UnexpectedControl),
+        "a session has a single control stream"
+    );
+
+    // The control stream keeps working.
+    session
+        .send(proto::Ping {}.into_envelope(1, None, None))
+        .await?;
+    session.receive_ack(1).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_start_with_a_control_stream() -> Result<()> {
+    let server = TestServer::start().await?;
+    let ticket = server.ticket().await?;
+    let (connection, mut send, _recv) = web_transport::open_session_with_query(
+        &server.options,
+        Some(&server.origin),
+        &[
+            ("ticket", ticket.as_str()),
+            ("session", "it-untyped"),
+            ("reconnect", "0"),
+        ],
+    )
+    .await?;
+    send.write_all(&[0x02]).await?;
+    let error = tokio::time::timeout(TIMEOUT, connection.closed()).await?;
+    assert_eq!(
+        SessionCloseReason::from_connection_error(&error),
         Some(SessionCloseReason::ProtocolError)
     );
     Ok(())

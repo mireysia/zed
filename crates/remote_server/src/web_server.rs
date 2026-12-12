@@ -1,10 +1,11 @@
 //! `zed-web-server serve`: exposes a workspace to Zed over WebTransport (HTTP/3 over QUIC).
 //!
-//! Each WebTransport session is relayed to a `proxy` subprocess, exactly like `docker exec`
-//! or `ssh` do for the other transports. The proxy starts (or reattaches to) the project server
-//! of the session's identifier, so reconnection, buffering and replay of messages keep working
-//! as they do over SSH. Only one session is active at a time: a new one takes over the
-//! previous one.
+//! The control stream of each WebTransport session is relayed to a `proxy` subprocess, exactly
+//! like `docker exec` or `ssh` do for the other transports. The proxy starts (or reattaches to)
+//! the project server of the session's identifier, so reconnection, buffering and replay of
+//! messages keep working as they do over SSH. Each process stream of the session is relayed, as
+//! is, to the process socket of that same project server. Only one session is active at a time:
+//! a new one takes over the previous one.
 //!
 //! The proxy and everything it starts, terminals included, run as the same user as `serve`.
 //! They inherit none of its configuration: `serve` only knows the hash of the access token,
@@ -42,9 +43,11 @@ use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use remote::{
     json_log::LogRecord,
+    process_stream::{StreamType, read_stream_type},
     web_transport::{
-        self, SESSION_PATH, SessionCloseReason, TICKET_LIFETIME, TICKET_PATH, TicketResponse,
-        WebTransportConnectionOptions, read_envelope, read_frame_len, write_envelope,
+        self, SESSION_PATH, SessionCloseReason, StreamResetReason, TICKET_LIFETIME, TICKET_PATH,
+        TicketResponse, WebTransportConnectionOptions, read_envelope, read_frame_len,
+        write_envelope,
     },
 };
 use rpc::proto::{self, EnvelopedMessage as _, REMOTE_SERVER_PROJECT_ID};
@@ -52,7 +55,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     net::TcpListener,
-    sync::oneshot,
+    sync::{Semaphore, oneshot},
+    task::JoinSet,
 };
 use url::Url;
 use wtransport::{Endpoint, Identity, ServerConfig, VarInt, endpoint::IncomingSession};
@@ -61,6 +65,15 @@ use wtransport::{Endpoint, Identity, ServerConfig, VarInt, endpoint::IncomingSes
 pub(crate) const IDLE_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_IDLE_TIMEOUT_SECS";
 
 const ACCEPT_CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_TYPE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Each process stream holds a socket to the project server.
+const MAX_PROCESS_STREAMS_PER_SESSION: usize = 64;
+const PROCESS_STREAM_BUFFER_SIZE: usize = 64 * 1024;
+/// QUIC sends the streams of higher priority first. The control stream goes before terminals:
+/// with its flow control, a flooded terminal has enough data in flight to fill the link, and
+/// would starve the RPC otherwise. Keystroke echoes are small and get through anyway.
+const CONTROL_STREAM_PRIORITY: i32 = 2;
+const PROCESS_STREAM_PRIORITY: i32 = 1;
 const PROXY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_DURATION: Duration = Duration::from_secs(30);
 const TICKET_RATE_WINDOW: Duration = Duration::from_secs(10);
@@ -876,8 +889,9 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
     Ok(())
 }
 
-/// Relays the control stream to a `proxy` subprocess. Returns how the server should close the
-/// session, or `None` when the client is already gone.
+/// Relays the control stream to a `proxy` subprocess, and the process streams to the process
+/// socket of the project server. Returns how the server should close the session, or `None` when
+/// the client is already gone.
 async fn relay_session(
     state: &ServerState,
     connection: &wtransport::Connection,
@@ -885,10 +899,18 @@ async fn relay_session(
     reconnect: bool,
     take_over: oneshot::Receiver<()>,
 ) -> Result<Option<SessionCloseReason>> {
-    let (mut send, mut recv) =
-        tokio::time::timeout(ACCEPT_CONTROL_STREAM_TIMEOUT, connection.accept_bi())
-            .await
-            .context("the client did not open the control stream")??;
+    let (mut send, mut recv) = tokio::time::timeout(ACCEPT_CONTROL_STREAM_TIMEOUT, async {
+        let (send, mut recv) = connection.accept_bi().await?;
+        let stream_type = read_stream_type(&mut recv).await?;
+        anyhow::ensure!(
+            stream_type == Ok(StreamType::Control),
+            "the first stream is not a control stream: type {stream_type:?}"
+        );
+        anyhow::Ok((send, recv))
+    })
+    .await
+    .context("the client did not open the control stream")??;
+    send.set_priority(CONTROL_STREAM_PRIORITY);
 
     let mut command = tokio::process::Command::new(
         std::env::current_exe().context("locating the server binary")?,
@@ -938,12 +960,14 @@ async fn relay_session(
         anyhow::Ok(())
     };
 
+    let process_socket = crate::process_socket_path(identifier);
     let outcome = tokio::select! {
         _ = take_over => return Ok(Some(SessionCloseReason::TakenOver)),
         error = connection.closed() => {
             log::debug!("connection closed: {error}");
             return Ok(None);
         }
+        () = accept_process_streams(connection, &process_socket) => return Ok(None),
         result = client_to_proxy => match result {
             Ok(()) => return Ok(None),
             Err(error) => return Err(error.context("reading from the client")),
@@ -960,6 +984,115 @@ async fn relay_session(
     let code = status.code().unwrap_or(1);
     log::info!("proxy for {identifier:?} exited with {status}");
     Ok(Some(SessionCloseReason::ProxyExited(code)))
+}
+
+/// Relays every further stream of the session until the connection closes. The relays stop when
+/// the returned future is dropped, with the session.
+async fn accept_process_streams(connection: &wtransport::Connection, process_socket: &Path) {
+    let permits = Arc::new(Semaphore::new(MAX_PROCESS_STREAMS_PER_SESSION));
+    let mut relays = JoinSet::new();
+    loop {
+        tokio::select! {
+            stream = connection.accept_bi() => match stream {
+                Ok((send, recv)) => {
+                    relays.spawn(relay_process_stream(
+                        send,
+                        recv,
+                        process_socket.to_path_buf(),
+                        permits.clone(),
+                    ));
+                }
+                Err(error) => {
+                    log::debug!("no more streams: {error}");
+                    return;
+                }
+            },
+            Some(result) = relays.join_next() => {
+                if let Err(error) = result {
+                    log::error!("a process stream relay failed: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Copies a process stream to the process socket and back, without reading its frames: the
+/// protocol belongs to the project server.
+async fn relay_process_stream(
+    send: wtransport::SendStream,
+    mut recv: wtransport::RecvStream,
+    process_socket: PathBuf,
+    permits: Arc<Semaphore>,
+) {
+    let stream_type =
+        match tokio::time::timeout(STREAM_TYPE_TIMEOUT, read_stream_type(&mut recv)).await {
+            Ok(Ok(stream_type)) => stream_type,
+            Ok(Err(error)) => {
+                log::debug!("a stream ended before its type: {error:#}");
+                return;
+            }
+            Err(_) => {
+                log::warn!("refused a stream that sent no type");
+                return refuse_stream(send, recv, StreamResetReason::UnknownType);
+            }
+        };
+    match stream_type {
+        Ok(StreamType::Process) => {}
+        Ok(StreamType::Control) => {
+            log::warn!("refused a second control stream");
+            return refuse_stream(send, recv, StreamResetReason::UnexpectedControl);
+        }
+        Err(byte) => {
+            log::warn!("refused a stream of unknown type {byte:#04x}");
+            return refuse_stream(send, recv, StreamResetReason::UnknownType);
+        }
+    }
+    let Ok(_permit) = permits.try_acquire_owned() else {
+        log::warn!(
+            "refused a process stream: the session already has \
+             {MAX_PROCESS_STREAMS_PER_SESSION} of them"
+        );
+        return refuse_stream(send, recv, StreamResetReason::TooManyStreams);
+    };
+    send.set_priority(PROCESS_STREAM_PRIORITY);
+
+    #[cfg(unix)]
+    {
+        let mut socket = match tokio::net::UnixStream::connect(&process_socket).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                log::warn!("refused a process stream: connecting to {process_socket:?}: {error}");
+                return refuse_stream(send, recv, StreamResetReason::ProcessServerUnavailable);
+            }
+        };
+        let mut stream = wtransport::stream::BiStream::join((send, recv));
+        if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
+            &mut stream,
+            &mut socket,
+            PROCESS_STREAM_BUFFER_SIZE,
+            PROCESS_STREAM_BUFFER_SIZE,
+        )
+        .await
+        {
+            log::debug!("process stream relay ended: {error}");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        log::warn!(
+            "refused a process stream: terminals need a Unix server, not {process_socket:?}"
+        );
+        refuse_stream(send, recv, StreamResetReason::ProcessServerUnavailable);
+    }
+}
+
+fn refuse_stream(
+    mut send: wtransport::SendStream,
+    recv: wtransport::RecvStream,
+    reason: StreamResetReason,
+) {
+    send.reset(reason.to_code()).ok();
+    recv.stop(reason.to_code());
 }
 
 /// Echoes the first bidirectional stream for a while, so that clients can check that UDP gets

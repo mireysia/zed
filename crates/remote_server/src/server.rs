@@ -80,6 +80,9 @@ pub enum Commands {
         stdout_socket: PathBuf,
         #[arg(long)]
         stderr_socket: PathBuf,
+        /// Socket accepting the streams of terminals, relayed by `serve`.
+        #[arg(long)]
+        process_socket: PathBuf,
     },
     Proxy {
         #[arg(long)]
@@ -113,12 +116,14 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             stdin_socket,
             stdout_socket,
             stderr_socket,
+            process_socket,
         } => execute_run(
             log_file,
             pid_file,
             stdin_socket,
             stdout_socket,
             stderr_socket,
+            process_socket,
         ),
         Commands::Proxy {
             identifier,
@@ -708,6 +713,7 @@ pub fn execute_run(
     stdin_socket: PathBuf,
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
+    process_socket: PathBuf,
 ) -> Result<()> {
     init_paths()?;
 
@@ -744,13 +750,14 @@ pub fn execute_run(
     };
     let log_rx = init_logging_server(&log_file)?;
     log::info!(
-        "starting up with PID {}:\npid_file: {:?}, log_file: {:?}, stdin_socket: {:?}, stdout_socket: {:?}, stderr_socket: {:?}",
+        "starting up with PID {}:\npid_file: {:?}, log_file: {:?}, stdin_socket: {:?}, stdout_socket: {:?}, stderr_socket: {:?}, process_socket: {:?}",
         pid,
         pid_file,
         log_file,
         stdin_socket,
         stdout_socket,
-        stderr_socket
+        stderr_socket,
+        process_socket
     );
 
     write_pid_file(&pid_file, pid)
@@ -909,6 +916,14 @@ struct ServerPaths {
     stdin_socket: PathBuf,
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
+    process_socket: PathBuf,
+}
+
+/// The socket of the project server `identifier` that accepts the streams of terminals.
+pub(crate) fn process_socket_path(identifier: &str) -> PathBuf {
+    paths::remote_server_state_dir()
+        .join(identifier)
+        .join("process.sock")
 }
 
 impl ServerPaths {
@@ -930,6 +945,7 @@ impl ServerPaths {
         let stdin_socket = server_dir.join("stdin.sock");
         let stdout_socket = server_dir.join("stdout.sock");
         let stderr_socket = server_dir.join("stderr.sock");
+        let process_socket = process_socket_path(identifier);
         let log_file = logs_dir().join(format!("server-{}.log", identifier));
 
         Ok(Self {
@@ -937,6 +953,7 @@ impl ServerPaths {
             stdin_socket,
             stdout_socket,
             stderr_socket,
+            process_socket,
             log_file,
         })
     }
@@ -1148,6 +1165,7 @@ fn kill_running_server(pid: u32, paths: &ServerPaths) -> Result<(), ExecuteProxy
         &paths.stdin_socket,
         &paths.stdout_socket,
         &paths.stderr_socket,
+        &paths.process_socket,
     ] {
         log::debug!("cleaning up file {:?} before starting new server", file);
         std::fs::remove_file(file).ok();
@@ -1166,6 +1184,9 @@ pub enum SpawnServerError {
 
     #[error("failed to remove stderr socket")]
     RemoveStderrSocket(#[source] std::io::Error),
+
+    #[error("failed to remove process socket")]
+    RemoveProcessSocket(#[source] std::io::Error),
 
     #[error("failed to get current_exe")]
     CurrentExe(#[source] std::io::Error),
@@ -1187,6 +1208,10 @@ async fn spawn_server(paths: &ServerPaths) -> Result<(), SpawnServerError> {
     }
     if paths.stderr_socket.exists() {
         std::fs::remove_file(&paths.stderr_socket).map_err(SpawnServerError::RemoveStderrSocket)?;
+    }
+    if paths.process_socket.exists() {
+        std::fs::remove_file(&paths.process_socket)
+            .map_err(SpawnServerError::RemoveProcessSocket)?;
     }
 
     let binary_name = std::env::current_exe().map_err(SpawnServerError::CurrentExe)?;
@@ -1244,6 +1269,8 @@ fn spawn_server_windows(binary_name: &Path, paths: &ServerPaths) -> Result<(), S
         .arg(&paths.stdout_socket)
         .arg("--stderr-socket")
         .arg(&paths.stderr_socket)
+        .arg("--process-socket")
+        .arg(&paths.process_socket)
         .creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .map_err(SpawnServerError::ProcessStatus)?;
@@ -1267,7 +1294,9 @@ fn spawn_server_normal(binary_name: &Path, paths: &ServerPaths) -> Result<(), Sp
         .arg("--stdout-socket")
         .arg(&paths.stdout_socket)
         .arg("--stderr-socket")
-        .arg(&paths.stderr_socket);
+        .arg(&paths.stderr_socket)
+        .arg("--process-socket")
+        .arg(&paths.process_socket);
 
     server_process
         .spawn()

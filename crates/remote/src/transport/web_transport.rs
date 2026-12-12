@@ -1,9 +1,11 @@
 //! Connection to a `zed-web-server serve` endpoint over WebTransport (HTTP/3 over QUIC).
 //!
 //! The client first exchanges its access token for a short-lived, single-use ticket with
-//! `POST /zed/ticket`, then opens a WebTransport session on `/zed/session`. The first
-//! bidirectional stream carries the regular remote protocol (`u32` little-endian length
-//! followed by a protobuf `Envelope`), unchanged from the SSH, WSL and Docker transports.
+//! `POST /zed/ticket`, then opens a WebTransport session on `/zed/session`. Its first
+//! bidirectional stream, the control stream, carries the regular remote protocol (`u32`
+//! little-endian length followed by a protobuf `Envelope`), unchanged from the SSH, WSL and
+//! Docker transports. Each terminal then gets a stream of its own, see
+//! [`crate::process_stream`].
 //!
 //! The server only answers requests carrying an allowed `Origin`, and a ticket only opens a
 //! session from the origin it was issued to. Zed presents the origin of the server's own web
@@ -47,6 +49,7 @@ use wtransport::{
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
     RemotePlatform,
+    process_stream::{StreamType, write_stream_type},
     protocol::{MESSAGE_LEN_SIZE, MessageLen},
     proxy::ProxyLaunchError,
     remote_client::{CommandTemplate, Interactive},
@@ -68,6 +71,11 @@ const CLOSE_CODE_PROXY_EXITED: u32 = 0x5a_0000;
 const CLOSE_CODE_TAKEN_OVER: u32 = 0x5a_1000;
 const CLOSE_CODE_SERVER_SHUTDOWN: u32 = 0x5a_2000;
 const CLOSE_CODE_PROTOCOL_ERROR: u32 = 0x5a_3000;
+
+const STREAM_CODE_UNKNOWN_TYPE: u32 = 0x5a_01;
+const STREAM_CODE_UNEXPECTED_CONTROL: u32 = 0x5a_02;
+const STREAM_CODE_TOO_MANY_STREAMS: u32 = 0x5a_03;
+const STREAM_CODE_PROCESS_SERVER_UNAVAILABLE: u32 = 0x5a_04;
 
 /// Why the server closed a session, carried in the QUIC application close code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +116,40 @@ impl SessionCloseReason {
     pub fn from_connection_error(error: &ConnectionError) -> Option<Self> {
         match error {
             ConnectionError::ApplicationClosed(close) => Self::from_code(close.code()),
+            _ => None,
+        }
+    }
+}
+
+/// Why the server reset a stream, carried in its error code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamResetReason {
+    /// The stream started with an unknown type byte, or none.
+    UnknownType,
+    /// A control stream after the first stream of the session.
+    UnexpectedControl,
+    /// The session already has as many process streams as the server allows.
+    TooManyStreams,
+    /// The project server of the session does not accept process streams.
+    ProcessServerUnavailable,
+}
+
+impl StreamResetReason {
+    pub fn to_code(self) -> VarInt {
+        VarInt::from_u32(match self {
+            Self::UnknownType => STREAM_CODE_UNKNOWN_TYPE,
+            Self::UnexpectedControl => STREAM_CODE_UNEXPECTED_CONTROL,
+            Self::TooManyStreams => STREAM_CODE_TOO_MANY_STREAMS,
+            Self::ProcessServerUnavailable => STREAM_CODE_PROCESS_SERVER_UNAVAILABLE,
+        })
+    }
+
+    pub fn from_code(code: VarInt) -> Option<Self> {
+        match u32::try_from(code.into_inner()).ok()? {
+            STREAM_CODE_UNKNOWN_TYPE => Some(Self::UnknownType),
+            STREAM_CODE_UNEXPECTED_CONTROL => Some(Self::UnexpectedControl),
+            STREAM_CODE_TOO_MANY_STREAMS => Some(Self::TooManyStreams),
+            STREAM_CODE_PROCESS_SERVER_UNAVAILABLE => Some(Self::ProcessServerUnavailable),
             _ => None,
         }
     }
@@ -314,7 +356,7 @@ pub async fn open_session(
     wtransport::SendStream,
     wtransport::RecvStream,
 )> {
-    open_session_with_query(
+    let (connection, mut send, recv) = open_session_with_query(
         options,
         origin,
         &[
@@ -323,11 +365,31 @@ pub async fn open_session(
             ("reconnect", if reconnect { "1" } else { "0" }),
         ],
     )
-    .await
+    .await?;
+    write_stream_type(&mut send, StreamType::Control)
+        .await
+        .context("opening the control stream")?;
+    Ok((connection, send, recv))
 }
 
-/// Opens a session with the given query parameters and its first bidirectional stream. Must
-/// run on a Tokio runtime.
+/// Opens the stream of one terminal on a project session.
+pub async fn open_process_stream(
+    connection: &wtransport::Connection,
+) -> Result<(wtransport::SendStream, wtransport::RecvStream)> {
+    let (mut send, recv) = connection
+        .open_bi()
+        .await
+        .context("opening a process stream")?
+        .await
+        .context("opening a process stream")?;
+    write_stream_type(&mut send, StreamType::Process)
+        .await
+        .context("opening a process stream")?;
+    Ok((send, recv))
+}
+
+/// Opens a session with the given query parameters and its first bidirectional stream, without
+/// writing its type. Must run on a Tokio runtime.
 pub async fn open_session_with_query(
     options: &WebTransportConnectionOptions,
     origin: Option<&str>,
@@ -779,6 +841,16 @@ mod tests {
             );
         }
         assert_eq!(SessionCloseReason::from_code(VarInt::from_u32(0)), None);
+
+        for reason in [
+            StreamResetReason::UnknownType,
+            StreamResetReason::UnexpectedControl,
+            StreamResetReason::TooManyStreams,
+            StreamResetReason::ProcessServerUnavailable,
+        ] {
+            assert_eq!(StreamResetReason::from_code(reason.to_code()), Some(reason));
+        }
+        assert_eq!(StreamResetReason::from_code(VarInt::from_u32(0)), None);
     }
 
     #[test]
