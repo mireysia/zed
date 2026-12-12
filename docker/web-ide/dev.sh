@@ -12,6 +12,104 @@ ensure_token() {
         od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > zed-token
         echo "Created an access token in docker/web-ide/zed-token"
     fi
+    # The workspace only receives the hash of the token: the token stays on this machine.
+    local sha256=(sha256sum)
+    command -v sha256sum >/dev/null || sha256=(shasum -a 256)
+    printf 'sha256:%s\n' "$(tr -d ' \n' < zed-token | "${sha256[@]}" | cut -d' ' -f1)" \
+        > zed-token.sha256
+}
+
+# Runs the checks of E7b against the running workspace. Prints one line per check and fails if
+# one of them does.
+gates() {
+    local failures=0 token origin="http://localhost:${port}"
+    token=$(cat zed-token)
+    pass() { echo "  ok    $1"; }
+    fail() { echo "  FAIL  $1"; failures=$((failures + 1)); }
+    status_of() { curl -s -o /dev/null -w '%{http_code}' -X POST "$@" "${origin}/zed/ticket"; }
+    expect_status() {
+        local expected=$1 description=$2 status
+        shift 2
+        status=$(status_of "$@")
+        [[ "$status" == "$expected" ]] && pass "$description: $status" \
+            || fail "$description: $status instead of $expected"
+    }
+    refused() {
+        local description=$1 output
+        shift
+        if output=$("${compose[@]}" run --rm -T wt-client "$@" probe 2>&1); then
+            fail "$description: accepted"
+        else
+            pass "$description: $(grep -m1 -E 'Error|error|refused|not allow' <<<"$output" | cut -c1-110)"
+        fi
+    }
+
+    echo "Origin on POST /zed/ticket"
+    expect_status 403 "evil origin" -H 'Origin: https://evil.example' -H "Authorization: Bearer ${token}"
+    expect_status 403 "no origin" -H "Authorization: Bearer ${token}"
+    expect_status 401 "allowed origin, wrong token" -H "Origin: ${origin}" -H 'Authorization: Bearer wrong'
+    expect_status 200 "allowed origin, right token" -H "Origin: ${origin}" -H "Authorization: Bearer ${token}"
+
+    echo "Origin on the WebTransport session (wt-client)"
+    refused "ticket for an evil origin" --origin https://evil.example
+    refused "session from an evil origin" --session-origin https://evil.example
+    refused "session without origin" --session-origin none
+    refused "session from another allowed origin" --session-origin "${origin}"
+    if "${compose[@]}" run --rm -T wt-client probe --count 1 >/dev/null 2>&1; then
+        pass "session from the origin of its ticket"
+    else
+        fail "session from the origin of its ticket"
+    fi
+
+    echo "Token as seen by dev"
+    if "${compose[@]}" exec -T -u dev ws-demo cat /run/zed-web/token.sha256 >/dev/null 2>&1; then
+        fail "dev can read /run/zed-web/token.sha256"
+    else
+        pass "dev cannot read /run/zed-web/token.sha256"
+    fi
+    if "${compose[@]}" exec -T -u dev ws-demo sh -c \
+        'grep -rlsF "$1" /run /etc /tmp /opt /proc/[0-9]*/environ /proc/[0-9]*/cmdline' \
+        sh "$token" >/dev/null; then
+        fail "the token is readable by dev"
+    else
+        pass "the token appears in no file, environment or command line readable by dev"
+    fi
+
+    echo "Environment of the proxies and project servers"
+    "${compose[@]}" run --rm -T wt-client handshake >/dev/null 2>&1 || fail "handshake"
+    # shellcheck disable=SC2016
+    if "${compose[@]}" exec -T -u dev ws-demo sh -c '
+        found=0
+        for dir in /proc/[0-9]*; do
+            command=$(tr "\0" " " < "$dir/cmdline" 2>/dev/null) || continue
+            case "$command" in
+                *zed-web-server\ proxy*|*zed-web-server\ run*) ;;
+                *) continue ;;
+            esac
+            found=1
+            names=$(tr "\0" "\n" < "$dir/environ" | cut -d= -f1 | tr "\n" " ")
+            case " $names" in
+                *" ZED_WEB_"*) echo "  FAIL  ${dir#/proc/} ${command%% --*}: $names"; exit 1 ;;
+            esac
+            echo "  ok    ${dir#/proc/} ${command%% --*}: $names"
+        done
+        [ "$found" = 1 ]'; then
+        :
+    else
+        fail "a proxy or project server has ZED_WEB_* variables, or none is running"
+    fi
+
+    echo "Announced shell"
+    local shell
+    shell=$(curl -s -X POST -H "Origin: ${origin}" -H "Authorization: Bearer ${token}" \
+        "${origin}/zed/ticket" | sed -n 's/.*"shell":"\([^"]*\)".*/\1/p')
+    [[ "$shell" == /bin/bash ]] && pass "shell: $shell" || fail "shell: ${shell:-none}"
+
+    if ((failures)); then
+        echo "${failures} check(s) failed"
+        return 1
+    fi
+    echo "All checks passed"
 }
 
 certificate_hash() {
@@ -50,6 +148,7 @@ case "${1:-help}" in
     logs) "${compose[@]}" logs -f ws-demo ;;
     probe) "${compose[@]}" run --rm wt-client probe ;;
     handshake) "${compose[@]}" run --rm wt-client handshake ;;
+    gates) gates ;;
     test) "${compose[@]}" --profile tools run --rm --build tests ;;
     cut)
         seconds="${2:-10}"
@@ -76,6 +175,7 @@ Usage: ./dev.sh <command>
   logs        follow the server logs
   probe       WebTransport round trips, without starting a project server
   handshake   open a project session and scan the workspace
+  gates       check the security gates of E7b (origin, token, environment, shell)
   test        run the server integration tests on Linux
   cut [s]     drop every packet of the workspace for s seconds (default 10)
   degrade     5% loss and 300 ms of RTT until restore

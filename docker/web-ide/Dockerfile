@@ -44,15 +44,17 @@ FROM rust:1.100.0-bookworm AS ws-demo
 # The project server takes its environment from a login shell, whose /etc/profile resets PATH
 # without cargo: rust-analyzer then fails to load the workspace. It also needs the standard
 # library sources, which the image's minimal profile leaves out.
+# The hash of the access token is mounted in /run/zed-web, which only root can enter: the
+# entrypoint starts as root to open it, then drops to `dev` for good (see entrypoint.sh).
 RUN useradd --create-home --shell /bin/bash dev \
     && mkdir -p /workspace \
     && chown dev:dev /workspace \
+    && install -d -m 0700 /run/zed-web \
     && echo 'export PATH="/usr/local/cargo/bin:$PATH"' > /etc/profile.d/cargo.sh \
     && rustup component add rust-src
 COPY --from=server /opt/zed-web /opt/zed-web
 COPY docker/web-ide/demo-repo /opt/demo-repo
 COPY docker/web-ide/entrypoint.sh docker/web-ide/wt-client.sh /opt/zed-web/
-USER dev
 # The rust image keeps cargo's home under /usr/local, which `dev` cannot write to.
 ENV CARGO_HOME=/home/dev/.cargo
 WORKDIR /workspace

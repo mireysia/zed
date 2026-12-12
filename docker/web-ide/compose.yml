@@ -17,15 +17,25 @@ services:
       - "4433:4433/udp"
       - "4433:4433/tcp"
       - "127.0.0.1:8080:8080/tcp"
+    # The entrypoint runs as root only to open the token hash, then runs the server as `dev`.
+    user: root
     environment:
       ZED_WEB_LISTEN: 0.0.0.0:4433
       ZED_WEB_WORKSPACE: /workspace/repo
-      ZED_WEB_AUTH: token-file:/run/secrets/zed-token
+      # The entrypoint passes the token hash on stdin.
+      ZED_WEB_AUTH: token-file:-
       ZED_WEB_SELF_SIGNED: "1"
+      # Also allows the origins http://ws-demo:4433 (wt-client) and http://localhost:4433 (Zed
+      # and the browser on the Mac).
       ZED_WEB_SELF_SIGNED_NAMES: ws-demo
       ZED_WEB_IDLE_TIMEOUT: "0"
+      # The project server, hence rust-analyzer and the terminals, need the toolchain of the
+      # image. Everything else from the server's environment stays out.
+      ZED_WEB_PASS_ENV: RUSTUP_HOME,CARGO_HOME
+    # Only the hash of the token, in a directory that `dev` cannot enter.
     secrets:
-      - zed-token
+      - source: zed-token-sha256
+        target: /run/zed-web/token.sha256
     volumes:
       - ws-demo-code:/workspace
       - ws-demo-home:/home/dev
@@ -36,9 +46,11 @@ services:
       retries: 12
 
   # Command line WebTransport client: `docker compose run --rm wt-client probe`.
+  # It holds the token in clear, as a client does: never mount it in ws-demo.
   wt-client:
     image: zed-web-demo:dev
     profiles: ["tools"]
+    user: dev
     entrypoint: ["/opt/zed-web/wt-client.sh"]
     environment:
       ZED_WEB_URL: https://ws-demo:4433
@@ -93,6 +105,8 @@ services:
 secrets:
   zed-token:
     file: ./zed-token
+  zed-token-sha256:
+    file: ./zed-token.sha256
 
 volumes:
   ws-demo-code: {}

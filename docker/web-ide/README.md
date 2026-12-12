@@ -1,6 +1,6 @@
 # Docker Compose test bench — Zed web IDE, phase 0
 
-This folder tests phase 0 of the Zed web IDE (steps E0 to E7) on a Mac, with Docker Desktop or
+This folder tests phase 0 of the Zed web IDE (steps E0 to E7b) on a Mac, with Docker Desktop or
 OrbStack. Everything is driven by `./dev.sh`.
 
 ## Requirements
@@ -19,9 +19,15 @@ cd docker/web-ide
 ./dev.sh up
 ```
 
-`up` creates an access token in `zed-token` (ignored by git), builds the image, starts the
-workspace and prints the token, the hash of the self-signed certificate and the commands to
-connect. On first start, the `/workspace` volume receives a small demo Rust project.
+`up` creates an access token in `zed-token` and its SHA-256 in `zed-token.sha256` (both ignored
+by git), builds the image, starts the workspace and prints the token, the hash of the
+self-signed certificate and the commands to connect. On first start, the `/workspace` volume
+receives a small demo Rust project.
+
+The workspace container only receives the hash of the token, in `/run/zed-web`, which `dev`
+cannot enter. The container starts as root to open it, then runs everything as `dev` with
+`no-new-privileges` (see `entrypoint.sh`). The token itself stays on the Mac, and in the
+`wt-client` container.
 
 To iterate faster on the server: `ZED_WEB_CARGO_PROFILE=dev ./dev.sh up`.
 
@@ -39,7 +45,7 @@ ZED_WEB_SERVER=prebuilt docker/web-ide/dev.sh up
 
 | Service | Role |
 | --- | --- |
-| `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health on `127.0.0.1:8080` |
+| `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health on `127.0.0.1:8080`. Allowed origins: `http://localhost:4433` and `http://ws-demo:4433` |
 | `wt-client` | Command line WebTransport client (`zed-web-server debug-client`) |
 | `netem` | Shares the network of `ws-demo` and applies `tc netem` to it (cut, loss, latency) |
 | `tests` | Integration tests of the server, on Linux |
@@ -88,9 +94,13 @@ page passes the certificate hash through `serverCertificateHashes`.
 ### E2 — Session ticket
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:4433/zed/ticket          # 401
-curl -s -X POST -H "Authorization: Bearer $(cat zed-token)" http://localhost:4433/zed/ticket  # JSON ticket
+origin='Origin: http://localhost:4433'
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "$origin" http://localhost:4433/zed/ticket  # 401
+curl -s -X POST -H "$origin" -H "Authorization: Bearer $(cat zed-token)" \
+  http://localhost:4433/zed/ticket                                                            # JSON ticket
 ```
+
+Without an allowed `Origin`, the server answers 403 before looking at the token (E7b).
 
 The "replayed ticket", "expired ticket" and "rate limit" cases are covered by `./dev.sh test`.
 
@@ -135,6 +145,40 @@ and `web_transport` modules.
 3. `./dev.sh degrade`, work for a few minutes, then `./dev.sh restore`.
 4. Open the same workspace from a second Zed window (or run `./dev.sh handshake`): the first
    session is closed as taken over and does not reconnect by itself.
+
+### E7b — Security gates before the first shell
+
+```sh
+./dev.sh gates
+```
+
+Checks, against the running workspace:
+
+- `POST /zed/ticket` answers 403 to `Origin: https://evil.example` and to a request without
+  `Origin`, 200 to `http://localhost:4433` with the token;
+- `wt-client` is refused with `--origin https://evil.example`, and with
+  `--session-origin https://evil.example`, `none` or another allowed origin: a ticket only opens
+  a session from the origin it was issued to;
+- `dev` cannot read `/run/zed-web/token.sha256`, and the token appears in no file, environment
+  or command line that `dev` can read;
+- the proxies and project servers have no `ZED_WEB_*` variable (with Zed connected, the
+  proxy of its session is listed too);
+- the ticket announces `/bin/bash`, the shell of `dev`.
+
+The same checks by hand:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: https://evil.example' \
+  http://localhost:4433/zed/ticket                                                  # 403
+docker compose run --rm wt-client --session-origin https://evil.example probe     # refused
+docker compose exec -u dev ws-demo cat /run/zed-web/token.sha256                  # Permission denied
+docker compose exec ws-demo sh -c 'tr "\0" "\n" < /proc/$(pgrep -f "zed-web-server proxy")/environ'
+./dev.sh handshake | head -1                                                      # ..., shell /bin/bash
+```
+
+The server logs show `ticket=<redacted>` instead of tickets, even with `RUST_LOG=debug`.
+
+Then replay E5: the bench must stay usable.
 
 ## macOS notes
 
