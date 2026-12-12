@@ -18761,6 +18761,7 @@ dependencies = [
  "log",
  "parking_lot",
  "percent-encoding",
+ "proptest",
  "rand 0.9.4",
  "regex",
  "release_channel",

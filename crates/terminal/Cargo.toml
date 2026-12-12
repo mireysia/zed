@@ -6,6 +6,8 @@ publish.workspace = true
 license = "GPL-3.0-or-later"
 
 [features]
+# A terminal that follows the output of a program for a server, and snapshots of it.
+mirror = []
 test-support = [
     "collections/test-support",
     "gpui/test-support",
@@ -52,6 +54,7 @@ windows.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
 rand.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 util_macros.workspace = true

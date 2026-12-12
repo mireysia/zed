@@ -1,6 +1,8 @@
 mod mappings;
 
 mod alacritty;
+#[cfg(feature = "mirror")]
+pub mod mirror;
 mod pty_info;
 pub mod terminal_settings;
 

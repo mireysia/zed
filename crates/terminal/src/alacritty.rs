@@ -5,6 +5,8 @@ use std::os::fd::AsRawFd;
 use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc};
 
 mod hyperlinks;
+#[cfg(feature = "mirror")]
+pub(crate) mod snapshot;
 
 use alacritty_terminal::{
     event::{Event as AlacTermEvent, EventListener, Notify, WindowSize},
@@ -834,7 +836,7 @@ fn terminal_selection_range_from_alacritty(range: AlacSelectionRange) -> Selecti
     }
 }
 
-pub(super) fn clear_saved_screen(term: &mut Term<ZedListener>) {
+pub(super) fn clear_saved_screen<T: EventListener>(term: &mut Term<T>) {
     term.clear_screen(ClearMode::Saved);
 
     let cursor = term.grid().cursor.point;
