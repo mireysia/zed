@@ -1,16 +1,116 @@
-// Starts the web client. script/build-web replaces the @...@ names with the hashed file names.
-// The page's content security policy forbids inline scripts, hence this module.
-import init from "./@SCRIPT@";
+// Starts the web client once the WebTransport pre-test passes. script/build-web replaces the
+// @...@ names with the hashed file names. The page's content security policy forbids inline
+// scripts, hence these modules.
+//
+// The outcome stays in #status after the start, for tests and for the curious: data-state
+// (checking, token, loading, started or failed), data-error, the round trip time and how it was
+// measured, and the milliseconds from navigation to the diagnostic and to the start, without the
+// time the token form waited for the user.
+import { PreflightError, preflight } from "./@PREFLIGHT@";
 
+const panel = document.getElementById("preflight");
 const status = document.getElementById("status");
+const tokenForm = document.getElementById("token-form");
+const tokenInput = document.getElementById("token");
+let tokenWaitMs = 0;
 
-try {
-    // Runs the module's start function, which hands over to GPUI: it creates its own canvas and
-    // reports graphics failures on the page itself.
-    await init({ module_or_path: new URL("./@WASM@", import.meta.url) });
-    status.hidden = true;
-} catch (error) {
-    console.error(error);
-    status.textContent = `Zed could not start: ${error?.message ?? error}`;
-    status.setAttribute("role", "alert");
+function report(state, message) {
+    status.dataset.state = state;
+    status.textContent = message;
 }
+
+function elapsedMs() {
+    return Math.round(performance.now() - tokenWaitMs);
+}
+
+function fail(kind, message) {
+    report("failed", message);
+    status.dataset.error = kind;
+    status.dataset.diagnosticMs = elapsedMs();
+    status.setAttribute("role", "alert");
+    console.error(`[zed] ${message}`);
+}
+
+/** Shows the token form, with the reason the previous token was refused if any. */
+function requestToken(refusal) {
+    report("token", refusal ?? "This server needs its access token.");
+    tokenForm.hidden = false;
+    tokenInput.focus();
+    const shown = performance.now();
+    return new Promise((resolve) => {
+        tokenForm.addEventListener(
+            "submit",
+            (event) => {
+                event.preventDefault();
+                tokenWaitMs += performance.now() - shown;
+                const token = tokenInput.value.trim();
+                // The token is not kept in the page once sent.
+                tokenInput.value = "";
+                tokenForm.hidden = true;
+                report("checking", "Checking the connection to the server…");
+                resolve(token);
+            },
+            { once: true },
+        );
+    });
+}
+
+function milliseconds(value) {
+    return `${value.toFixed(value < 10 ? 1 : 0)} ms`;
+}
+
+function describe(result) {
+    const measure = {
+        available: "over datagrams",
+        unsupported: "on a stream, since this browser has no WebTransport datagrams",
+        lost: "on a stream, since no datagram came back",
+    }[result.datagrams];
+    return (
+        `Connected to ${result.workspace} (${result.platform}) over WebTransport.\n` +
+        `Round trip ${milliseconds(result.rttMs)} ${measure} ` +
+        `(median of ${result.samples}, ${milliseconds(result.rttMinMs)} to ` +
+        `${milliseconds(result.rttMaxMs)}), session opened in ${milliseconds(result.sessionMs)}.`
+    );
+}
+
+async function start() {
+    let result;
+    try {
+        result = await preflight({ requestToken });
+    } catch (error) {
+        if (error instanceof PreflightError) {
+            fail(error.kind, error.message);
+        } else {
+            console.error(error);
+            fail("session-failed", `The connection check failed: ${error?.message ?? error}`);
+        }
+        return;
+    }
+
+    const summary = describe(result);
+    Object.assign(status.dataset, {
+        rttMs: result.rttMs.toFixed(2),
+        rttVia: result.via,
+        datagrams: result.datagrams,
+        diagnosticMs: elapsedMs(),
+    });
+    report("loading", `${summary}\nLoading Zed…`);
+    console.info(`[zed] ${summary}`);
+
+    try {
+        // Fetched only now: a browser that cannot connect would download the module for nothing.
+        const { default: init } = await import("./@SCRIPT@");
+        // Runs the module's start function, which hands over to GPUI: it creates its own canvas
+        // and reports graphics failures on the page itself.
+        await init({ module_or_path: new URL("./@WASM@", import.meta.url) });
+    } catch (error) {
+        console.error(error);
+        fail("start-failed", `Zed could not start: ${error?.message ?? error}`);
+        return;
+    }
+    status.dataset.startedMs = elapsedMs();
+    report("started", summary);
+    panel.hidden = true;
+}
+
+await start();

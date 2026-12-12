@@ -93,10 +93,14 @@ wasm_name=$(add_asset "$staging/zed_web_bg.wasm" zed_web_bg wasm)
 script_name=$(add_asset "$staging/zed_web.js" zed_web js)
 cp crates/zed_web/web/style.css "$staging/style.css"
 style_name=$(add_asset "$staging/style.css" style css)
+cp crates/zed_web/web/preflight.js "$staging/preflight.js"
+preflight_name=$(add_asset "$staging/preflight.js" preflight js)
 sed -e "s/@SCRIPT@/$script_name/g" -e "s/@WASM@/$wasm_name/g" \
+    -e "s/@PREFLIGHT@/$preflight_name/g" \
     crates/zed_web/web/boot.js > "$staging/boot.js"
 boot_name=$(add_asset "$staging/boot.js" boot js)
-sed -e "s/@STYLE@/$style_name/g" -e "s/@WASM@/$wasm_name/g" -e "s/@BOOT@/$boot_name/g" \
+sed -e "s/@STYLE@/$style_name/g" -e "s/@PREFLIGHT@/$preflight_name/g" \
+    -e "s/@BOOT@/$boot_name/g" \
     crates/zed_web/web/index.html > "$staging/index.html"
 
 if [[ $profile == release-web ]]; then

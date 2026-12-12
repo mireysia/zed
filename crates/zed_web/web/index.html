@@ -5,10 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zed</title>
 <link rel="stylesheet" href="assets/@STYLE@">
-<link rel="preload" href="assets/@WASM@" as="fetch" type="application/wasm" crossorigin>
+<link rel="modulepreload" href="assets/@PREFLIGHT@">
 <script type="module" src="assets/@BOOT@"></script>
 </head>
 <body>
-<p id="status" role="status">Loading Zed…</p>
+<main id="preflight">
+<p id="status" role="status" data-state="checking">Checking the connection to the server…</p>
+<form id="token-form" hidden>
+<label for="token">Access token</label>
+<input id="token" type="password" autocomplete="current-password" required>
+<button type="submit">Connect</button>
+</form>
+</main>
 </body>
 </html>

@@ -9,11 +9,35 @@ body {
     font-family: system-ui, sans-serif;
 }
 
-#status {
+#preflight {
     position: fixed;
     top: 1rem;
     left: 1rem;
     right: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+#status {
     margin: 0;
     white-space: pre-wrap;
+}
+
+#token-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+/* `display` above would otherwise override the `hidden` attribute. */
+#preflight[hidden],
+#token-form[hidden] {
+    display: none;
+}
+
+#token-form input,
+#token-form button {
+    font: inherit;
 }

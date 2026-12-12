@@ -1,0 +1,335 @@
+// Checks that this browser reaches the server over WebTransport before the web client loads,
+// and measures the round trip time. Zed needs QUIC, hence UDP, and has no fallback when it does
+// not get through: this check is what tells the user so, instead of an IDE that never connects.
+
+const HTTP_TIMEOUT_MS = 5000;
+// Opening a session takes one or two round trips: past this, its packets are being dropped.
+const SESSION_TIMEOUT_MS = 5000;
+const ECHO_TIMEOUT_MS = 1000;
+const PING_COUNT = 5;
+// Datagrams lost in a row, from the start, before measuring on a stream instead.
+const MAX_LOST_DATAGRAMS = 3;
+const PING_LEN = 8;
+
+export class PreflightError extends Error {
+    /**
+     * @param {"no-webtransport" | "server-unreachable" | "ticket-refused" | "udp-blocked" |
+     *     "session-failed" | "timeout"} kind
+     */
+    constructor(kind, message) {
+        super(message);
+        this.kind = kind;
+    }
+}
+
+/**
+ * @param {object} options
+ * @param {(message: string | undefined) => Promise<string>} options.requestToken asks the user
+ *     for the access token, with the reason a previous one was refused.
+ */
+export async function preflight({ requestToken }) {
+    if (typeof WebTransport === "undefined") {
+        throw new PreflightError(
+            "no-webtransport",
+            window.isSecureContext
+                ? "This browser does not support WebTransport, which Zed needs: use a recent " +
+                      "Chrome, Edge, Firefox or Safari."
+                : `WebTransport needs a secure context, which ${location.origin} is not: open ` +
+                      "the page over HTTPS, or from localhost.",
+        );
+    }
+
+    const { response, body: info } = await fetchJson("/zed/dev-info");
+    if (!info) {
+        throw new PreflightError(
+            "server-unreachable",
+            `The server answered HTTP ${response.status} for its connection details.`,
+        );
+    }
+    const ticket = await requestTicket(info, requestToken);
+
+    const sessionStarted = performance.now();
+    const transport = await openSession(info, ticket);
+    const sessionMs = performance.now() - sessionStarted;
+    try {
+        const rtt = await measureRtt(transport);
+        return {
+            workspace: ticket.workspace,
+            platform: `${ticket.os} ${ticket.arch}`,
+            sessionMs,
+            ...rtt,
+        };
+    } finally {
+        transport.close({ closeCode: 0, reason: "pre-test done" });
+    }
+}
+
+async function fetchJson(path, init = {}) {
+    let response;
+    try {
+        response = await fetch(path, { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+    } catch (error) {
+        throw new PreflightError(
+            "server-unreachable",
+            `The server does not answer over HTTP (${path}): ${error.message}`,
+        );
+    }
+    if (!response.ok) {
+        return { response };
+    }
+    return { response, body: await response.json() };
+}
+
+async function requestTicket(info, requestToken) {
+    let refusal;
+    for (;;) {
+        const headers = {};
+        if (info.token_required) {
+            // Read from a form rather than from the URL: even in the fragment, which never
+            // reaches the server, the token would stay in the browser history.
+            headers.Authorization = `Bearer ${await requestToken(refusal)}`;
+        }
+        const { response, body } = await fetchJson("/zed/ticket", { method: "POST", headers });
+        if (body) {
+            return body;
+        }
+        switch (response.status) {
+            case 401:
+                if (info.token_required) {
+                    refusal = "The server refused this access token.";
+                    continue;
+                }
+                throw new PreflightError("ticket-refused", "The server refused the session ticket.");
+            case 403:
+                throw new PreflightError(
+                    "ticket-refused",
+                    `The server does not accept this page's origin, ${location.origin}: add it ` +
+                        "to its allowed origins (--allowed-origin).",
+                );
+            case 429:
+                throw new PreflightError(
+                    "ticket-refused",
+                    "Too many ticket requests: try again in a few seconds.",
+                );
+            default:
+                throw new PreflightError(
+                    "ticket-refused",
+                    `The server refused the session ticket: HTTP ${response.status}.`,
+                );
+        }
+    }
+}
+
+async function openSession(info, ticket) {
+    const url = new URL(`https://${location.hostname}`);
+    url.port = info.port;
+    url.pathname = "/zed/session";
+    url.searchParams.set("ticket", ticket.ticket);
+    url.searchParams.set("probe", "1");
+    const options = info.certificate_hash
+        ? {
+              serverCertificateHashes: [
+                  { algorithm: "sha-256", value: hexToBytes(info.certificate_hash) },
+              ],
+          }
+        : {};
+
+    let timer;
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), SESSION_TIMEOUT_MS);
+    });
+    const transport = new WebTransport(url, options);
+    // A failure shows through `ready`: this rejection would only be reported as unhandled.
+    transport.closed.catch(() => {});
+    let failure;
+    try {
+        const outcome = await Promise.race([transport.ready, timeout]);
+        if (outcome !== "timeout") {
+            return transport;
+        }
+        transport.close();
+    } catch (error) {
+        failure = error;
+    } finally {
+        clearTimeout(timer);
+    }
+
+    // Browsers give the same error whether the server refused the session or UDP never reached
+    // it, e.g. when a closed port answers with an ICMP error. Only the server knows: the ticket
+    // came over TCP, so if no session request carried it, UDP is what does not get through.
+    const status = await ticketStatus(ticket.ticket);
+    const port = info.port;
+    if (status === "waiting") {
+        const reason = failure
+            ? "The session never reached the server"
+            : `No answer from the server within ${SESSION_TIMEOUT_MS / 1000} s`;
+        const certificate =
+            failure && info.certificate_hash
+                ? " If UDP does get through, this browser may also have refused the server's " +
+                  "self-signed certificate."
+                : "";
+        throw new PreflightError(
+            "udp-blocked",
+            `UDP blocked. ${reason}: UDP port ${port} is blocked between this browser and the ` +
+                "server, by a firewall, a VPN or a proxy. Zed needs QUIC over UDP and has no " +
+                `fallback.${certificate}`,
+        );
+    }
+    if (failure) {
+        throw new PreflightError(
+            "session-failed",
+            status === "requested"
+                ? "The server refused the WebTransport session: its logs tell why."
+                : `The WebTransport session failed: ${failure.message}`,
+        );
+    }
+    throw new PreflightError(
+        "timeout",
+        `The server received the session but did not open it within ${SESSION_TIMEOUT_MS / 1000} s.`,
+    );
+}
+
+/** What the server knows of the ticket, or undefined if it cannot tell. */
+async function ticketStatus(ticket) {
+    try {
+        const { body } = await fetchJson("/zed/ticket/status", { method: "POST", body: ticket });
+        return body?.status;
+    } catch (error) {
+        console.warn("[zed] ticket status unavailable:", error);
+        return undefined;
+    }
+}
+
+async function measureRtt(transport) {
+    if (!transport.datagrams) {
+        return { ...(await pingStream(transport)), datagrams: "unsupported" };
+    }
+    const samples = await pingDatagrams(transport);
+    if (samples) {
+        return { ...summarize(samples), via: "datagrams", datagrams: "available" };
+    }
+    return { ...(await pingStream(transport)), datagrams: "lost" };
+}
+
+/** The round trip times of datagram echoes, or null if none comes back from the first ones. */
+async function pingDatagrams(transport) {
+    const datagrams = transport.datagrams;
+    // `writable` is deprecated in favor of `createWritable()`, which not every browser has yet.
+    const writable =
+        typeof datagrams.createWritable === "function"
+            ? datagrams.createWritable()
+            : datagrams.writable;
+    const writer = writable.getWriter();
+    const reader = datagrams.readable.getReader();
+    const waiting = new Map();
+    const reading = (async () => {
+        for (;;) {
+            const { value, done } = await reader.read();
+            if (done) {
+                return;
+            }
+            if (value.byteLength >= 4) {
+                const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+                waiting.get(view.getUint32(0, true))?.(performance.now());
+            }
+        }
+    })();
+    // The transport closes once the pre-test is over, which ends the read with an error.
+    reading.catch(() => {});
+
+    const samples = [];
+    let lost = 0;
+    for (let index = 0; index < PING_COUNT; index++) {
+        const echoed = new Promise((resolve) => waiting.set(index, resolve));
+        const started = performance.now();
+        await writer.write(pingPayload(index));
+        const arrived = await withTimeout(echoed, ECHO_TIMEOUT_MS);
+        waiting.delete(index);
+        if (arrived === undefined) {
+            lost += 1;
+            if (samples.length === 0 && lost >= MAX_LOST_DATAGRAMS) {
+                return null;
+            }
+        } else {
+            samples.push(arrived - started);
+        }
+    }
+    writer.releaseLock();
+    reader.releaseLock();
+    return samples.length > 0 ? samples : null;
+}
+
+async function pingStream(transport) {
+    const stream = await transport.createBidirectionalStream();
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    let buffered = new Uint8Array(0);
+    const readPing = async () => {
+        while (buffered.byteLength < PING_LEN) {
+            const { value, done } = await reader.read();
+            if (done) {
+                throw new PreflightError("session-failed", "The server closed the echo stream.");
+            }
+            const joined = new Uint8Array(buffered.byteLength + value.byteLength);
+            joined.set(buffered);
+            joined.set(value, buffered.byteLength);
+            buffered = joined;
+        }
+        const ping = buffered.slice(0, PING_LEN);
+        buffered = buffered.slice(PING_LEN);
+        return ping;
+    };
+
+    const samples = [];
+    for (let index = 0; index < PING_COUNT; index++) {
+        const started = performance.now();
+        await writer.write(pingPayload(index));
+        const echo = await withTimeout(readPing(), ECHO_TIMEOUT_MS);
+        if (echo === undefined) {
+            throw new PreflightError(
+                "timeout",
+                `The session opened, but the server's echo did not come back within ` +
+                    `${ECHO_TIMEOUT_MS / 1000} s.`,
+            );
+        }
+        samples.push(performance.now() - started);
+    }
+    return { ...summarize(samples), via: "stream" };
+}
+
+function pingPayload(index) {
+    const payload = new Uint8Array(PING_LEN);
+    new DataView(payload.buffer).setUint32(0, index, true);
+    return payload;
+}
+
+/** Resolves to undefined when `promise` takes longer than `milliseconds`. */
+async function withTimeout(promise, milliseconds) {
+    let timer;
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, milliseconds);
+    });
+    try {
+        return await Promise.race([promise, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function summarize(samples) {
+    const sorted = [...samples].sort((left, right) => left - right);
+    return {
+        rttMs: sorted[Math.floor(sorted.length / 2)],
+        rttMinMs: sorted[0],
+        rttMaxMs: sorted[sorted.length - 1],
+        samples: sorted.length,
+    };
+}
+
+function hexToBytes(hex) {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < bytes.length; index++) {
+        bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return bytes;
+}
