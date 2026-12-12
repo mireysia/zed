@@ -14,6 +14,7 @@ import "image.proto";
 import "lsp.proto";
 import "notification.proto";
 import "task.proto";
+import "terminal.proto";
 import "toolchain.proto";
 import "worktree.proto";
 
@@ -529,6 +530,11 @@ message Envelope {
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
     ResourceApprovalRequest resource_approval_request = 505;
     ResourceApprovalResponse resource_approval_response = 506; // current max
+
+    // Messages of the web IDE fork, numbered apart from upstream's so that rebasing on it never
+    // conflicts.
+    TerminalOpen terminal_open = 9000;
+    TerminalOpenResponse terminal_open_response = 9001;
   }
 
   reserved 87 to 88;

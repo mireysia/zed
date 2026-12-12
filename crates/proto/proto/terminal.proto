@@ -1,0 +1,171 @@
+syntax = "proto3";
+package zed.messages;
+
+// Terminals of the web IDE. Opening one is a request in the `Envelope`. Its bytes then flow on a
+// process stream of their own, one per terminal, as length-prefixed `TerminalClientFrame` and
+// `TerminalServerFrame` messages, so that a flooded terminal never delays the other messages.
+
+enum TerminalKind {
+  TerminalKindShell = 0;
+  TerminalKindTask = 1;
+}
+
+message TerminalSize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+  uint32 cell_width = 3;
+  uint32 cell_height = 4;
+}
+
+// Opens a terminal, or finds the one already running under `terminal_id`: a request replayed
+// after a lost response never starts a second process.
+message TerminalOpen {
+  uint64 project_id = 1;
+  // A UUID chosen by the client.
+  string terminal_id = 2;
+  TerminalKind kind = 3;
+  bool pty = 4;
+  // The terminal shell configured on the server when absent.
+  optional string program = 5;
+  repeated string args = 6;
+  // Added to the environment that the server builds.
+  map<string, string> env = 7;
+  optional string cwd = 8;
+  // Where to read the terminal settings from.
+  optional uint64 worktree_id = 9;
+  TerminalSize size = 10;
+}
+
+message TerminalOpenResponse {
+  // False when the terminal was already running.
+  bool created = 1;
+  uint32 pid = 2;
+  // The program actually started.
+  string program = 3;
+  // Set when the process has already exited.
+  optional TerminalExit exit = 4;
+}
+
+message TerminalClientFrame {
+  oneof frame {
+    TerminalAttach attach = 1;
+    TerminalInput input = 2;
+    TerminalSize resize = 3;
+    TerminalClear clear = 4;
+    TerminalSignal signal = 5;
+    TerminalAck ack = 6;
+  }
+}
+
+// The first frame of a process stream. A terminal has a single attachment: a new one closes the
+// previous one.
+message TerminalAttach {
+  string terminal_id = 1;
+  // Offset of the first output byte the client is missing.
+  optional uint64 resume_offset = 2;
+  // History lines in a full snapshot, all of them when absent.
+  optional uint32 history_lines = 3;
+  TerminalSize size = 4;
+}
+
+message TerminalInput {
+  bytes data = 1;
+  uint64 input_seq = 2;
+}
+
+message TerminalClear {}
+
+message TerminalSignal {
+  enum Signal {
+    Hangup = 0;
+    Interrupt = 1;
+    Terminate = 2;
+    Kill = 3;
+    Quit = 4;
+    Stop = 5;
+    Continue = 6;
+  }
+
+  enum Target {
+    // The foreground process group of the terminal.
+    Foreground = 0;
+    // The process group of the shell, or of the program started by the terminal.
+    Shell = 1;
+  }
+
+  Signal signal = 1;
+  Target target = 2;
+}
+
+// The output the client has parsed, which paces the output the server sends.
+message TerminalAck {
+  uint64 parsed_offset = 1;
+}
+
+message TerminalServerFrame {
+  oneof frame {
+    TerminalOutput output = 1;
+    TerminalSnapshot snapshot = 2;
+    TerminalMetadata metadata = 3;
+    TerminalExit exit = 4;
+    TerminalClosed closed = 5;
+  }
+}
+
+message TerminalOutput {
+  // Offset of the first byte of `data` in the output of the process.
+  uint64 offset = 1;
+  bytes data = 2;
+  // The last `input_seq` written to the terminal.
+  uint64 input_ack = 3;
+}
+
+// The state of the terminal after the output before `offset`, as escape sequences that any
+// terminal emulator can replay.
+message TerminalSnapshot {
+  enum Kind {
+    // Replaces the state of the client, history included.
+    Full = 0;
+    // Redraws the screen over the state of the client, without history.
+    Refresh = 1;
+  }
+
+  // Changes when the meaning of the escape sequences does.
+  uint32 format_version = 1;
+  // The version of the server that took the snapshot.
+  string build = 2;
+  uint64 offset = 3;
+  TerminalSize size = 4;
+  Kind kind = 5;
+  bytes vt = 6;
+}
+
+// Absent fields are unchanged.
+message TerminalMetadata {
+  optional uint32 pid = 1;
+  optional string title = 2;
+  optional TerminalForegroundProcess foreground = 3;
+  optional string cwd = 4;
+}
+
+message TerminalForegroundProcess {
+  string name = 1;
+  repeated string argv = 2;
+}
+
+message TerminalExit {
+  optional int32 code = 1;
+  optional int32 signal = 2;
+}
+
+// The last frame of a process stream.
+message TerminalClosed {
+  enum Reason {
+    UnknownTerminal = 0;
+    TakenOver = 1;
+    ProtocolError = 2;
+    Shutdown = 3;
+  }
+
+  Reason reason = 1;
+}
