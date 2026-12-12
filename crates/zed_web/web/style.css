@@ -1,0 +1,19 @@
+/* GPUI appends its canvas to the body and sizes it to 100% of it. */
+html,
+body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #282c33;
+    color: #dce0e5;
+    font-family: system-ui, sans-serif;
+}
+
+#status {
+    position: fixed;
+    top: 1rem;
+    left: 1rem;
+    right: 1rem;
+    margin: 0;
+    white-space: pre-wrap;
+}

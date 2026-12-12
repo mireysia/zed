@@ -23661,6 +23661,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zed_web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assets",
+ "gpui",
+ "gpui_platform",
+ "gpui_platform_web",
+ "log",
+ "theme",
+ "ui",
+ "ui_input",
+ "unicode-segmentation",
+ "util",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "zeno"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

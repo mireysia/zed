@@ -1,0 +1,39 @@
+[package]
+name = "zed_web"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "Zed's interface in a browser, on GPUI's web platform"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/zed_web.rs"
+# `cdylib` is the module that wasm-bindgen turns into the web client (see script/build-web).
+# `rlib` lets `cargo check`, clippy and the tests build the views on every target.
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+assets.workspace = true
+gpui.workspace = true
+log.workspace = true
+theme.workspace = true
+ui.workspace = true
+ui_input.workspace = true
+unicode-segmentation.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui_platform.workspace = true
+gpui_platform_web.workspace = true
+# The browser has no checkout to read the assets from: they are embedded even in dev builds.
+# Declared for wasm only, so that the feature doesn't reach native builds of the workspace.
+util = { workspace = true, features = ["debug-embed"] }
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["Location", "Window"] }
+
+[package.metadata.cargo-shear]
+ignored = ["util"]

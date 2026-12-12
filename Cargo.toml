@@ -234,6 +234,7 @@ members = [
     "crates/zed_actions",
     "crates/zed_credentials_provider",
     "crates/zed_env_vars",
+    "crates/zed_web",
     "crates/zeta_prompt",
     "crates/zlog",
     "crates/zlog_settings",
@@ -505,6 +506,8 @@ ztracing_macro = { path = "crates/ztracing_macro" }
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", default-features = false }
 gpui_macros = { package = "gpui-macros", git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", default-features = false }
+# Without `multithreaded`, which needs a nightly toolchain and a cross-origin-isolated page.
+gpui_platform_web = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", default-features = false }
 gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 http_client = { package = "gpui_http_client", git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
@@ -1003,6 +1006,15 @@ inherits = "release"
 debug = "full"
 lto = false
 codegen-units = 16
+
+# The web client (script/build-web --release): the module is downloaded at every new version, so
+# its size counts as much as its speed.
+[profile.release-web]
+inherits = "release"
+opt-level = "z"
+debug = false
+lto = true
+codegen-units = 1
 
 [workspace.lints.cargo]
 # Production-only dependencies appear unused in test-support builds.

@@ -15,7 +15,7 @@ source script/lib/wasm-toolchain.sh
 
 packages=("$@")
 if [[ ${#packages[@]} -eq 0 ]]; then
-    packages=(ui theme settings assets component_preview workspace editor)
+    packages=(zed_web ui theme settings assets component_preview workspace editor)
 fi
 package_args=()
 for package in "${packages[@]}"; do
