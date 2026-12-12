@@ -27,7 +27,8 @@ agent_skills.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 askpass.workspace = true
-clap.workspace = true
+bytes.workspace = true
+clap = { workspace = true, features = ["env"] }
 client.workspace = true
 collections.workspace = true
 crashes.workspace = true
@@ -43,7 +44,11 @@ git_hosting_providers.workspace = true
 gpui = { workspace = true, features = ["profiler"] }
 gpui_platform.workspace = true
 gpui_tokio.workspace = true
+hex.workspace = true
 http_client.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 image.workspace = true
 json_schema_store.workspace = true
 language.workspace = true
@@ -53,6 +58,7 @@ log.workspace = true
 lsp.workspace = true
 managed_resources.workspace = true
 net.workspace = true
+parking_lot.workspace = true
 paths.workspace = true
 project.workspace = true
 proto.workspace = true
@@ -60,6 +66,7 @@ release_channel.workspace = true
 remote.workspace = true
 reqwest_client.workspace = true
 rpc.workspace = true
+rustls = { workspace = true, features = ["ring"] }
 rust-embed = { workspace = true, optional = true, features = ["debug-embed"] }
 semver.workspace = true
 serde_json.workspace = true
@@ -73,8 +80,13 @@ terminal.workspace = true
 util.workspace = true
 worktree.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync", "macros", "fs"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
+url.workspace = true
+urlencoding.workspace = true
 rayon.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+wtransport.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

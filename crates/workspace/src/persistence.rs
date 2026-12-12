@@ -30,7 +30,7 @@ use project::{
 use language::{LanguageName, Toolchain, ToolchainScope};
 use remote::{
     DockerConnectionOptions, RemoteConnectionIdentity, RemoteConnectionOptions,
-    SshConnectionOptions, WslConnectionOptions,
+    SshConnectionOptions, WebTransportConnectionOptions, WslConnectionOptions,
 };
 use serde::{Deserialize, Serialize};
 use sqlez::{
@@ -1798,6 +1798,12 @@ impl WorkspaceDb {
                 use_podman = Some(options.use_podman);
                 remote_env = serde_json::to_string(&options.remote_env).ok();
             }
+            RemoteConnectionOptions::WebTransport(options) => {
+                kind = RemoteConnectionKind::WebTransport;
+                host = Some(Cow::Borrowed(options.url.as_str()));
+                name = options.certificate_hash.as_deref();
+                user = None;
+            }
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(options) => {
                 kind = RemoteConnectionKind::Ssh;
@@ -2080,6 +2086,12 @@ impl WorkspaceDb {
                     remote_env,
                 }))
             }
+            RemoteConnectionKind::WebTransport => Some(RemoteConnectionOptions::WebTransport(
+                WebTransportConnectionOptions {
+                    url: host?,
+                    certificate_hash: name,
+                },
+            )),
         }
     }
 
@@ -2832,6 +2844,12 @@ fn remote_identity_columns(
             Some(remote_user.to_string()),
             None,
         ),
+        Some(RemoteConnectionIdentity::WebTransport { url }) => (
+            Some(RemoteConnectionKind::WebTransport.serialize()),
+            Some(url.to_string()),
+            None,
+            None,
+        ),
         #[cfg(any(test, feature = "test-support"))]
         Some(RemoteConnectionIdentity::Mock { id }) => {
             (Some("mock"), Some(id.to_string()), None, None)
@@ -2869,6 +2887,7 @@ fn remote_identity_from_columns(
             container_id: host,
             remote_user: user?,
         },
+        RemoteConnectionKind::WebTransport => RemoteConnectionIdentity::WebTransport { url: host },
     };
     Some(Some(identity))
 }

@@ -2496,6 +2496,7 @@ impl Sidebar {
         let remote_icon_per_type = match host? {
             RemoteConnectionOptions::Wsl(_) => IconName::Linux,
             RemoteConnectionOptions::Docker(_) => IconName::Box,
+            RemoteConnectionOptions::WebTransport(_) => IconName::Public,
             _ => IconName::Server,
         };
 

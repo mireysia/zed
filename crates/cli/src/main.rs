@@ -31,7 +31,14 @@ use walkdir::WalkDir;
 
 use std::io::IsTerminal;
 
-const URL_PREFIX: [&'static str; 5] = ["zed://", "http://", "https://", "file://", "ssh://"];
+const URL_PREFIX: [&'static str; 6] = [
+    "zed://",
+    "http://",
+    "https://",
+    "file://",
+    "ssh://",
+    "zed-web://",
+];
 
 struct Detect;
 

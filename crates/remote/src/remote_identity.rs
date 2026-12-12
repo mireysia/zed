@@ -17,6 +17,9 @@ pub enum RemoteConnectionIdentity<'a> {
         container_id: Cow<'a, str>,
         remote_user: Cow<'a, str>,
     },
+    WebTransport {
+        url: Cow<'a, str>,
+    },
     #[cfg(any(test, feature = "test-support"))]
     Mock { id: u64 },
 }
@@ -44,6 +47,9 @@ impl RemoteConnectionIdentity<'_> {
                 container_id: Cow::Owned(container_id.into_owned()),
                 remote_user: Cow::Owned(remote_user.into_owned()),
             },
+            Self::WebTransport { url } => RemoteConnectionIdentity::WebTransport {
+                url: Cow::Owned(url.into_owned()),
+            },
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock { id } => RemoteConnectionIdentity::Mock { id },
         }
@@ -65,6 +71,9 @@ impl<'a> From<&'a RemoteConnectionOptions> for RemoteConnectionIdentity<'a> {
             RemoteConnectionOptions::Docker(options) => Self::Docker {
                 container_id: Cow::Borrowed(&options.container_id),
                 remote_user: Cow::Borrowed(&options.remote_user),
+            },
+            RemoteConnectionOptions::WebTransport(options) => Self::WebTransport {
+                url: Cow::Borrowed(&options.url),
             },
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(options) => Self::Mock { id: options.id },

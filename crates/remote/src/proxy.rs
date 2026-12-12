@@ -8,6 +8,8 @@ pub enum ProxyLaunchError {
     // in certain contexts.
     #[error("Attempted reconnect, but server not running.")]
     ServerNotRunning = 90,
+    #[error("Another session took over this remote server.")]
+    SessionTakenOver = 91,
 }
 
 impl ProxyLaunchError {
@@ -18,6 +20,7 @@ impl ProxyLaunchError {
     pub fn from_exit_code(exit_code: i32) -> Option<Self> {
         match exit_code {
             90 => Some(Self::ServerNotRunning),
+            91 => Some(Self::SessionTakenOver),
             _ => None,
         }
     }

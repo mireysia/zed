@@ -1,11 +1,13 @@
 mod global_skills;
 mod headless_project;
 mod tcp;
+mod web_server;
 
 #[cfg(test)]
 mod remote_editing_tests;
 
 pub use headless_project::{HeadlessAppState, HeadlessProject};
+pub use web_server::{DebugClientArgs, ServeArgs};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Subcommand;
@@ -94,6 +96,10 @@ pub enum Commands {
     },
     #[cfg(unix)]
     Exec,
+    /// Serves a workspace to Zed over WebTransport.
+    Serve(ServeArgs),
+    /// Checks a `serve` endpoint from the command line.
+    DebugClient(DebugClientArgs),
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -120,6 +126,8 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
+        Commands::Serve(args) => web_server::execute_serve(args),
+        Commands::DebugClient(args) => web_server::execute_debug_client(args),
         Commands::Tcp {
             address,
             timeout,
@@ -533,7 +541,15 @@ fn start_server(
     is_wsl_interop: bool,
 ) -> AnyProtoClient {
     // This is the server idle timeout. If no connection comes in this timeout, the server will shut down.
-    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    // `zed-web-server serve` can change it, or disable it with 0, through the environment.
+    let idle_timeout = match std::env::var(web_server::IDLE_TIMEOUT_ENV_VAR)
+        .ok()
+        .and_then(|seconds| seconds.parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(seconds) => Some(std::time::Duration::from_secs(seconds)),
+        None => Some(std::time::Duration::from_secs(10 * 60)),
+    };
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded::<Envelope>();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<Envelope>();
@@ -566,8 +582,13 @@ fn start_server(
                     log::info!("accepted new connections");
                     anyhow::Ok((stdin_stream, stdout_stream, stderr_stream))
                 }
-                _ = futures::FutureExt::fuse(cx.background_executor().timer(IDLE_TIMEOUT)) => {
-                    log::warn!("timed out waiting for new connections after {:?}. exiting.", IDLE_TIMEOUT);
+                _ = futures::FutureExt::fuse(async {
+                    match idle_timeout {
+                        Some(idle_timeout) => cx.background_executor().timer(idle_timeout).await,
+                        None => futures::future::pending().await,
+                    }
+                }) => {
+                    log::warn!("timed out waiting for new connections after {:?}. exiting.", idle_timeout);
                     cx.update(|cx| {
                         // TODO: This is a hack, because in a headless project, shutdown isn't executed
                         // when calling quit, but it should be.

@@ -19,7 +19,7 @@ use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
-use remote::{RemoteConnectionOptions, WslConnectionOptions};
+use remote::{RemoteConnectionOptions, WebTransportConnectionOptions, WslConnectionOptions};
 use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,6 +194,8 @@ impl OpenRequest {
                 this.parse_git_commit_url(commit_path)?
             } else if url.starts_with("ssh://") {
                 this.parse_ssh_file_path(&url, cx)?
+            } else if url.starts_with("zed-web://") {
+                this.parse_web_server_url(&url)?
             } else if let Some(zed_link) = parse_zed_link(&url, cx) {
                 match zed_link {
                     ZedLink::Channel { channel_id } => {
@@ -292,6 +294,38 @@ impl OpenRequest {
             sha: sha.into_owned(),
         });
 
+        Ok(())
+    }
+
+    /// Parses `zed-web://host:port/abs/path?cert=<sha-256>`, which opens a workspace served by
+    /// `zed-web-server serve`. `cert` pins a self-signed development certificate.
+    fn parse_web_server_url(&mut self, url: &str) -> Result<()> {
+        let url = url::Url::parse(url).with_context(|| format!("invalid web server url: {url}"))?;
+        let host = url
+            .host_str()
+            .with_context(|| format!("missing host in web server url: {url}"))?;
+        let authority = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let certificate_hash = url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "cert").then(|| value.into_owned()));
+        let connection_options = RemoteConnectionOptions::WebTransport(
+            WebTransportConnectionOptions::new(&format!("https://{authority}"), certificate_hash)?,
+        );
+        anyhow::ensure!(
+            self.open_paths.is_empty() || self.remote_connection.is_some(),
+            "cannot open both local and remote paths"
+        );
+        if let Some(remote_connection) = &self.remote_connection {
+            anyhow::ensure!(
+                *remote_connection == connection_options,
+                "cannot open multiple different remote connections"
+            );
+        }
+        self.remote_connection = Some(connection_options);
+        self.parse_file_path(url.path());
         Ok(())
     }
 
@@ -1455,6 +1489,49 @@ mod tests {
         });
 
         assert_eq!(request.open_behavior, Some(cli::OpenBehavior::AlwaysNew));
+    }
+
+    #[gpui::test]
+    fn test_parse_web_server_urls(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        let hash = "ab".repeat(32);
+
+        let request = cx.update(|cx| {
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec![format!("zed-web://localhost:4433/workspace/repo?cert={hash}")],
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            request.remote_connection,
+            Some(RemoteConnectionOptions::WebTransport(
+                WebTransportConnectionOptions {
+                    url: "https://localhost:4433".into(),
+                    certificate_hash: Some(hash),
+                }
+            ))
+        );
+        assert_eq!(request.open_paths, vec!["/workspace/repo".to_string()]);
+
+        for input in [
+            "zed-web:///workspace/repo",
+            "zed-web://localhost:4433/workspace/repo?cert=nothex",
+        ] {
+            let result = cx.update(|cx| {
+                OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![input.into()],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            assert!(result.is_err(), "expected {input:?} to be rejected");
+        }
     }
 
     #[gpui::test]

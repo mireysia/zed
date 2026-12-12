@@ -620,8 +620,11 @@ heed = { version = "0.21", default-features = false, features = ["read-txn-no-tl
 hex = "0.4.3"
 html5ever = "0.39"
 http = "1.1"
+http-body-util = "0.1"
 httparse = "1.10"
 human_bytes = "0.4.1"
+hyper = { version = "1.11", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 idna = "1.0"
 ignore = "0.4.22"
 # image's default features minus "avif", which only adds an encoder (rav1e);
@@ -860,6 +863,7 @@ webrtc-sys = "0.3.23"
 which = "8"
 windows-core = "0.62"
 windows-registry = "0.6.0"
+wtransport = "0.7.2"
 yaml-rust2 = { version = "0.8", default-features = false }
 yawc = { version = "0.4", default-features = false }
 zeroize = "1.8"

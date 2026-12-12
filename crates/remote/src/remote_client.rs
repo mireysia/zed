@@ -8,6 +8,7 @@ use crate::{
     transport::{
         docker::{DockerConnectionOptions, DockerExecConnection},
         ssh::SshRemoteConnection,
+        web_transport::{WebTransportConnectionOptions, WebTransportRemoteConnection},
         wsl::{WslConnectionOptions, WslRemoteConnection},
     },
 };
@@ -944,6 +945,14 @@ impl RemoteClient {
                                     this.set_state(State::ServerNotRunning, cx);
                                 })?;
                             }
+                            ProxyLaunchError::SessionTakenOver => {
+                                // Reconnecting would take the server back from the other
+                                // session, which would then do the same: wait for the user.
+                                log::warn!("another session took over the remote server");
+                                this.update(cx, |this, cx| {
+                                    this.set_state(State::ReconnectExhausted, cx);
+                                })?;
+                            }
                         }
                     } else {
                         log::error!("proxy process terminated unexpectedly: {exit_code}");
@@ -1362,6 +1371,11 @@ impl ConnectionPool {
                                 .await
                                 .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
                         }
+                        RemoteConnectionOptions::WebTransport(opts) => {
+                            WebTransportRemoteConnection::new(opts, delegate, cx)
+                                .await
+                                .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
+                        }
                         #[cfg(any(test, feature = "test-support"))]
                         RemoteConnectionOptions::Mock(opts) => match cx.update(|cx| {
                             cx.default_global::<crate::transport::mock::MockConnectionRegistry>()
@@ -1409,6 +1423,7 @@ pub enum RemoteConnectionOptions {
     Ssh(SshConnectionOptions),
     Wsl(WslConnectionOptions),
     Docker(DockerConnectionOptions),
+    WebTransport(WebTransportConnectionOptions),
     #[cfg(any(test, feature = "test-support"))]
     Mock(crate::transport::mock::MockConnectionOptions),
 }
@@ -1439,6 +1454,7 @@ impl RemoteConnectionOptions {
                 "docker:{}@{}:{}",
                 options.remote_user, options.name, options.container_id
             ),
+            Self::WebTransport(options) => format!("web:{}", options.display_name()),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(options) => format!("mock:{}", options.id),
         }
@@ -1458,6 +1474,7 @@ impl RemoteConnectionOptions {
                     opts.name.clone()
                 }
             }
+            RemoteConnectionOptions::WebTransport(opts) => opts.display_name(),
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(opts) => format!("mock-{}", opts.id),
         }
@@ -1476,6 +1493,7 @@ impl RemoteConnectionOptions {
                     "docker"
                 }
             }
+            RemoteConnectionOptions::WebTransport(_) => "webtransport",
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(_) => "mock",
         }
@@ -1486,6 +1504,7 @@ impl RemoteConnectionOptions {
             RemoteConnectionOptions::Ssh(opts) => opts.host.to_string(),
             RemoteConnectionOptions::Wsl(opts) => opts.distro_name.clone(),
             RemoteConnectionOptions::Docker(opts) => opts.name.clone(),
+            RemoteConnectionOptions::WebTransport(opts) => opts.host(),
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(opts) => format!("mock-{}", opts.id),
         }
@@ -1495,6 +1514,12 @@ impl RemoteConnectionOptions {
 impl From<SshConnectionOptions> for RemoteConnectionOptions {
     fn from(opts: SshConnectionOptions) -> Self {
         RemoteConnectionOptions::Ssh(opts)
+    }
+}
+
+impl From<WebTransportConnectionOptions> for RemoteConnectionOptions {
+    fn from(opts: WebTransportConnectionOptions) -> Self {
+        RemoteConnectionOptions::WebTransport(opts)
     }
 }
 
