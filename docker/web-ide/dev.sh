@@ -58,8 +58,9 @@ case "${1:-help}" in
         echo "Network restored"
         ;;
     degrade)
-        echo "ws-demo: 5% loss, 150 ms of delay each way (300 ms RTT)"
-        netem "tc qdisc replace dev eth0 root netem loss 5% delay 150ms"
+        # netem on the root qdisc only shapes what ws-demo sends, so the whole delay is one way.
+        echo "ws-demo: 5% loss and 300 ms of delay on what it sends (300 ms RTT)"
+        netem "tc qdisc replace dev eth0 root netem loss 5% delay 300ms"
         ;;
     restore)
         netem "tc qdisc del dev eth0 root" || true
