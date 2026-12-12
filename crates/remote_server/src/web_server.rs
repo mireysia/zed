@@ -1189,9 +1189,11 @@ async fn handle_http_request(state: &ServerState, request: Request<Incoming>) ->
             set_header(&mut response, header::CONTENT_TYPE, "application/json");
             response
         }
-        (&Method::GET, _) => {
+        (&Method::GET | &Method::HEAD, _) => {
             let mut response = match &state.www {
-                Some(www) => static_file_response(www, &path).await,
+                Some(www) => {
+                    static_file_response(www, &path, accepts_brotli(request.headers())).await
+                }
                 None => builtin_page_response(&path),
             };
             set_page_headers(&mut response, state.port);
@@ -1220,11 +1222,16 @@ fn set_header(response: &mut HttpResponse, name: header::HeaderName, value: &str
 
 fn set_page_headers(response: &mut HttpResponse, port: u16) {
     set_header(response, header::ALT_SVC, &format!("h3=\":{port}\""));
+    // Nothing is allowed unless listed. `'wasm-unsafe-eval'` compiles the web client's module,
+    // `connect-src 'self'` covers WebTransport, served on the same host and port. Trusted Types
+    // refuse strings in DOM sinks such as `innerHTML`, which neither the page nor GPUI use.
     set_header(
         response,
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
-         connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+         connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; \
+         frame-ancestors 'none'; object-src 'none'; base-uri 'none'; \
+         require-trusted-types-for 'script'",
     );
     set_header(
         response,
@@ -1255,16 +1262,51 @@ fn builtin_page_response(path: &str) -> HttpResponse {
     response
 }
 
-async fn static_file_response(www: &Path, path: &str) -> HttpResponse {
+/// Whether the request's `Accept-Encoding` lists brotli with a non-zero weight.
+fn accepts_brotli(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| {
+            let mut parameters = coding.split(';').map(str::trim);
+            parameters.next() == Some("br")
+                && parameters.all(|parameter| {
+                    parameter
+                        .strip_prefix("q=")
+                        .and_then(|weight| weight.parse::<f32>().ok())
+                        .is_none_or(|weight| weight > 0.)
+                })
+        })
+}
+
+async fn static_file_response(www: &Path, path: &str, accepts_brotli: bool) -> HttpResponse {
     let Some(relative) = sanitize_request_path(path) else {
         return plain_response(StatusCode::NOT_FOUND, "not found\n");
     };
     let file_path = www.join(&relative);
-    let contents = match tokio::fs::read(&file_path).await {
-        Ok(contents) => contents,
-        Err(_) => return plain_response(StatusCode::NOT_FOUND, "not found\n"),
+    // script/build-web writes a brotli copy next to each file of a release bundle.
+    let compressed = if accepts_brotli {
+        let mut compressed_path = file_path.clone().into_os_string();
+        compressed_path.push(".br");
+        tokio::fs::read(compressed_path).await.ok()
+    } else {
+        None
+    };
+    let is_compressed = compressed.is_some();
+    let contents = match compressed {
+        Some(contents) => contents,
+        None => match tokio::fs::read(&file_path).await {
+            Ok(contents) => contents,
+            Err(_) => return plain_response(StatusCode::NOT_FOUND, "not found\n"),
+        },
     };
     let mut response = Response::new(Full::new(Bytes::from(contents)));
+    if is_compressed {
+        set_header(&mut response, header::CONTENT_ENCODING, "br");
+    }
+    set_header(&mut response, header::VARY, "accept-encoding");
     let extension = file_path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1342,6 +1384,24 @@ mod tests {
             sanitize_request_path("//etc/passwd"),
             Some(PathBuf::from("etc/passwd"))
         );
+    }
+
+    #[test]
+    fn brotli_is_negotiated() {
+        let accepts = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_str(value).expect("valid header"),
+            );
+            accepts_brotli(&headers)
+        };
+        assert!(accepts("gzip, deflate, br, zstd"));
+        assert!(accepts("br;q=0.5"));
+        assert!(!accepts("gzip, deflate"));
+        assert!(!accepts("br;q=0"));
+        assert!(!accepts("brotli"));
+        assert!(!accepts_brotli(&HeaderMap::new()));
     }
 
     #[test]
