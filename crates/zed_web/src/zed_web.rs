@@ -12,10 +12,11 @@ use std::rc::Rc;
 use anyhow::Context as _;
 use assets::Assets;
 use gpui::{
-    Action, App, AssetSource as _, Entity, Focusable, Font, Global, KeyBinding,
-    KeyBindingContextPredicate, Pixels, WindowOptions, font,
+    Action, App, AssetSource as _, Entity, Focusable, Global, KeyBinding,
+    KeyBindingContextPredicate, OperatingSystem, UpdateGlobal as _, WindowOptions,
 };
-use theme::{ActiveTheme, ThemeSettingsProvider, UiDensity};
+use settings::{KeymapFile, SettingsContent, SettingsStore, UserSettingsContent};
+use theme::ActiveTheme;
 use ui::{Vector, VectorName, prelude::*};
 use ui_input::InputField;
 
@@ -71,20 +72,38 @@ fn requested_backend() -> gpui_platform::WebBackendPreference {
     }
 }
 
-/// Sets up what the views need: fonts, themes and the editor behind `ui_input` fields.
+/// Sets up what the views need: fonts, settings, themes, key bindings and the editor behind
+/// `ui_input` fields. Settings and themes are initialized as on desktop.
 pub fn init(cx: &mut App) -> anyhow::Result<()> {
     load_fonts(cx)?;
-    theme::init(theme::LoadThemes::All(Box::new(Assets)), cx);
-    cx.set_global(WebThemeSettings::default());
-    theme::set_theme_settings_provider(Box::new(WebThemeSettingsProvider), cx);
+    settings::init(cx);
+    theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
     component::init();
+    load_default_keymap(cx);
     text_field::init(cx);
     gallery::init(cx);
     Ok(())
 }
 
-/// Binds keys by hand, until the web client loads Zed's keymap. Unlike `KeyBinding::new`,
-/// `KeyBinding::load` resolves `secondary` to cmd or ctrl, for the OS the browser reports.
+/// Binds the default keymap of the OS the browser runs on, not of the wasm target. Most of its
+/// actions belong to crates that the web client doesn't have yet: only the others are bound.
+fn load_default_keymap(cx: &mut App) {
+    let path = match cx.platform_info().os {
+        OperatingSystem::Mac | OperatingSystem::Ios => "keymaps/default-macos.json",
+        OperatingSystem::Windows => "keymaps/default-windows.json",
+        _ => "keymaps/default-linux.json",
+    };
+    match KeymapFile::load_asset_allow_partial_failure(path, cx) {
+        Ok(key_bindings) => {
+            log::info!("{} key bindings from {path}", key_bindings.len());
+            cx.bind_keys(key_bindings);
+        }
+        Err(error) => log::error!("failed to load the default keymap: {error:#}"),
+    }
+}
+
+/// Binds keys that Zed's keymap doesn't have. Unlike `KeyBinding::new`, `KeyBinding::load`
+/// resolves `secondary` to cmd or ctrl, for the OS the browser reports.
 fn bind_keys(bindings: Vec<(&str, Box<dyn Action>, Option<&str>)>, cx: &mut App) {
     let bindings = bindings
         .into_iter()
@@ -129,60 +148,34 @@ pub fn open_window(cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
-/// The theme settings of the web client until `settings` compiles for wasm: Zed's defaults, from
-/// `assets/settings/default.json`. The gallery changes them live.
-#[derive(Clone, Debug)]
-pub struct WebThemeSettings {
-    pub ui_font: Font,
-    pub buffer_font: Font,
-    pub ui_font_size: Pixels,
-    pub buffer_font_size: Pixels,
-    pub ui_density: UiDensity,
-}
+/// The user's settings: the web client's `settings.json`, kept in memory until the server
+/// stores it.
+#[derive(Default)]
+pub struct UserSettings(SettingsContent);
 
-impl Default for WebThemeSettings {
-    fn default() -> Self {
-        Self {
-            ui_font: font(".ZedSans"),
-            buffer_font: font(".ZedMono"),
-            ui_font_size: px(16.),
-            buffer_font_size: px(15.),
-            ui_density: UiDensity::Default,
+impl Global for UserSettings {}
+
+impl UserSettings {
+    /// Changes the user's settings and applies them, like saving `settings.json` on desktop.
+    pub fn update(cx: &mut App, update: impl FnOnce(&mut SettingsContent)) {
+        let settings = cx.default_global::<Self>();
+        update(&mut settings.0);
+        let content = UserSettingsContent {
+            content: Box::new(settings.0.clone()),
+            ..UserSettingsContent::default()
+        };
+        let text = match serde_json::to_string_pretty(&content) {
+            Ok(text) => text,
+            Err(error) => {
+                log::error!("failed to serialize the user settings: {error}");
+                return;
+            }
+        };
+        let result =
+            SettingsStore::update_global(cx, |store, cx| store.set_user_settings(&text, cx));
+        if let Err(error) = result.result() {
+            log::error!("invalid user settings: {error:#}");
         }
-    }
-}
-
-impl Global for WebThemeSettings {}
-
-impl WebThemeSettings {
-    pub fn update(cx: &mut App, update: impl FnOnce(&mut Self)) {
-        update(cx.default_global::<Self>());
-        cx.refresh_windows();
-    }
-}
-
-/// Reads the theme settings from the [`WebThemeSettings`] global, which `init` sets.
-struct WebThemeSettingsProvider;
-
-impl ThemeSettingsProvider for WebThemeSettingsProvider {
-    fn ui_font<'a>(&'a self, cx: &'a App) -> &'a Font {
-        &cx.global::<WebThemeSettings>().ui_font
-    }
-
-    fn buffer_font<'a>(&'a self, cx: &'a App) -> &'a Font {
-        &cx.global::<WebThemeSettings>().buffer_font
-    }
-
-    fn ui_font_size(&self, cx: &App) -> Pixels {
-        cx.global::<WebThemeSettings>().ui_font_size
-    }
-
-    fn buffer_font_size(&self, cx: &App) -> Pixels {
-        cx.global::<WebThemeSettings>().buffer_font_size
-    }
-
-    fn ui_density(&self, cx: &App) -> UiDensity {
-        cx.global::<WebThemeSettings>().ui_density
     }
 }
 

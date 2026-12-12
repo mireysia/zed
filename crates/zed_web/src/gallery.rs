@@ -11,13 +11,13 @@ use gpui::{
     App, Entity, FocusHandle, Focusable, ScrollHandle, ScrollStrategy, UniformListScrollHandle,
     actions, point, uniform_list,
 };
-use menu::{
-    Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
-};
-use theme::{ActiveTheme, UiDensity};
-use ui::{Divider, ListItem, ListSubHeader, Tooltip, prelude::*};
+use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
+use settings::{FontSize, Settings as _, ThemeName, ThemeSelection};
+use theme::{ActiveTheme, ThemeRegistry, UiDensity};
+use theme_settings::ThemeSettings;
+use ui::{ContextMenu, Divider, DropdownMenu, ListItem, ListSubHeader, Tooltip, prelude::*};
 
-use crate::{HelloZed, WebThemeSettings};
+use crate::{HelloZed, UserSettings};
 
 actions!(
     gallery,
@@ -33,19 +33,11 @@ const KEY_CONTEXT: &str = "Gallery";
 const MIN_FONT_SIZE: f32 = 8.;
 const MAX_FONT_SIZE: f32 = 32.;
 
-/// Binds the gallery's keys. Like Zed's keymap, the menu actions have no context, so that the
-/// focused list or menu handles them.
+/// Binds tab and shift-tab to move the focus, which Zed's keymap binds to menu actions: the
+/// default keymap binds the rest, such as the arrows for the focused list or menu.
 pub fn init(cx: &mut App) {
     crate::bind_keys(
         vec![
-            ("up", Box::new(SelectPrevious), None),
-            ("down", Box::new(SelectNext), None),
-            ("home", Box::new(SelectFirst), None),
-            ("end", Box::new(SelectLast), None),
-            ("enter", Box::new(Confirm), None),
-            ("escape", Box::new(Cancel), None),
-            ("right", Box::new(SelectChild), Some("menu")),
-            ("left", Box::new(SelectParent), Some("menu")),
             ("tab", Box::new(FocusNext), Some(KEY_CONTEXT)),
             ("shift-tab", Box::new(FocusPrevious), Some(KEY_CONTEXT)),
         ],
@@ -242,10 +234,9 @@ impl Gallery {
             )
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let settings = cx.global::<WebThemeSettings>();
-        let font_size_control = |font: FontKind| {
-            let size = font.size(settings);
+    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui_density = ThemeSettings::get_global(cx).ui_density;
+        let font_size_control = |font: FontKind, cx: &App| {
             h_flex()
                 .gap_1()
                 .child(Label::new(font.label()).color(Color::Muted))
@@ -255,7 +246,7 @@ impl Gallery {
                         .tooltip(Tooltip::text("Smaller"))
                         .on_click(move |_, _, cx| font.adjust_size(-1., cx)),
                 )
-                .child(Label::new(format!("{}", f32::from(size))))
+                .child(Label::new(format!("{}", f32::from(font.size(cx)))))
                 .child(
                     IconButton::new(font.control_id("larger"), IconName::Plus)
                         .icon_size(IconSize::Small)
@@ -263,13 +254,40 @@ impl Gallery {
                         .on_click(move |_, _, cx| font.adjust_size(1., cx)),
                 )
         };
-        let density_button = |density: UiDensity, label: &'static str| {
-            Button::new(label, label)
-                .toggle_state(settings.ui_density == density)
-                .on_click(move |_, _, cx| {
-                    WebThemeSettings::update(cx, |settings| settings.ui_density = density);
-                })
-        };
+        let density_button =
+            |label: &'static str, density: UiDensity, setting: settings::UiDensity| {
+                Button::new(label, label)
+                    .toggle_state(ui_density == density)
+                    .on_click(move |_, _, cx| {
+                        UserSettings::update(cx, |settings| {
+                            settings.theme.ui_density = Some(setting);
+                        });
+                    })
+            };
+
+        let theme_name = cx.theme().name.clone();
+        let theme_names = ThemeRegistry::global(cx).list_names();
+        let theme_menu = ContextMenu::build(window, cx, {
+            let theme_name = theme_name.clone();
+            move |mut menu, _, _| {
+                for name in theme_names {
+                    let selected = name == theme_name;
+                    menu = menu.toggleable_entry(
+                        name.clone(),
+                        selected,
+                        IconPosition::Start,
+                        None,
+                        move |_, cx| {
+                            let name = ThemeName(name.as_ref().into());
+                            UserSettings::update(cx, |settings| {
+                                settings.theme.theme = Some(ThemeSelection::Static(name));
+                            });
+                        },
+                    );
+                }
+                menu
+            }
+        });
 
         h_flex()
             .flex_wrap()
@@ -278,15 +296,33 @@ impl Gallery {
             .py_2()
             .border_b_1()
             .border_color(cx.theme().colors().border)
-            .child(font_size_control(FontKind::Ui))
-            .child(font_size_control(FontKind::Buffer))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(Label::new("Theme").color(Color::Muted))
+                    .child(DropdownMenu::new("theme", theme_name, theme_menu)),
+            )
+            .child(font_size_control(FontKind::Ui, cx))
+            .child(font_size_control(FontKind::Buffer, cx))
             .child(
                 h_flex()
                     .gap_1()
                     .child(Label::new("Density").color(Color::Muted))
-                    .child(density_button(UiDensity::Compact, "Compact"))
-                    .child(density_button(UiDensity::Default, "Default"))
-                    .child(density_button(UiDensity::Comfortable, "Comfortable")),
+                    .child(density_button(
+                        "Compact",
+                        UiDensity::Compact,
+                        settings::UiDensity::Compact,
+                    ))
+                    .child(density_button(
+                        "Default",
+                        UiDensity::Default,
+                        settings::UiDensity::Default,
+                    ))
+                    .child(density_button(
+                        "Comfortable",
+                        UiDensity::Comfortable,
+                        settings::UiDensity::Comfortable,
+                    )),
             )
     }
 
@@ -344,20 +380,20 @@ impl FontKind {
         SharedString::from(format!("{font}-font-{control}"))
     }
 
-    fn size(self, settings: &WebThemeSettings) -> Pixels {
+    fn size(self, cx: &App) -> Pixels {
+        let settings = ThemeSettings::get_global(cx);
         match self {
-            FontKind::Ui => settings.ui_font_size,
-            FontKind::Buffer => settings.buffer_font_size,
+            FontKind::Ui => settings.ui_font_size(cx),
+            FontKind::Buffer => settings.buffer_font_size(cx),
         }
     }
 
     fn adjust_size(self, delta: f32, cx: &mut App) {
-        WebThemeSettings::update(cx, |settings| {
-            let size = match self {
-                FontKind::Ui => &mut settings.ui_font_size,
-                FontKind::Buffer => &mut settings.buffer_font_size,
-            };
-            *size = px((f32::from(*size) + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+        let size = f32::from(self.size(cx)) + delta;
+        let size = FontSize(size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+        UserSettings::update(cx, |settings| match self {
+            FontKind::Ui => settings.theme.ui_font_size = Some(size),
+            FontKind::Buffer => settings.theme.buffer_font_size = Some(size),
         });
     }
 }
@@ -370,10 +406,9 @@ impl Focusable for Gallery {
 
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = cx.global::<WebThemeSettings>();
-        let ui_font = settings.ui_font.clone();
         // Like the workspace on desktop: rems follow the UI font size.
-        window.set_rem_size(settings.ui_font_size);
+        let ui_font = theme_settings::setup_ui_font(window, cx);
+        let toolbar = self.render_toolbar(window, cx).into_any_element();
 
         let preview = match self.pages.get(self.selected_page) {
             Some(Page::Component(component)) => self
@@ -400,7 +435,7 @@ impl Render for Gallery {
                     .h_full()
                     .min_w_0()
                     .bg(colors.editor_background)
-                    .child(self.render_toolbar(cx))
+                    .child(toolbar)
                     .child(
                         div()
                             .id("gallery-preview")
