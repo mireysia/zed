@@ -21,6 +21,16 @@ pub use path::PathStyle;
 
 /// Returns the path to the user's home directory.
 ///
+/// The browser has none: on wasm, the paths that derive from it only name files of the web
+/// client's virtual file system, which starts at the root.
+#[cfg(target_family = "wasm")]
+pub fn home_dir() -> &'static PathBuf {
+    static HOME_DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| PathBuf::from("/"));
+    &HOME_DIR
+}
+
+/// Returns the path to the user's home directory.
+///
 /// This crate's own tests see a fixed fake path. Every other build, including
 /// builds with `test-support`, sees the real home directory.
 #[cfg(not(target_family = "wasm"))]
