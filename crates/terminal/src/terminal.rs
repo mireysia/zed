@@ -4,6 +4,7 @@ mod alacritty;
 #[cfg(feature = "mirror")]
 pub mod mirror;
 mod pty_info;
+pub mod remote_process;
 pub mod terminal_settings;
 
 #[cfg(not(windows))]
@@ -27,6 +28,10 @@ use async_channel::{Receiver, Sender};
 use collections::{HashMap, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
+use remote_process::{
+    RemoteOutputReader, RemoteProcess, RemoteProcessMetadata, RemoteProcessRequest, RemoteSignal,
+    RemoteSignalTarget, RemoteTerminal, RemoteTerminalSize,
+};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use task::{HideStrategy, Shell, ShellKind, SpawnInTerminal};
@@ -756,6 +761,12 @@ impl fmt::Debug for TerminalBackendEvent {
 
 enum PtyEvent {
     Event(TerminalBackendEvent, u64),
+    /// A remote terminal's full snapshot, parsed into a new emulator whose events carry this
+    /// generation.
+    AdoptTerm(Arc<AlacrittyTermLock>, u64),
+    RemoteMetadata(RemoteProcessMetadata),
+    /// The remote process can no longer be reached.
+    RemoteDetached,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1031,6 +1042,7 @@ impl TerminalBuilder {
             output_processor: None,
             output_events_tx: Some(events_tx),
             output_generation: 0,
+            newer_generation_events: Vec::new(),
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1321,6 +1333,7 @@ impl TerminalBuilder {
                 output_processor: None,
                 output_events_tx: None,
                 output_generation: 0,
+                newer_generation_events: Vec::new(),
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1384,25 +1397,8 @@ impl TerminalBuilder {
                 pty_write_log: Default::default(),
             };
 
-            if !activation_script.is_empty() && no_task {
-                for activation_script in activation_script {
-                    terminal.write_to_pty(activation_script.into_bytes());
-                    // Simulate enter key press
-                    // NOTE(PowerShell): using `\r\n` will put PowerShell in a continuation mode (infamous >> character)
-                    // and generally mess up the rendering.
-                    terminal.write_to_pty(b"\x0d");
-                }
-                // In order to clear the screen at this point, we have two options:
-                // 1. We can send a shell-specific command such as "clear" or "cls"
-                // 2. We can "echo" a marker message that we will then catch when handling a Wakeup event
-                //    and clear the screen using `terminal.clear()` method
-                // We cannot issue a `terminal.clear()` command at this point as alacritty is evented
-                // and while we have sent the activation script to the pty, it will be executed asynchronously.
-                // Therefore, we somehow need to wait for the activation script to finish executing before we
-                // can proceed with clearing the screen.
-                terminal.write_to_pty(shell_kind.clear_screen_command().as_bytes());
-                // Simulate enter key press
-                terminal.write_to_pty(b"\x0d");
+            if no_task {
+                terminal.write_activation_script(activation_script, shell_kind);
             }
 
             Ok(TerminalBuilder {
@@ -1411,6 +1407,136 @@ impl TerminalBuilder {
             })
         };
         cx.background_spawn(fut)
+    }
+
+    /// A terminal attached to a process on another host. Its output is parsed in the
+    /// background, and its input, size and signals go to the process through `process.sender`.
+    pub fn new_remote(
+        process: RemoteProcess,
+        mode: TerminalMode,
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        path_hyperlink_regexes: Vec<String>,
+        path_hyperlink_timeout: Duration,
+        window_id: u64,
+        activation_script: Vec<String>,
+        path_style: PathStyle,
+        cx: &App,
+    ) -> TerminalBuilder {
+        let (task, completion_tx) = match mode.0 {
+            TerminalModeKind::Interactive => (None, None),
+            TerminalModeKind::InteractiveWithCompletion(completion_tx) => {
+                (None, Some(completion_tx))
+            }
+            TerminalModeKind::Task {
+                state,
+                completion_tx,
+            } => (Some(state), Some(completion_tx)),
+        };
+        let scrolling_history = if task.is_some() {
+            MAX_SCROLL_HISTORY_LINES
+        } else {
+            max_scroll_history_lines
+                .unwrap_or(DEFAULT_SCROLL_HISTORY_LINES)
+                .min(MAX_SCROLL_HISTORY_LINES)
+        };
+        let config = pty_term_config(scrolling_history, cursor_shape);
+        let (events_tx, events_rx) = unbounded();
+        let term = new_term(
+            &config,
+            TerminalBounds::default(),
+            events_tx.clone(),
+            alternate_scroll,
+            0,
+        );
+        let background_executor = cx.background_executor().clone();
+        let reader = RemoteOutputReader::new(
+            term.clone(),
+            config.clone(),
+            alternate_scroll,
+            process.sender.clone(),
+            events_tx.clone(),
+            &background_executor,
+        )
+        .spawn(process.events);
+        let shell = Shell::Program(process.program);
+        let shell_kind = shell.shell_kind(path_style.is_windows());
+
+        let no_task = task.is_none();
+        let terminal = Terminal {
+            task,
+            terminal_type: TerminalType::Remote(RemoteTerminal::new(
+                process.pid,
+                process.sender,
+                reader,
+            )),
+            subprocess: None,
+            completion_tx,
+            term,
+            term_config: config,
+            output_processor: None,
+            // Set so that the events of an emulator replaced by a full snapshot are told apart.
+            output_events_tx: Some(events_tx),
+            output_generation: 0,
+            newer_generation_events: Vec::new(),
+            title_override: None,
+            events: VecDeque::with_capacity(10),
+            last_content: Default::default(),
+            last_mouse: None,
+            mouse_down_position: None,
+            matches: Vec::new(),
+            selection_head: None,
+            breadcrumb_text: String::new(),
+            scroll_px: px(0.),
+            next_link_id: 0,
+            selection_phase: SelectionPhase::Ended,
+            hyperlink_regex_searches: RegexSearches::new(
+                &path_hyperlink_regexes,
+                path_hyperlink_timeout,
+            ),
+            vi_mode_enabled: false,
+            is_remote_terminal: true,
+            last_mouse_move_time: Instant::now(),
+            last_hyperlink_search_position: None,
+            mouse_down_hyperlink: None,
+            #[cfg(windows)]
+            shell_program: None,
+            activation_script: activation_script.clone(),
+            template: CopyTemplate {
+                shell,
+                env: HashMap::default(),
+                cursor_shape,
+                alternate_scroll,
+                max_scroll_history_lines,
+                path_hyperlink_regexes,
+                path_hyperlink_timeout,
+                window_id,
+            },
+            child_exited: None,
+            keyboard_input_sent: false,
+            init_command_startup_marker: None,
+            init_command_startup_tx: None,
+            event_loop_task: Task::ready(Ok(())),
+            background_executor,
+            path_style,
+            cwd_history: Vec::new(),
+            pending_cwd_boundary: None,
+            #[cfg(any(test, feature = "test-support"))]
+            input_log: Vec::new(),
+            #[cfg(test)]
+            suppress_hyperlink_throttle_once: false,
+            #[cfg(any(test, feature = "test-support"))]
+            pty_write_log: Default::default(),
+        };
+        if no_task {
+            terminal.write_activation_script(activation_script, shell_kind);
+        }
+
+        TerminalBuilder {
+            terminal,
+            events_rx,
+        }
     }
 
     pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
@@ -1512,6 +1638,8 @@ enum TerminalType {
         resources: PtyResources,
         info: Arc<PtyProcessInfo>,
     },
+    /// A process on another host, reached through a transport of the caller.
+    Remote(RemoteTerminal),
     DisplayOnly,
 }
 
@@ -1526,6 +1654,9 @@ pub struct Terminal {
     output_processor: Option<OutputParser>,
     output_events_tx: Option<futures::channel::mpsc::UnboundedSender<PtyEvent>>,
     output_generation: u64,
+    /// Events of an emulator that a remote terminal parsed a full snapshot into, kept until the
+    /// terminal adopts that emulator.
+    newer_generation_events: Vec<(TerminalBackendEvent, u64)>,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -1638,7 +1769,58 @@ impl Terminal {
             PtyEvent::Event(event, generation) => {
                 if self.output_events_tx.is_none() || generation == self.output_generation {
                     self.process_event(event, cx);
+                } else if generation > self.output_generation {
+                    self.newer_generation_events.push((event, generation));
                 }
+            }
+            PtyEvent::AdoptTerm(term, generation) => self.adopt_remote_term(term, generation, cx),
+            PtyEvent::RemoteMetadata(metadata) => {
+                if let TerminalType::Remote(remote) = &mut self.terminal_type
+                    && remote.apply_metadata(metadata)
+                {
+                    cx.emit(Event::TitleChanged);
+                }
+            }
+            PtyEvent::RemoteDetached => {
+                if let TerminalType::Remote(remote) = &mut self.terminal_type {
+                    remote.set_detached();
+                }
+                // Unlike an exit, this keeps the terminal open, so that its output can still
+                // be read: only those waiting for the process are told it ended.
+                if let Some(completion_tx) = &self.completion_tx {
+                    completion_tx.try_send(None).ok();
+                }
+                if let Some(task) = &mut self.task {
+                    task.status.register_terminal_exit();
+                }
+                self.complete_init_command_startup_handshake();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Switches a remote terminal to the emulator its full snapshot was parsed into, then
+    /// processes the events that emulator sent meanwhile.
+    fn adopt_remote_term(
+        &mut self,
+        term: Arc<AlacrittyTermLock>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if generation <= self.output_generation {
+            return;
+        }
+        self.adopt_term(term, generation);
+        // The snapshot has the size of the remote terminal; this one may have changed since.
+        self.events
+            .push_back(InternalEvent::Resize(self.last_content.terminal_bounds));
+        self.emit_output_replaced(cx);
+        let events = std::mem::take(&mut self.newer_generation_events);
+        for (event, event_generation) in events {
+            if event_generation == generation {
+                self.process_event(event, cx);
+            } else if event_generation > generation {
+                self.newer_generation_events.push((event, event_generation));
             }
         }
     }
@@ -1721,6 +1903,30 @@ impl Terminal {
         }
     }
 
+    fn write_activation_script(&self, activation_script: Vec<String>, shell_kind: ShellKind) {
+        if activation_script.is_empty() {
+            return;
+        }
+        for activation_script in activation_script {
+            self.write_to_pty(activation_script.into_bytes());
+            // Simulate enter key press
+            // NOTE(PowerShell): using `\r\n` will put PowerShell in a continuation mode (infamous >> character)
+            // and generally mess up the rendering.
+            self.write_to_pty(b"\x0d");
+        }
+        // In order to clear the screen at this point, we have two options:
+        // 1. We can send a shell-specific command such as "clear" or "cls"
+        // 2. We can "echo" a marker message that we will then catch when handling a Wakeup event
+        //    and clear the screen using `terminal.clear()` method
+        // We cannot issue a `terminal.clear()` command at this point as alacritty is evented
+        // and while we have sent the activation script to the pty, it will be executed asynchronously.
+        // Therefore, we somehow need to wait for the activation script to finish executing before we
+        // can proceed with clearing the screen.
+        self.write_to_pty(shell_kind.clear_screen_command().as_bytes());
+        // Simulate enter key press
+        self.write_to_pty(b"\x0d");
+    }
+
     pub fn selection_started(&self) -> bool {
         self.selection_phase == SelectionPhase::Selecting
     }
@@ -1742,12 +1948,15 @@ impl Terminal {
                     self.last_content.terminal_bounds.num_columns() != new_bounds.num_columns();
                 self.last_content.terminal_bounds = new_bounds;
 
-                if let TerminalType::Pty {
-                    resources: PtyResources::Active(pty_tx),
-                    ..
-                } = &self.terminal_type
-                {
-                    pty_tx.resize(new_bounds);
+                match &self.terminal_type {
+                    TerminalType::Pty {
+                        resources: PtyResources::Active(pty_tx),
+                        ..
+                    } => pty_tx.resize(new_bounds),
+                    TerminalType::Remote(remote) => remote.send(RemoteProcessRequest::Resize(
+                        RemoteTerminalSize::from_bounds(new_bounds),
+                    )),
+                    TerminalType::Pty { .. } | TerminalType::DisplayOnly => {}
                 }
 
                 resize(term, new_bounds);
@@ -1764,6 +1973,7 @@ impl Terminal {
             InternalEvent::Clear => {
                 trace!("Clearing");
                 clear_saved_screen(term);
+                self.clear_remote_screen();
                 self.reset_cwd_history();
                 cx.emit(Event::Wakeup);
             }
@@ -2016,18 +2226,28 @@ impl Terminal {
         let Some(generation) = self.output_generation.checked_add(1) else {
             bail!("display output generation exhausted");
         };
-        let bounds = self.last_content.terminal_bounds;
         let term = new_term(
             &self.term_config,
-            bounds,
+            self.last_content.terminal_bounds,
             events_tx.clone(),
             self.template.alternate_scroll,
             generation,
         );
+        self.adopt_term(term, generation);
+        self.write_output(bytes, cx);
+        self.emit_output_replaced(cx);
+        Ok(())
+    }
+
+    /// Swaps in `term`, whose events carry `generation`, and drops what referred to the
+    /// previous emulator.
+    fn adopt_term(&mut self, term: Arc<AlacrittyTermLock>, generation: u64) {
+        let bounds = self.last_content.terminal_bounds;
         self.output_generation = generation;
         self.term = term;
         self.output_processor = None;
-        // The new emulator already has the latest requested size; older resizes can truncate it.
+        // Queued events act on the previous emulator, and its older resizes could truncate the
+        // new one.
         self.events.clear();
         self.last_content = Content {
             terminal_bounds: bounds,
@@ -2050,12 +2270,13 @@ impl Terminal {
         self.mouse_down_hyperlink = None;
         self.cwd_history.clear();
         self.pending_cwd_boundary = None;
-        self.write_output(bytes, cx);
+    }
+
+    fn emit_output_replaced(&self, cx: &mut Context<Self>) {
         cx.emit(Event::BlinkChanged(cursor_blinking(&self.term.lock())));
         cx.emit(Event::BreadcrumbsChanged);
         cx.emit(Event::NewNavigationTarget(None));
         cx.emit(Event::OutputReplaced);
-        Ok(())
     }
 
     pub fn total_lines(&self) -> usize {
@@ -2198,19 +2419,36 @@ impl Terminal {
         let input = input.into();
         #[cfg(any(test, feature = "test-support"))]
         self.pty_write_log.borrow_mut().push(input.to_vec());
-        if let TerminalType::Pty {
-            resources: PtyResources::Active(pty_tx),
-            ..
-        } = &self.terminal_type
-        {
+        let log_input = |input: &[u8]| {
             if log::log_enabled!(log::Level::Debug) {
-                if let Ok(str) = str::from_utf8(&input) {
+                if let Ok(str) = str::from_utf8(input) {
                     log::debug!("Writing to PTY: {:?}", str);
                 } else {
                     log::debug!("Writing to PTY: {:?}", input);
                 }
             }
-            pty_tx.notify(input);
+        };
+        match &self.terminal_type {
+            TerminalType::Pty {
+                resources: PtyResources::Active(pty_tx),
+                ..
+            } => {
+                log_input(&input);
+                pty_tx.notify(input);
+            }
+            TerminalType::Remote(remote) => {
+                log_input(&input);
+                remote.send(RemoteProcessRequest::Input(input.into_owned()));
+            }
+            TerminalType::Pty { .. } | TerminalType::DisplayOnly => {}
+        }
+    }
+
+    /// Clears the screen and history of the remote process too, which keeps them for
+    /// reattaching.
+    fn clear_remote_screen(&self) {
+        if let TerminalType::Remote(remote) = &self.terminal_type {
+            remote.send(RemoteProcessRequest::Clear);
         }
     }
 
@@ -2290,7 +2528,10 @@ impl Terminal {
     }
 
     pub fn is_pty(&self) -> bool {
-        matches!(self.terminal_type, TerminalType::Pty { .. })
+        matches!(
+            self.terminal_type,
+            TerminalType::Pty { .. } | TerminalType::Remote(_)
+        )
     }
 
     pub fn write_init_command_after_startup(
@@ -2316,6 +2557,7 @@ impl Terminal {
         clear_saved_screen(&mut term);
         self.last_content = make_content(&term, &self.last_content);
         drop(term);
+        self.clear_remote_screen();
         self.reset_cwd_history();
         cx.emit(Event::Wakeup);
     }
@@ -3002,6 +3244,10 @@ impl Terminal {
                 .read()
                 .as_ref()
                 .and_then(|process| foreground_process_command_from_argv(&process.argv)),
+            TerminalType::Remote(remote) => remote
+                .foreground
+                .as_ref()
+                .and_then(|process| foreground_process_command_from_argv(&process.argv)),
             TerminalType::DisplayOnly => None,
         }
     }
@@ -3019,7 +3265,7 @@ impl Terminal {
                 .read()
                 .as_ref()
                 .map(|process| process.cwd.clone()),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Remote(_) | TerminalType::DisplayOnly => None,
         }
     }
 
@@ -3088,40 +3334,50 @@ impl Terminal {
                 .title_override
                 .as_ref()
                 .map(|title_override| title_override.to_string())
-                .unwrap_or_else(|| match &self.terminal_type {
-                    TerminalType::Pty { info, .. } => info
-                        .current
-                        .read()
-                        .as_ref()
-                        .map(|fpi| {
-                            let process_file = fpi
-                                .cwd
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-
-                            let argv = fpi.argv.as_slice();
-                            let process_name = format!(
-                                "{}{}",
-                                fpi.name,
-                                if !argv.is_empty() {
-                                    format!(" {}", (argv[1..]).join(" "))
-                                } else {
-                                    "".to_string()
-                                }
-                            );
-                            let (process_file, process_name) = if truncate {
-                                (
-                                    truncate_and_trailoff(&process_file, MAX_CHARS),
-                                    truncate_and_trailoff(&process_name, MAX_CHARS),
-                                )
+                .unwrap_or_else(|| {
+                    let process_title = |process_file: String, name: &str, argv: &[String]| {
+                        let process_name = format!(
+                            "{}{}",
+                            name,
+                            if !argv.is_empty() {
+                                format!(" {}", (argv[1..]).join(" "))
                             } else {
-                                (process_file, process_name)
-                            };
-                            format!("{process_file} — {process_name}")
-                        })
-                        .unwrap_or_else(|| "Terminal".to_string()),
-                    TerminalType::DisplayOnly => "Terminal".to_string(),
+                                "".to_string()
+                            }
+                        );
+                        let (process_file, process_name) = if truncate {
+                            (
+                                truncate_and_trailoff(&process_file, MAX_CHARS),
+                                truncate_and_trailoff(&process_name, MAX_CHARS),
+                            )
+                        } else {
+                            (process_file, process_name)
+                        };
+                        format!("{process_file} — {process_name}")
+                    };
+                    match &self.terminal_type {
+                        TerminalType::Pty { info, .. } => info
+                            .current
+                            .read()
+                            .as_ref()
+                            .map(|fpi| {
+                                let process_file = fpi
+                                    .cwd
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                process_title(process_file, &fpi.name, &fpi.argv)
+                            })
+                            .unwrap_or_else(|| "Terminal".to_string()),
+                        TerminalType::Remote(remote) => remote
+                            .foreground
+                            .as_ref()
+                            .map(|process| {
+                                process_title(remote.cwd_name(), &process.name, &process.argv)
+                            })
+                            .unwrap_or_else(|| "Terminal".to_string()),
+                        TerminalType::DisplayOnly => "Terminal".to_string(),
+                    }
                 }),
         }
     }
@@ -3138,6 +3394,14 @@ impl Terminal {
                     // and wait_for_completed_task can complete
                     info.kill_child_process();
                 }
+                TerminalType::Remote(remote) => {
+                    for target in [RemoteSignalTarget::Foreground, RemoteSignalTarget::Process] {
+                        remote.send(RemoteProcessRequest::Signal {
+                            signal: RemoteSignal::Kill,
+                            target,
+                        });
+                    }
+                }
                 TerminalType::DisplayOnly => {
                     // Non-PTY task terminals own their subprocess directly.
                     if let Some(subprocess) = &self.subprocess {
@@ -3150,13 +3414,11 @@ impl Terminal {
 
     /// Returns whether this terminal still owns its live PTY sender.
     pub fn has_active_pty_resources(&self) -> bool {
-        matches!(
-            self.terminal_type,
-            TerminalType::Pty {
-                resources: PtyResources::Active(_),
-                ..
-            }
-        )
+        match &self.terminal_type {
+            TerminalType::Pty { resources, .. } => matches!(resources, PtyResources::Active(_)),
+            TerminalType::Remote(remote) => remote.is_active(),
+            TerminalType::DisplayOnly => false,
+        }
     }
 
     /// Releases live PTY resources, including the parse buffer used by
@@ -3165,6 +3427,11 @@ impl Terminal {
     ///
     /// Calling this method after the resources have already been released is a no-op.
     pub fn release_pty_resources(&mut self) {
+        if let TerminalType::Remote(remote) = &mut self.terminal_type {
+            remote.release();
+            self.output_processor = None;
+            return;
+        }
         let TerminalType::Pty { resources, info } = &mut self.terminal_type else {
             return;
         };
@@ -3190,9 +3457,21 @@ impl Terminal {
             .detach();
     }
 
+    /// The foreground process of a local terminal. For a remote terminal, the process it
+    /// started, on the host that runs it: no local process has this ID.
     pub fn pid(&self) -> Option<sysinfo::Pid> {
         match &self.terminal_type {
             TerminalType::Pty { info, .. } => info.pid(),
+            TerminalType::Remote(remote) => Some(sysinfo::Pid::from_u32(remote.pid)),
+            TerminalType::DisplayOnly => None,
+        }
+    }
+
+    /// The ID of the process the terminal started, on the host that runs it.
+    pub fn process_id(&self) -> Option<u32> {
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => Some(info.pid_getter().fallback_pid().as_u32()),
+            TerminalType::Remote(remote) => Some(remote.pid),
             TerminalType::DisplayOnly => None,
         }
     }
@@ -3200,7 +3479,7 @@ impl Terminal {
     pub fn pid_getter(&self) -> Option<&ProcessIdGetter> {
         match &self.terminal_type {
             TerminalType::Pty { info, .. } => Some(info.pid_getter()),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Remote(_) | TerminalType::DisplayOnly => None,
         }
     }
 
@@ -3299,6 +3578,12 @@ impl Terminal {
     }
 
     pub fn clone_builder(&self, cx: &App, cwd: Option<PathBuf>) -> Task<Result<TerminalBuilder>> {
+        if matches!(self.terminal_type, TerminalType::Remote(_)) {
+            // Its template would start the remote program locally.
+            return Task::ready(Err(anyhow::anyhow!(
+                "a remote terminal is cloned by opening another one on its host"
+            )));
+        }
         let working_directory = self.working_directory().or_else(|| cwd);
         TerminalBuilder::new(
             working_directory,
@@ -6161,6 +6446,7 @@ mod tests {
                 info.pid_getter().fallback_pid(),
                 info.current.read().is_some()
             ),
+            TerminalType::Remote(remote) => format!("remote pid={}", remote.pid),
             TerminalType::DisplayOnly => "display-only".to_string(),
         });
         panic!(

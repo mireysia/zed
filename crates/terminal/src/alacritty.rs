@@ -278,6 +278,17 @@ impl OutputParser {
     pub(super) fn advance(&mut self, term: &mut AlacrittyTerm, bytes: &[u8]) {
         self.0.advance(term, bytes);
     }
+
+    /// When the synchronized update in progress, if any, must be applied even if it has not
+    /// ended.
+    pub(super) fn sync_deadline(&self) -> Option<std::time::Instant> {
+        self.0.sync_timeout().sync_timeout()
+    }
+
+    /// Applies the synchronized update in progress, if any.
+    pub(super) fn stop_sync(&mut self, term: &mut AlacrittyTerm) {
+        self.0.stop_sync(term);
+    }
 }
 
 pub(super) fn scroll_display(term: &mut AlacrittyTerm, scroll: Scroll) {

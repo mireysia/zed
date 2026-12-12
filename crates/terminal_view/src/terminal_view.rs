@@ -1511,7 +1511,7 @@ impl Item for TerminalView {
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             let terminal = self.terminal().read(cx);
             let title = terminal.title(false);
-            let pid = terminal.pid_getter()?.fallback_pid();
+            let pid = terminal.process_id()?;
 
             move |_, _| {
                 v_flex()
