@@ -64,6 +64,9 @@ use wtransport::{Endpoint, Identity, ServerConfig, endpoint::IncomingSession};
 
 /// Read by `run` to bound how long a project server waits for a client.
 pub(crate) const IDLE_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_IDLE_TIMEOUT_SECS";
+/// Read by `run` to bound the memory of its terminals.
+const TERMINAL_MEMORY_ENV_VAR: &str = "ZED_REMOTE_SERVER_TERMINAL_MEMORY_MB";
+const DEFAULT_TERMINAL_MEMORY_MB: u64 = 512;
 
 const ACCEPT_CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_TYPE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,6 +163,14 @@ pub struct ServeArgs {
     /// Seconds a project server keeps running without a client. 0 means forever.
     #[arg(long, env = "ZED_WEB_IDLE_TIMEOUT", default_value_t = 0)]
     idle_timeout: u64,
+    /// Memory that the terminals of a project server can take for their history and logs, in
+    /// MiB.
+    #[arg(
+        long,
+        env = "ZED_WEB_TERMINAL_MEMORY_MB",
+        default_value_t = DEFAULT_TERMINAL_MEMORY_MB
+    )]
+    terminal_memory_mb: u64,
     /// Address of the internal health routes (plain HTTP).
     #[arg(long, env = "ZED_WEB_HEALTH_LISTEN", default_value = "0.0.0.0:8080")]
     health_listen: SocketAddr,
@@ -329,6 +340,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         &args.pass_env,
         &shell,
         args.idle_timeout,
+        args.terminal_memory_mb,
     )?;
 
     let (identity, tcp_tls) = if let Some(names) = &self_signed_names {
@@ -580,6 +592,7 @@ fn proxy_environment(
     pass_env: &[String],
     shell: &str,
     idle_timeout: u64,
+    terminal_memory_mb: u64,
 ) -> Result<BTreeMap<OsString, OsString>> {
     for name in pass_env {
         anyhow::ensure!(
@@ -609,6 +622,10 @@ fn proxy_environment(
     environment.insert(
         OsString::from(IDLE_TIMEOUT_ENV_VAR),
         OsString::from(idle_timeout.to_string()),
+    );
+    environment.insert(
+        OsString::from(TERMINAL_MEMORY_ENV_VAR),
+        OsString::from(terminal_memory_mb.to_string()),
     );
     Ok(environment)
 }
@@ -1542,7 +1559,7 @@ mod tests {
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
         let environment =
-            proxy_environment(inherited, &["RUSTUP_HOME".to_string()], "/bin/bash", 0)
+            proxy_environment(inherited, &["RUSTUP_HOME".to_string()], "/bin/bash", 0, 64)
                 .expect("valid environment");
         let environment = environment
             .iter()
@@ -1557,16 +1574,18 @@ mod tests {
                 ("RUSTUP_HOME", "/usr/local/rustup"),
                 ("SHELL", "/bin/bash"),
                 (IDLE_TIMEOUT_ENV_VAR, "0"),
+                (TERMINAL_MEMORY_ENV_VAR, "64"),
             ]
         );
 
-        let environment = proxy_environment([], &[], "/bin/sh", 30).expect("valid environment");
+        let environment =
+            proxy_environment([], &[], "/bin/sh", 30, 512).expect("valid environment");
         assert_eq!(
             environment.get(&OsString::from("PATH")),
             Some(&OsString::from(DEFAULT_PATH))
         );
-        assert!(proxy_environment([], &["ZED_WEB_TOKEN".to_string()], "/bin/sh", 0).is_err());
-        assert!(proxy_environment([], &["A=B".to_string()], "/bin/sh", 0).is_err());
+        assert!(proxy_environment([], &["ZED_WEB_TOKEN".to_string()], "/bin/sh", 0, 512).is_err());
+        assert!(proxy_environment([], &["A=B".to_string()], "/bin/sh", 0, 512).is_err());
     }
 
     #[test]

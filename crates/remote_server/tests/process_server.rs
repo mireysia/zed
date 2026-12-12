@@ -71,6 +71,9 @@ impl TerminalSession {
             buffer: Vec::new(),
             output: Vec::new(),
             next_offset: None,
+            snapshots: Vec::new(),
+            metadata: Vec::new(),
+            parse_delay: Duration::ZERO,
         };
         terminal
             .send(terminal_client_frame::Frame::Attach(
@@ -121,13 +124,18 @@ fn new_terminal_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-/// A process stream attached to a terminal.
+/// A process stream attached to a terminal, which acknowledges the output as it reads it.
 struct Terminal {
     send: wtransport::SendStream,
     recv: wtransport::RecvStream,
     buffer: Vec<u8>,
+    /// The output read, and the escape sequences of snapshots.
     output: Vec<u8>,
     next_offset: Option<u64>,
+    snapshots: Vec<proto::TerminalSnapshot>,
+    metadata: Vec<proto::TerminalMetadata>,
+    /// How long parsing each frame takes, for clients slower than the output.
+    parse_delay: Duration,
 }
 
 enum Event {
@@ -196,8 +204,17 @@ impl Terminal {
                     if let Some(next_offset) = self.next_offset {
                         assert_eq!(output.offset, next_offset, "output offsets are contiguous");
                     }
-                    self.next_offset = Some(output.offset + output.data.len() as u64);
+                    let next_offset = output.offset + output.data.len() as u64;
+                    self.next_offset = Some(next_offset);
                     self.output.extend_from_slice(&output.data);
+                    self.acknowledge(next_offset).await?;
+                    return Ok(Event::Output);
+                }
+                terminal_server_frame::Frame::Snapshot(snapshot) => {
+                    self.next_offset = Some(snapshot.offset);
+                    self.output.extend_from_slice(&snapshot.vt);
+                    self.acknowledge(snapshot.offset).await?;
+                    self.snapshots.push(snapshot);
                     return Ok(Event::Output);
                 }
                 terminal_server_frame::Frame::Exit(exit) => return Ok(Event::Exit(exit)),
@@ -206,10 +223,19 @@ impl Terminal {
                         CloseReason::try_from(closed.reason).context("unknown close reason")?,
                     ));
                 }
-                terminal_server_frame::Frame::Metadata(_)
-                | terminal_server_frame::Frame::Snapshot(_) => {}
+                terminal_server_frame::Frame::Metadata(metadata) => self.metadata.push(metadata),
             }
         }
+    }
+
+    async fn acknowledge(&mut self, parsed_offset: u64) -> Result<()> {
+        if !self.parse_delay.is_zero() {
+            tokio::time::sleep(self.parse_delay).await;
+        }
+        self.send(terminal_client_frame::Frame::Ack(proto::TerminalAck {
+            parsed_offset,
+        }))
+        .await
     }
 
     fn output_text(&self) -> String {
@@ -520,5 +546,317 @@ async fn terminals_detached_for_too_long_are_hung_up() -> Result<()> {
     let mut terminal = session.attach(&terminal_id, Some(0)).await?;
     let exit = terminal.wait_for_exit().await?;
     assert_eq!(exit.signal, Some(libc::SIGHUP));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attaching_late_gets_a_snapshot_of_a_long_output() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-million-lines").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(shell_command(
+            &terminal_id,
+            "seq -f '%.0f' 1 1000000; echo END_OF_OUTPUT; sleep 60",
+        ))
+        .await?;
+
+    // Waits for the end of the output without attaching, which would read it all.
+    let mut terminal = loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut terminal = session.attach(&terminal_id, None).await?;
+        terminal.next_event(Instant::now() + TIMEOUT).await?;
+        if terminal.output_text().contains("END_OF_OUTPUT") {
+            break terminal;
+        }
+    };
+    let snapshot = terminal.snapshots.first().context("a full snapshot")?;
+    assert_eq!(
+        proto::terminal_snapshot::Kind::try_from(snapshot.kind)?,
+        proto::terminal_snapshot::Kind::Full
+    );
+    let text = String::from_utf8_lossy(&snapshot.vt);
+    // Each line ends with an erase of the rest of the line.
+    assert!(text.contains("\r\n1000000\x1b[K"));
+    assert!(text.contains("\r\n995000\x1b[K"), "in the history");
+    assert!(
+        !text.contains("\r\n980000\x1b[K"),
+        "beyond the 10 000 lines of history"
+    );
+    assert!(
+        snapshot.vt.len() < 2 * 1024 * 1024,
+        "{} bytes",
+        snapshot.vt.len()
+    );
+    assert!(snapshot.offset > 6_000_000, "after a million lines");
+
+    // The output then resumes from the snapshot.
+    terminal
+        .signal(
+            terminal_signal::Signal::Kill,
+            terminal_signal::Target::Shell,
+        )
+        .await?;
+    assert_eq!(terminal.wait_for_exit().await?.signal, Some(libc::SIGKILL));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshots_restore_the_alternate_screen() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-alternate-screen").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(shell_command(
+            &terminal_id,
+            "printf 'main screen\\n'; printf '\\033[?1049h\\033[2;3Halternate content'; \
+             read line; printf '\\033[?1049lback'; sleep 60",
+        ))
+        .await?;
+    let mut first = session.attach(&terminal_id, Some(0)).await?;
+    first.read_until("alternate content").await?;
+    drop(first);
+
+    let mut terminal = session.attach(&terminal_id, None).await?;
+    terminal.next_event(Instant::now() + TIMEOUT).await?;
+    let snapshot = terminal.snapshots.first().context("a full snapshot")?;
+    let text = String::from_utf8_lossy(&snapshot.vt).into_owned();
+    let main = text.find("main screen").context("the primary screen")?;
+    let switch = text.find("\x1b[?1049h").context("the switch")?;
+    let alternate = text
+        .find("alternate content")
+        .context("the alternate screen")?;
+    assert!(main < switch && switch < alternate, "{text:?}");
+
+    terminal.input("\n").await?;
+    terminal.read_until("back").await?;
+    assert!(terminal.output_text().contains("\x1b[?1049l"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupting_a_flood_shows_the_prompt_quickly() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-flood").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            env: [("PS1".to_string(), "READY> ".to_string())].into(),
+            ..interactive_shell(&terminal_id, 120, 40)
+        })
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.input("yes\n").await?;
+    let flood_end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < flood_end {
+        terminal.next_event(flood_end + TIMEOUT).await?;
+    }
+
+    let interrupted = Instant::now();
+    terminal.input("\x03echo DONE_$((40+2))\n").await?;
+    terminal.read_until("DONE_42").await?;
+    let delay = interrupted.elapsed();
+    eprintln!(
+        "prompt {delay:?} after the interrupt, {} refreshes",
+        terminal.snapshots.len()
+    );
+    assert!(delay < Duration::from_secs(5), "{delay:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_forgets_the_output() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-clear").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(shell_command(
+            &terminal_id,
+            "echo the-secret-value; echo; read line; echo after-clear; sleep 60",
+        ))
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.read_until("the-secret-value").await?;
+    terminal
+        .send(terminal_client_frame::Frame::Clear(proto::TerminalClear {}))
+        .await?;
+    terminal.input("\n").await?;
+    terminal.read_until("after-clear").await?;
+    drop(terminal);
+
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.next_event(Instant::now() + TIMEOUT).await?;
+    assert!(
+        !terminal.snapshots.is_empty(),
+        "the log no longer starts at 0"
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Ok(Event::Output) = terminal.next_event(deadline).await {}
+    let text = terminal.output_text();
+    assert!(text.contains("after-clear"), "{text:?}");
+    assert!(!text.contains("the-secret-value"), "{text:?}");
+    Ok(())
+}
+
+/// The terminal answers nothing: the client does, and it does not here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_never_answers_the_program() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-no-answer").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            program: Some("/bin/bash".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "stty raw -echo; printf '\\033[c\\033[5n\\033[6n\\033[14t\\033]10;?\\007\
+                 \\033]4;1;?\\007\\033[?25$p'; read -t 1 -d '' answer; stty sane; \
+                 printf 'got:%q\\n' \"$answer\""
+                    .to_string(),
+            ],
+            ..shell_command(&terminal_id, "")
+        })
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.read_until("got:").await?;
+    terminal.wait_for_exit().await?;
+    let text = terminal.output_text();
+    assert!(text.contains("got:''"), "{text:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn huge_operating_system_commands_are_bounded() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-huge-osc").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(shell_command(
+            &terminal_id,
+            "printf '\\033]2;'; head -c 10485760 /dev/zero | tr '\\0' a; printf '\\007'; \
+             echo after-the-title; sleep 60",
+        ))
+        .await?;
+    let mut terminal = loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut terminal = session.attach(&terminal_id, None).await?;
+        terminal.next_event(Instant::now() + TIMEOUT).await?;
+        if terminal.output_text().contains("after-the-title") {
+            break terminal;
+        }
+    };
+    let snapshot = terminal.snapshots.first().context("a full snapshot")?;
+    assert!(snapshot.vt.len() < 64 * 1024, "{} bytes", snapshot.vt.len());
+    // The server still answers.
+    terminal.input("").await?;
+    let other_id = new_terminal_id();
+    session
+        .open(shell_command(&other_id, "echo responsive"))
+        .await?;
+    session
+        .attach(&other_id, Some(0))
+        .await?
+        .read_until("responsive")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_follows_the_terminal() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-metadata").await?;
+    let terminal_id = new_terminal_id();
+    let opened = session
+        .open(shell_command(
+            &terminal_id,
+            "printf '\\033]2;my\\001 title\\007'; echo titled; sleep 60",
+        ))
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.read_until("titled").await?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !terminal
+        .metadata
+        .iter()
+        .any(|metadata| metadata.title.is_some())
+    {
+        if terminal.next_event(deadline).await.is_err() {
+            break;
+        }
+    }
+    assert_eq!(terminal.metadata[0].pid, Some(opened.pid));
+    let title = terminal
+        .metadata
+        .iter()
+        .find_map(|metadata| metadata.title.clone());
+    assert_eq!(title.as_deref(), Some("my title"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_share_a_memory_budget() -> Result<()> {
+    // A terminal of 200 columns takes about 50 MB once its history is full.
+    let server = TestServer::start_with(&[], &["--terminal-memory-mb", "64"]).await?;
+    let mut session = TerminalSession::start(&server, "it-budget").await?;
+    let mut opened = 0;
+    let mut refusal = None;
+    for _ in 0..32 {
+        let terminal_id = new_terminal_id();
+        match session
+            .open(proto::TerminalOpen {
+                size: Some(size(200, 50)),
+                ..shell_command(&terminal_id, "sleep 60")
+            })
+            .await
+        {
+            Ok(_) => opened += 1,
+            Err(error) => {
+                refusal = Some(error);
+                break;
+            }
+        }
+    }
+    let refusal = refusal.context("the budget refuses terminals at some point")?;
+    assert!(
+        refusal.to_string().contains("not enough memory"),
+        "{refusal:#}"
+    );
+    // Shortening the history of the detached terminals makes room for more than one.
+    assert!(opened > 1, "{opened} terminals opened");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_clients_get_refreshes_instead_of_the_whole_output() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-slow-client").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(interactive_shell(&terminal_id, 120, 40))
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.parse_delay = Duration::from_millis(20);
+    terminal.input("yes\n").await?;
+    let flood_end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < flood_end {
+        terminal.next_event(flood_end + TIMEOUT).await?;
+    }
+    terminal.parse_delay = Duration::ZERO;
+    terminal.input("\x03echo DONE_$((40+2))\n").await?;
+    terminal.read_until("DONE_42").await?;
+    assert!(
+        !terminal.snapshots.is_empty(),
+        "a client slower than the output gets refreshes"
+    );
+    assert!(terminal.snapshots.iter().all(|snapshot| {
+        proto::terminal_snapshot::Kind::try_from(snapshot.kind)
+            == Ok(proto::terminal_snapshot::Kind::Refresh)
+    }));
+    // Far less than what `yes` wrote meanwhile.
+    assert!(
+        terminal.output.len() < 64 * 1024 * 1024,
+        "{} bytes",
+        terminal.output.len()
+    );
     Ok(())
 }

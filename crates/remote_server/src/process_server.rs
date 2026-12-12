@@ -47,6 +47,13 @@ const KILL_DELAY: Duration = Duration::from_secs(5);
 /// Between the hangup of every terminal and their kill, when the server quits, within the time
 /// the app gives to quit handlers.
 const SHUTDOWN_KILL_DELAY: Duration = Duration::from_millis(100);
+/// Read by the server to bound the memory of all terminals, in MiB.
+const MEMORY_BUDGET_ENV_VAR: &str = "ZED_REMOTE_SERVER_TERMINAL_MEMORY_MB";
+const DEFAULT_MEMORY_BUDGET_MB: u64 = 512;
+/// The history of a terminal, as local terminals keep by default.
+const HISTORY_LIMIT: usize = 10_000;
+/// The history that terminals keep at least when memory runs short.
+const MIN_HISTORY_LIMIT: usize = 100;
 
 const DEFAULT_SIZE: PtySize = PtySize {
     cols: 80,
@@ -68,6 +75,8 @@ pub(crate) struct ProcessServer {
     opening: Mutex<HashMap<Uuid, Shared<Task<OpenResult>>>>,
     next_attachment_id: AtomicU64,
     detached_timeout: Duration,
+    /// Bounds the memory that all terminals can take for their clients, their logs and mirrors.
+    memory_budget: usize,
 }
 
 impl ProcessServer {
@@ -77,11 +86,16 @@ impl ProcessServer {
             .and_then(|seconds| seconds.parse().ok())
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_DETACHED_TIMEOUT);
+        let memory_budget_mb = std::env::var(MEMORY_BUDGET_ENV_VAR)
+            .ok()
+            .and_then(|megabytes| megabytes.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MEMORY_BUDGET_MB);
         Self {
             processes: Mutex::default(),
             opening: Mutex::default(),
             next_attachment_id: AtomicU64::new(1),
             detached_timeout,
+            memory_budget: (memory_budget_mb as usize).saturating_mul(1024 * 1024),
         }
     }
 
@@ -177,6 +191,7 @@ impl ProcessServer {
             paths::home_dir(),
         )?;
         let size = clamp_size(request.size.as_ref());
+        self.make_room(Process::memory_capacity_for(size, HISTORY_LIMIT))?;
         let version = release_channel::AppVersion::global(cx);
         let base_environment = environment.update(cx, |environment, cx| {
             environment.local_directory_environment(&shell, cwd.clone().into(), cx)
@@ -205,7 +220,14 @@ impl ProcessServer {
                     working_dir: Some(cwd.to_string_lossy().into_owned()),
                 };
                 cx.background_spawn(async move {
-                    Process::start(id, &command, program.arg0.as_deref(), &cwd, size)
+                    Process::start(
+                        id,
+                        &command,
+                        program.arg0.as_deref(),
+                        &cwd,
+                        size,
+                        HISTORY_LIMIT,
+                    )
                 })
                 .await
             }
@@ -220,6 +242,65 @@ impl ProcessServer {
             this.processes.lock().insert(id, process.clone());
             Ok(process.open_response(true))
         }))
+    }
+
+    /// Makes room for a terminal of `needed` bytes within the budget: frees the terminals that
+    /// exited, then shortens the history of the largest detached ones.
+    fn make_room(&self, needed: usize) -> Result<()> {
+        let mut processes = self.processes.lock();
+        let total = |processes: &HashMap<Uuid, Arc<Process>>| {
+            processes
+                .values()
+                .map(|process| process.memory_capacity())
+                .sum::<usize>()
+        };
+        if total(&processes) + needed <= self.memory_budget {
+            return Ok(());
+        }
+        processes.retain(|id, process| {
+            if !process.has_exited() {
+                return true;
+            }
+            log::info!("terminal {id} freed early, for the memory of another terminal");
+            process.release();
+            false
+        });
+        let mut detached = processes
+            .values()
+            .filter(|process| process.is_detached())
+            .cloned()
+            .collect::<Vec<_>>();
+        detached.sort_by_key(|process| std::cmp::Reverse(process.memory_capacity()));
+        for process in detached {
+            if total(&processes) + needed <= self.memory_budget {
+                break;
+            }
+            shorten_history(&process, || total(&processes) + needed > self.memory_budget);
+        }
+        anyhow::ensure!(
+            total(&processes) + needed <= self.memory_budget,
+            "not enough memory for another terminal: the terminals already take {} MiB of the \
+             {} MiB budget",
+            total(&processes) / (1024 * 1024),
+            self.memory_budget / (1024 * 1024)
+        );
+        Ok(())
+    }
+
+    /// Resizes `process`, shortening its history when a wider terminal exceeds the budget.
+    fn resize(&self, process: &Process, size: PtySize) {
+        if let Err(error) = process.resize(size) {
+            log::warn!("terminal {}: {error:#}", process.id);
+            return;
+        }
+        let processes = self.processes.lock();
+        let total = || {
+            processes
+                .values()
+                .map(|process| process.memory_capacity())
+                .sum::<usize>()
+        };
+        shorten_history(process, || total() > self.memory_budget);
     }
 
     /// Accepts process streams on `listener`, and frees terminals in time.
@@ -341,6 +422,22 @@ impl ProcessServer {
                 .signal(Signal::SIGKILL, proto::terminal_signal::Target::Shell)
                 .ok();
         }
+    }
+}
+
+/// Halves the history of `process` while `over_budget`, down to a minimum.
+fn shorten_history(process: &Process, over_budget: impl Fn() -> bool) {
+    while over_budget() {
+        let history_limit = process.history_limit();
+        if history_limit <= MIN_HISTORY_LIMIT {
+            return;
+        }
+        let shorter = (history_limit / 2).max(MIN_HISTORY_LIMIT);
+        log::info!(
+            "terminal {}: history shortened to {shorter} lines for memory",
+            process.id
+        );
+        process.set_history_limit(shorter);
     }
 }
 

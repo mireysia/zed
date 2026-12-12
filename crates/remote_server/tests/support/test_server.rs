@@ -33,15 +33,21 @@ impl TestServer {
     /// Retries with other ports: between `free_port` and the server binding it, an outgoing
     /// connection of another test can take the port.
     pub async fn start() -> Result<Self> {
-        Self::start_with_env(&[]).await
+        Self::start_with(&[], &[]).await
     }
 
     /// Starts a server whose project servers get the variables `env` too.
     pub async fn start_with_env(env: &[(&str, &str)]) -> Result<Self> {
+        Self::start_with(env, &[]).await
+    }
+
+    /// Starts a server with the arguments `args` besides the usual ones, whose project servers
+    /// get the variables `env` too.
+    pub async fn start_with(env: &[(&str, &str)], args: &[&str]) -> Result<Self> {
         const ATTEMPTS: usize = 5;
         let mut attempt = 1;
         loop {
-            match Self::try_start(env).await {
+            match Self::try_start(env, args).await {
                 Err(error) if attempt < ATTEMPTS => {
                     eprintln!("the test server did not start, retrying: {error:#}");
                     attempt += 1;
@@ -51,7 +57,7 @@ impl TestServer {
         }
     }
 
-    async fn try_start(env: &[(&str, &str)]) -> Result<Self> {
+    async fn try_start(env: &[(&str, &str)], args: &[&str]) -> Result<Self> {
         // The project server puts its sockets under the home directory, in
         // `Library/Application Support` on macOS, which limits socket paths to 104 bytes: the
         // default temporary directory there is too deep.
@@ -62,7 +68,7 @@ impl TestServer {
         let health_port = free_port()?;
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_remote-server"));
-        command.arg("serve");
+        command.arg("serve").args(args);
         for (name, value) in env {
             command.arg("--pass-env").arg(name).env(name, value);
         }

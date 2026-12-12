@@ -151,6 +151,11 @@ impl MirrorTerm {
         self.listener.0.lock().dropped_answers
     }
 
+    /// The memory of both screens and a full history.
+    pub(crate) fn memory_capacity(columns: usize, lines: usize, history_lines: usize) -> usize {
+        (history_lines + 2 * lines) * columns * size_of::<Cell>()
+    }
+
     pub(crate) fn memory_estimate(&self) -> usize {
         let grid = self.term.grid();
         // Both screens, plus the history.

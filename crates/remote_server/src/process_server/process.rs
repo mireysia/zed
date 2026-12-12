@@ -7,7 +7,10 @@ use std::{
     fs::File,
     io::{self, Read as _, Write as _},
     mem::MaybeUninit,
-    os::{fd::OwnedFd, unix::process::ExitStatusExt as _},
+    os::{
+        fd::{AsRawFd as _, OwnedFd},
+        unix::process::ExitStatusExt as _,
+    },
     path::Path,
     process::Child,
     sync::{
@@ -22,6 +25,7 @@ use nix::{sys::signal::Signal, unistd::Pid};
 use parking_lot::{Condvar, Mutex};
 use remote::command::RemoteCommand;
 use rpc::proto;
+use terminal::mirror::{ForegroundProcess, ForegroundProcessInfo, MirrorSize, TerminalMirror};
 use uuid::Uuid;
 
 use super::{
@@ -43,6 +47,7 @@ pub(crate) struct Process {
     pub(crate) pid: u32,
     pub(crate) program: String,
     master: OwnedFd,
+    foreground: ForegroundProcessInfo,
     pub(super) state: Mutex<ProcessState>,
     output_ended: Condvar,
     input: InputQueue,
@@ -52,6 +57,8 @@ pub(crate) struct Process {
 
 pub(super) struct ProcessState {
     pub(super) log: OutputLog,
+    /// Follows the output, to describe the screen to clients that missed some of it.
+    pub(super) mirror: TerminalMirror,
     size: PtySize,
     output_ended: bool,
     /// Set once the program has exited, before its process is reaped: from then on, no signal
@@ -71,6 +78,7 @@ impl Process {
         arg0: Option<&str>,
         cwd: &Path,
         size: PtySize,
+        history_limit: usize,
     ) -> Result<Arc<Self>> {
         let pty::SpawnedPty { master, mut child } = pty::spawn(command, arg0, cwd, size)?;
         let pid = child.id();
@@ -78,8 +86,10 @@ impl Process {
             id,
             pid,
             program: command.program.clone(),
+            foreground: ForegroundProcessInfo::new(master.as_raw_fd(), pid),
             state: Mutex::new(ProcessState {
                 log: OutputLog::new(OUTPUT_LOG_CAPACITY),
+                mirror: TerminalMirror::new(mirror_size(size), history_limit),
                 size,
                 output_ended: false,
                 exiting: false,
@@ -140,6 +150,36 @@ impl Process {
         self.state.lock().exit.is_some()
     }
 
+    /// The memory the process can take for its clients, its mirror being full.
+    pub(super) fn memory_capacity(&self) -> usize {
+        let state = self.state.lock();
+        OUTPUT_LOG_CAPACITY
+            + TerminalMirror::memory_capacity(state.mirror.size(), state.mirror.history_limit())
+    }
+
+    pub(super) fn memory_capacity_for(size: PtySize, history_limit: usize) -> usize {
+        OUTPUT_LOG_CAPACITY + TerminalMirror::memory_capacity(mirror_size(size), history_limit)
+    }
+
+    pub(super) fn history_limit(&self) -> usize {
+        self.state.lock().mirror.history_limit()
+    }
+
+    pub(super) fn set_history_limit(&self, history_limit: usize) {
+        self.state.lock().mirror.set_history_limit(history_limit);
+    }
+
+    pub(super) fn is_detached(&self) -> bool {
+        self.state.lock().attachment.is_none()
+    }
+
+    pub(super) fn foreground(&self) -> Option<ForegroundProcess> {
+        if self.state.lock().exiting {
+            return None;
+        }
+        self.foreground.load()
+    }
+
     /// Makes `attachment` the attachment of the terminal, closing the previous one.
     pub(super) fn attach(&self, attachment: Arc<Attachment>) {
         let mut state = self.state.lock();
@@ -173,14 +213,18 @@ impl Process {
         }
         pty::resize(std::os::fd::AsFd::as_fd(&self.master), size)
             .context("resizing the terminal")?;
+        // The client resizes at its own time: the next snapshot makes up for the difference.
+        state.mirror.resize(mirror_size(size));
         state.size = size;
         Ok(())
     }
 
-    /// Forgets the output so far, as the client does when it clears the terminal: resuming
-    /// from an offset must not bring it back.
+    /// Forgets the output so far, as the client does when it clears the terminal: neither a
+    /// snapshot nor resuming from an offset brings it back.
     pub(super) fn clear(&self) {
-        self.state.lock().log.clear();
+        let mut state = self.state.lock();
+        state.mirror.clear();
+        state.log.clear();
     }
 
     pub(crate) fn signal(
@@ -203,7 +247,10 @@ impl Process {
 
     /// Drops what the process holds for its attachments, once nothing can attach to it anymore.
     pub(crate) fn release(&self) {
-        self.state.lock().log = OutputLog::new(0);
+        let mut state = self.state.lock();
+        state.log = OutputLog::new(0);
+        state.mirror = TerminalMirror::new(mirror_size(state.size), 0);
+        drop(state);
         self.input.close();
     }
 
@@ -215,6 +262,7 @@ impl Process {
                 Ok(count) => {
                     let mut state = self.state.lock();
                     state.log.push(&buffer[..count]);
+                    state.mirror.advance(&buffer[..count]);
                     if let Some(attachment) = &state.attachment {
                         attachment.wake();
                     }
@@ -304,6 +352,13 @@ impl Process {
         if let Some(attachment) = &state.attachment {
             attachment.wake();
         }
+    }
+}
+
+fn mirror_size(size: PtySize) -> MirrorSize {
+    MirrorSize {
+        columns: size.cols.into(),
+        lines: size.rows.into(),
     }
 }
 

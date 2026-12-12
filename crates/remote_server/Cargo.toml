@@ -77,7 +77,7 @@ smol.workspace = true
 sysinfo.workspace = true
 task.workspace = true
 telemetry.workspace = true
-terminal.workspace = true
+terminal = { workspace = true, features = ["mirror"] }
 util.workspace = true
 worktree.workspace = true
 thiserror.workspace = true

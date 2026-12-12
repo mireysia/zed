@@ -174,7 +174,7 @@ impl PtyProcessInfo {
         false
     }
 
-    fn load(&self) -> Option<ProcessInfo> {
+    pub(crate) fn load(&self) -> Option<ProcessInfo> {
         let process = self.refresh()?;
         let cwd = process.cwd().map_or(PathBuf::new(), |p| p.to_owned());
 

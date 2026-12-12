@@ -3,7 +3,12 @@
 //!
 //! The description is a snapshot: escape sequences that any terminal emulator can replay.
 
-use crate::alacritty::snapshot::MirrorTerm;
+use std::path::PathBuf;
+
+use crate::{
+    alacritty::snapshot::MirrorTerm,
+    pty_info::{ProcessIdGetter, PtyProcessInfo},
+};
 
 /// Changes whenever the escape sequences of a snapshot change meaning.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
@@ -39,17 +44,24 @@ pub struct TerminalMirror {
     parsed: Vec<u8>,
     position: u64,
     boundary: u64,
+    history_limit: usize,
 }
 
 impl TerminalMirror {
-    pub fn new(size: MirrorSize, history_lines: usize) -> Self {
+    pub fn new(size: MirrorSize, history_limit: usize) -> Self {
         Self {
-            term: MirrorTerm::new(size.columns, size.lines, history_lines),
+            term: MirrorTerm::new(size.columns, size.lines, history_limit),
             tracker: SequenceTracker::default(),
             parsed: Vec::new(),
             position: 0,
             boundary: 0,
+            history_limit,
         }
+    }
+
+    /// The memory a mirror of this size can take once its history is full.
+    pub fn memory_capacity(size: MirrorSize, history_limit: usize) -> usize {
+        MirrorTerm::memory_capacity(size.columns, size.lines, history_limit) + MAX_MIRRORED_OSC_LEN
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
@@ -113,13 +125,45 @@ impl TerminalMirror {
         self.term.history_lines()
     }
 
+    pub fn history_limit(&self) -> usize {
+        self.history_limit
+    }
+
     /// Bounds the history, dropping its oldest lines beyond the limit.
-    pub fn set_history_limit(&mut self, history_lines: usize) {
-        self.term.set_history_limit(history_lines);
+    pub fn set_history_limit(&mut self, history_limit: usize) {
+        self.history_limit = history_limit;
+        self.term.set_history_limit(history_limit);
     }
 
     pub fn memory_estimate(&self) -> usize {
         self.term.memory_estimate() + self.tracker.held_osc.capacity()
+    }
+}
+
+/// The program in the foreground of a terminal: the shell, or a program the shell started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForegroundProcess {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+pub struct ForegroundProcessInfo(PtyProcessInfo);
+
+impl ForegroundProcessInfo {
+    /// `master` is the master side of the pseudo-terminal of the process `pid`, which must stay
+    /// open as long as this.
+    pub fn new(master: i32, pid: u32) -> Self {
+        Self(PtyProcessInfo::new(ProcessIdGetter::new(master, pid)))
+    }
+
+    pub fn load(&self) -> Option<ForegroundProcess> {
+        let info = self.0.load()?;
+        Some(ForegroundProcess {
+            name: info.name,
+            argv: info.argv,
+            cwd: info.cwd,
+        })
     }
 }
 
@@ -458,6 +502,23 @@ mod tests {
         }
         assert_eq!(mirror.title().as_deref(), Some("split title"));
         assert!(mirror.at_sequence_boundary());
+    }
+
+    /// A refresh is sent to a client that fell behind: with the history, a slow link would
+    /// never see the end of them.
+    #[test]
+    fn refreshes_never_carry_history() {
+        let mut mirror = TerminalMirror::new(SIZE, 100);
+        for line in 0..50 {
+            mirror.advance(format!("history line {line}\r\n").as_bytes());
+        }
+        let refresh =
+            String::from_utf8_lossy(&mirror.snapshot(SnapshotKind::Refresh, None).vt).into_owned();
+        assert!(!refresh.contains("history line 0\x1b"), "{refresh:?}");
+        assert!(refresh.contains("history line 49"));
+        let full =
+            String::from_utf8_lossy(&mirror.snapshot(SnapshotKind::Full, None).vt).into_owned();
+        assert!(full.contains("history line 0\x1b"));
     }
 
     /// The mirror follows a program that the client answers: answering too would give it two
