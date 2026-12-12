@@ -612,7 +612,7 @@ dependencies = [
 [[package]]
 name = "alacritty_terminal"
 version = "0.26.1-dev"
-source = "git+https://github.com/zed-industries/alacritty?rev=4c129667ce56611becdc82de6e28218c80e2e88f#4c129667ce56611becdc82de6e28218c80e2e88f"
+source = "git+https://github.com/mireysia/alacritty?rev=9ec706aa42edc72fb91932ef4305b293425bebb2#9ec706aa42edc72fb91932ef4305b293425bebb2"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
