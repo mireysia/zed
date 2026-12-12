@@ -3,6 +3,7 @@ use crate::transport::mock::ConnectGuard;
 use crate::{
     RemoteConnectionIdentity, SshConnectionOptions,
     command::RemoteCommand,
+    process_stream::ProcessStream,
     protocol::MessageId,
     proxy::ProxyLaunchError,
     transport::{
@@ -1079,6 +1080,24 @@ impl RemoteClient {
         connection.upload_directory(src_path, dest_path, cx)
     }
 
+    /// Whether the terminals of this connection run in the process server of the remote server,
+    /// reached through [`Self::open_process_stream`], rather than through a command run locally.
+    /// Read from the options, so that the answer holds while reconnecting.
+    pub fn has_process_server(&self) -> bool {
+        matches!(
+            self.connection_options,
+            RemoteConnectionOptions::WebTransport(_)
+        )
+    }
+
+    /// Opens a stream to a terminal of the process server.
+    pub fn open_process_stream(&self, cx: &App) -> Task<Result<ProcessStream>> {
+        let Some(connection) = self.remote_connection() else {
+            return Task::ready(Err(anyhow!("no remote connection")));
+        };
+        connection.open_process_stream(cx)
+    }
+
     pub fn proto_client(&self) -> AnyProtoClient {
         self.client.clone().into()
     }
@@ -1597,6 +1616,10 @@ pub trait RemoteConnection: Send + Sync {
         &self,
         forwards: Vec<(u16, String, u16)>,
     ) -> Result<CommandTemplate>;
+    /// Opens a stream to a terminal of the process server, on connections that have one.
+    fn open_process_stream(&self, _cx: &App) -> Task<Result<ProcessStream>> {
+        Task::ready(Err(anyhow!("this remote connection has no process server")))
+    }
     fn connection_options(&self) -> RemoteConnectionOptions;
     fn path_style(&self) -> PathStyle;
     /// The remote platform (OS and architecture), detected during connection setup.

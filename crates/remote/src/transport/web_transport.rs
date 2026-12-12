@@ -49,7 +49,7 @@ use wtransport::{
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
     RemotePlatform,
-    process_stream::{StreamType, write_stream_type},
+    process_stream::{self, ProcessStream, StreamType, write_stream_type},
     protocol::{MESSAGE_LEN_SIZE, MessageLen},
     proxy::ProxyLaunchError,
     remote_client::{CommandTemplate, Interactive},
@@ -740,6 +740,18 @@ impl RemoteConnection for WebTransportRemoteConnection {
         Err(anyhow!(
             "port forwarding is not supported over WebTransport, use the port preview instead"
         ))
+    }
+
+    fn open_process_stream(&self, cx: &App) -> Task<Result<ProcessStream>> {
+        let Some(connection) = self.session.lock().clone() else {
+            return Task::ready(Err(anyhow!("the WebTransport session is not open")));
+        };
+        Tokio::spawn_result(cx, async move {
+            let (send, recv) = open_process_stream(&connection).await?;
+            let (stream, io) = process_stream::connect(recv, send);
+            tokio::spawn(io);
+            Ok(stream)
+        })
     }
 
     fn connection_options(&self) -> RemoteConnectionOptions {

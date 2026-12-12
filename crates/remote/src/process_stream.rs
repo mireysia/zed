@@ -9,8 +9,15 @@
 //! Frame lengths come from the network, so they are checked against a limit before the frame is
 //! buffered.
 
+use std::pin::pin;
+
 use anyhow::{Context as _, Result};
-use rpc::proto::Message;
+use futures::{
+    StreamExt as _,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    future::{Either, select},
+};
+use rpc::proto::{self, Message};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +189,94 @@ pub async fn read_stream_type<R: AsyncRead + Unpin>(
     Ok(StreamType::from_byte(byte).ok_or(byte))
 }
 
+/// The client side of a process stream, as channels of frames.
+pub struct ProcessStream {
+    /// The frames of the server. Ends when the server ends the stream, after an error if the
+    /// stream broke.
+    pub incoming: UnboundedReceiver<Result<proto::TerminalServerFrame>>,
+    /// Dropping it finishes the stream, once the frames sent before it are written.
+    pub outgoing: UnboundedSender<proto::TerminalClientFrame>,
+}
+
+/// Exchanges the frames of a process stream over `reader` and `writer`, whose type byte is
+/// already written. Returns the stream, and the future that does its I/O, to run on Tokio.
+///
+/// The future is not tied to the stream's owner: when the owner drops the stream, it still
+/// writes the frames sent before, such as the hangup of a closed terminal, and then finishes.
+pub fn connect<R, W>(
+    reader: R,
+    writer: W,
+) -> (ProcessStream, impl Future<Output = ()> + Send + 'static)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (incoming_tx, incoming_rx) = unbounded();
+    let (outgoing_tx, outgoing_rx) = unbounded();
+    let io = async move {
+        let reading = pin!(read_server_frames(reader, incoming_tx));
+        let writing = pin!(write_client_frames(writer, outgoing_rx));
+        match select(reading, writing).await {
+            // The server is done with the stream, so the frames still to send have no effect.
+            Either::Left(((), _)) => {}
+            Either::Right((result, _)) => {
+                if let Err(error) = result {
+                    log::debug!("writing to a process stream: {error:#}");
+                }
+            }
+        }
+    };
+    (
+        ProcessStream {
+            incoming: incoming_rx,
+            outgoing: outgoing_tx,
+        },
+        io,
+    )
+}
+
+/// Reads frames until the server ends the stream. Frames that nobody listens to any more are
+/// dropped without stopping: stopping here would also stop the writer, before it writes the
+/// last frames of the owner.
+async fn read_server_frames<R: AsyncRead + Unpin>(
+    mut reader: R,
+    incoming_tx: UnboundedSender<Result<proto::TerminalServerFrame>>,
+) {
+    let mut decoder = FrameDecoder::new(MAX_SERVER_FRAME_LEN);
+    let mut buffer = vec![0; 64 * 1024];
+    let result = async {
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .await
+                .context("reading a process stream")?;
+            if count == 0 {
+                return decoder.finish();
+            }
+            decoder.push(&buffer[..count]);
+            while let Some(frame) = decoder.next_frame::<proto::TerminalServerFrame>()? {
+                incoming_tx.unbounded_send(Ok(frame)).ok();
+            }
+        }
+    }
+    .await;
+    if let Err(error) = result {
+        incoming_tx.unbounded_send(Err(error)).ok();
+    }
+}
+
+async fn write_client_frames<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut outgoing_rx: UnboundedReceiver<proto::TerminalClientFrame>,
+) -> Result<()> {
+    let mut buffer = Vec::new();
+    while let Some(frame) = outgoing_rx.next().await {
+        write_frame(&mut writer, &mut buffer, &frame).await?;
+    }
+    writer.shutdown().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +407,100 @@ mod tests {
         decoder.push(&3u32.to_le_bytes());
         decoder.push(&[0xff, 0xff, 0xff]);
         assert!(decoder.next_frame::<proto::TerminalClientFrame>().is_err());
+    }
+
+    fn hangup() -> proto::TerminalClientFrame {
+        proto::TerminalClientFrame {
+            frame: Some(terminal_client_frame::Frame::Signal(
+                proto::TerminalSignal {
+                    signal: proto::terminal_signal::Signal::Hangup.into(),
+                    target: proto::terminal_signal::Target::Shell.into(),
+                },
+            )),
+        }
+    }
+
+    async fn read_client_frame(
+        server: &mut tokio::io::DuplexStream,
+    ) -> Option<proto::TerminalClientFrame> {
+        let mut buffer = Vec::new();
+        read_frame(server, &mut buffer, MAX_CLIENT_FRAME_LEN)
+            .await
+            .expect("a valid client frame")
+    }
+
+    #[test]
+    fn connected_streams_exchange_frames() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let (client_reader, client_writer) = tokio::io::split(client);
+        let (mut stream, io) = connect(client_reader, client_writer);
+        let exchange = async move {
+            stream
+                .outgoing
+                .unbounded_send(input(b"ls\r"))
+                .expect("the stream is open");
+            assert_eq!(read_client_frame(&mut server).await, Some(input(b"ls\r")));
+
+            let mut bytes = Vec::new();
+            encode_frame(&output(0, b"hello"), &mut bytes).expect("encoding");
+            encode_frame(&output(5, b" world"), &mut bytes).expect("encoding");
+            for chunk in bytes.chunks(3) {
+                server.write_all(chunk).await.expect("writing");
+            }
+            for expected in [output(0, b"hello"), output(5, b" world")] {
+                let frame = stream.incoming.next().await.expect("a frame");
+                assert_eq!(frame.expect("a valid frame"), expected);
+            }
+
+            // The owner goes away right after hanging up: the hangup still reaches the server,
+            // and the output that crosses it is dropped.
+            stream
+                .outgoing
+                .unbounded_send(hangup())
+                .expect("the stream is open");
+            drop(stream);
+            bytes.clear();
+            encode_frame(&output(11, b"bye"), &mut bytes).expect("encoding");
+            server.write_all(&bytes).await.expect("writing");
+            assert_eq!(read_client_frame(&mut server).await, Some(hangup()));
+            assert_eq!(
+                read_client_frame(&mut server).await,
+                None,
+                "the client finished the stream"
+            );
+        };
+        smol::block_on(futures::future::join(io, exchange));
+    }
+
+    #[test]
+    fn broken_streams_end_with_an_error() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let (client_reader, client_writer) = tokio::io::split(client);
+        let (mut stream, io) = connect(client_reader, client_writer);
+        let exchange = async move {
+            server
+                .write_all(&3u32.to_le_bytes())
+                .await
+                .expect("writing");
+            server.write_all(&[0xff; 3]).await.expect("writing");
+            assert!(matches!(stream.incoming.next().await, Some(Err(_))));
+            assert!(stream.incoming.next().await.is_none());
+
+            let (client, server) = tokio::io::duplex(1024);
+            let (client_reader, client_writer) = tokio::io::split(client);
+            let (mut stream, io) = connect(client_reader, client_writer);
+            let mut bytes = Vec::new();
+            encode_frame(&output(0, b"cut"), &mut bytes).expect("encoding");
+            let mut server = server;
+            server.write_all(&bytes[..6]).await.expect("writing");
+            drop(server);
+            let (_, item) = futures::future::join(io, stream.incoming.next()).await;
+            assert!(
+                matches!(item, Some(Err(_))),
+                "a stream that ends inside a frame is broken"
+            );
+        };
+        smol::block_on(futures::future::join(io, exchange));
     }
 
     #[test]
