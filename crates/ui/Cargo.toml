@@ -13,7 +13,8 @@ name = "ui"
 path = "src/ui.rs"
 
 [dependencies]
-chrono.workspace = true
+# `Local::now` needs the `clock` feature, and `wasmbind` on wasm, where it reads the time from JS.
+chrono = { workspace = true, default-features = true }
 component.workspace = true
 documented.workspace = true
 gpui.workspace = true
