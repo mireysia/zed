@@ -40,6 +40,9 @@ gpui_util.workspace = true
 path = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Compressed assets need zstd, a C library, and a decompression pass at startup. The web client
+# leaves them uncompressed: the server compresses the whole module with brotli instead.
+rust-embed = { workspace = true, features = ["compression"] }
 async_zip.workspace = true
 futures-lite.workspace = true
 futures.workspace = true
