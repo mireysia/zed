@@ -10,9 +10,12 @@ ARG ZED_WEB_SERVER=builder
 FROM rust:1.100.0-bookworm AS builder
 # `.cargo/config.toml` links aarch64-unknown-linux-gnu with `-fuse-ld=lld`, the target on Apple
 # Silicon.
+# Debian's clang also compiles C for wasm32-unknown-unknown, the web client's target, which the
+# `tests` service checks.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang lld \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add wasm32-unknown-unknown
 ENV CC=clang CXX=clang++
 WORKDIR /src
 COPY . .

@@ -50,7 +50,7 @@ ZED_WEB_SERVER=prebuilt docker/web-ide/dev.sh up
 | `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health on `127.0.0.1:8080`. Allowed origins: `http://localhost:4433` and `http://ws-demo:4433` |
 | `wt-client` | Command line WebTransport client (`zed-web-server debug-client`) |
 | `netem` | Shares the network of `ws-demo` and applies `tc netem` to it (cut, loss, latency) |
-| `tests` | Integration tests of the server, on Linux |
+| `tests` | Integration tests of the server, on Linux, and the wasm check of the web client |
 
 ## Scenarios by step
 
@@ -139,7 +139,8 @@ Runs `crates/remote_server/tests/web_transport.rs` (real WebTransport exchanges 
 tickets, probe, resumption, take-over, oversized message, stream types),
 `crates/remote_server/tests/process_server.rs` (terminals, see E8), and the unit tests of the
 `web_server`, `process_server`, `web_transport` and `process_stream` modules and of the terminal
-mirror.
+mirror. It ends with `cargo check --target wasm32-unknown-unknown --package zed_web`: what the web
+client compiles for wasm must not regress.
 
 ### E7 — Resumption and take-over
 

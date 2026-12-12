@@ -74,7 +74,8 @@ services:
       - NET_ADMIN
     command: ["sleep", "infinity"]
 
-  # Integration tests of the server, on Linux: `docker compose run --rm tests`.
+  # Integration tests of the server, on Linux, and the check that the web client still compiles
+  # for wasm: `docker compose run --rm tests`.
   tests:
     build:
       context: ../..
@@ -97,6 +98,7 @@ services:
         process_server
         && cargo test --package remote --lib -- web_transport process_stream
         && cargo test --package terminal --features mirror --lib -- mirror snapshot
+        && cargo check --target wasm32-unknown-unknown --package zed_web
     volumes:
       - ../..:/src:ro
       - cargo-registry:/usr/local/cargo/registry
