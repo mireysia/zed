@@ -9,7 +9,9 @@ mod web_server;
 mod remote_editing_tests;
 
 pub use headless_project::{HeadlessAppState, HeadlessProject};
-pub use web_server::{DebugClientArgs, ServeArgs};
+#[cfg(unix)]
+pub use web_server::DebugClientArgs;
+pub use web_server::ServeArgs;
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Subcommand;
@@ -104,6 +106,7 @@ pub enum Commands {
     /// Serves a workspace to Zed over WebTransport.
     Serve(ServeArgs),
     /// Checks a `serve` endpoint from the command line.
+    #[cfg(unix)]
     DebugClient(DebugClientArgs),
 }
 
@@ -134,6 +137,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         #[cfg(unix)]
         Commands::Exec => execute_command(),
         Commands::Serve(args) => web_server::execute_serve(args),
+        #[cfg(unix)]
         Commands::DebugClient(args) => web_server::execute_debug_client(args),
         Commands::Tcp {
             address,

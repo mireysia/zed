@@ -11,6 +11,9 @@
 //! They inherit none of its configuration: `serve` only knows the hash of the access token,
 //! and passes an environment built from an allowlist.
 
+#[cfg(unix)]
+mod debug_client;
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -45,12 +48,10 @@ use remote::{
     json_log::LogRecord,
     process_stream::{StreamType, read_stream_type},
     web_transport::{
-        self, SESSION_PATH, SessionCloseReason, StreamResetReason, TICKET_LIFETIME, TICKET_PATH,
-        TicketResponse, WebTransportConnectionOptions, read_envelope, read_frame_len,
-        write_envelope,
+        SESSION_PATH, SessionCloseReason, StreamResetReason, TICKET_LIFETIME, TICKET_PATH,
+        TicketResponse, read_frame_len,
     },
 };
-use rpc::proto::{self, EnvelopedMessage as _, REMOTE_SERVER_PROJECT_ID};
 use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
@@ -59,7 +60,7 @@ use tokio::{
     task::JoinSet,
 };
 use url::Url;
-use wtransport::{Endpoint, Identity, ServerConfig, VarInt, endpoint::IncomingSession};
+use wtransport::{Endpoint, Identity, ServerConfig, endpoint::IncomingSession};
 
 /// Read by `run` to bound how long a project server waits for a client.
 pub(crate) const IDLE_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_IDLE_TIMEOUT_SECS";
@@ -193,44 +194,8 @@ impl FromStr for AuthMode {
     }
 }
 
-#[derive(clap::Args, Debug)]
-pub struct DebugClientArgs {
-    /// Base URL of the server, e.g. `https://localhost:4433`.
-    #[arg(long, env = "ZED_WEB_URL")]
-    url: String,
-    /// Hash of the server's self-signed certificate, as printed at startup.
-    #[arg(long, env = "ZED_WEB_CERT_HASH")]
-    cert_hash: Option<String>,
-    /// Access token, read from `ZED_WEB_TOKEN` when absent.
-    #[arg(long, env = "ZED_WEB_TOKEN", hide_env_values = true)]
-    token: String,
-    /// `Origin` sent with the ticket request and the session, `none` to send none. Defaults to
-    /// the origin of the server's own web client.
-    #[arg(long)]
-    origin: Option<String>,
-    /// `Origin` sent with the session only, to check that a ticket only opens a session from
-    /// the origin it was issued to. `none` sends none.
-    #[arg(long)]
-    session_origin: Option<String>,
-    #[command(subcommand)]
-    command: DebugClientCommand,
-}
-
-#[derive(clap::Subcommand, Debug)]
-enum DebugClientCommand {
-    /// Measures the round trip time over a session that does not start a project server.
-    Probe {
-        #[arg(long, default_value_t = 5)]
-        count: u32,
-    },
-    /// Opens a project session, adds the workspace as a worktree and counts its entries.
-    /// Takes over the active session, like any new client.
-    Handshake {
-        /// Directory to add as a worktree, defaults to the server's workspace.
-        #[arg(long)]
-        path: Option<String>,
-    },
-}
+#[cfg(unix)]
+pub use debug_client::{DebugClientArgs, execute_debug_client};
 
 pub fn execute_serve(args: ServeArgs) -> Result<()> {
     init_stdout_logging();
@@ -239,18 +204,6 @@ pub fn execute_serve(args: ServeArgs) -> Result<()> {
         .build()
         .context("starting the Tokio runtime")?;
     runtime.block_on(serve(args))
-}
-
-pub fn execute_debug_client(args: DebugClientArgs) -> Result<()> {
-    env_logger::Builder::new()
-        .filter_level(log::LevelFilter::Warn)
-        .parse_default_env()
-        .init();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting the Tokio runtime")?;
-    runtime.block_on(debug_client(args))
 }
 
 /// Logs one JSON record per line on stdout, the format of the project server's own logs, so
@@ -1340,177 +1293,6 @@ fn sanitize_request_path(path: &str) -> Option<PathBuf> {
         }
     }
     Some(result)
-}
-
-async fn debug_client(args: DebugClientArgs) -> Result<()> {
-    let options = WebTransportConnectionOptions::new(&args.url, args.cert_hash.clone())?;
-    let origin = match args.origin.as_deref() {
-        None => Some(options.origin()),
-        Some("none") => None,
-        Some(origin) => Some(origin.to_string()),
-    };
-    let session_origin = match args.session_origin.as_deref() {
-        None => origin.clone(),
-        Some("none") => None,
-        Some(origin) => Some(origin.to_string()),
-    };
-    let http_client = reqwest_client::ReqwestClient::new();
-    let ticket =
-        web_transport::request_ticket(&http_client, &options, &args.token, origin.as_deref())
-            .await?;
-    println!(
-        "ticket issued to {}: workspace {} on {} {}, shell {}",
-        origin.as_deref().unwrap_or("no origin"),
-        ticket.workspace,
-        ticket.os,
-        ticket.arch,
-        ticket.shell
-    );
-    let session_origin = session_origin.as_deref();
-    match args.command {
-        DebugClientCommand::Probe { count } => {
-            debug_probe(&options, session_origin, &ticket.ticket, count).await
-        }
-        DebugClientCommand::Handshake { path } => {
-            let path = path.unwrap_or(ticket.workspace);
-            debug_handshake(&options, session_origin, &ticket.ticket, &path).await
-        }
-    }
-}
-
-async fn debug_probe(
-    options: &WebTransportConnectionOptions,
-    origin: Option<&str>,
-    ticket: &str,
-    count: u32,
-) -> Result<()> {
-    let (connection, mut send, mut recv) = web_transport::open_session_with_query(
-        options,
-        origin,
-        &[("ticket", ticket), ("probe", "1")],
-    )
-    .await?;
-    let mut buffer = [0; 8];
-    for index in 0..count {
-        let started = Instant::now();
-        send.write_all(&u64::from(index).to_le_bytes()).await?;
-        recv.read_exact(&mut buffer).await?;
-        anyhow::ensure!(
-            u64::from_le_bytes(buffer) == u64::from(index),
-            "the probe echoed unexpected bytes"
-        );
-        println!(
-            "echo {index}: {:.1} ms (QUIC RTT {:.1} ms)",
-            started.elapsed().as_secs_f64() * 1000.0,
-            connection.rtt().as_secs_f64() * 1000.0
-        );
-    }
-    connection.close(VarInt::from_u32(0), b"probe done");
-    Ok(())
-}
-
-async fn debug_handshake(
-    options: &WebTransportConnectionOptions,
-    origin: Option<&str>,
-    ticket: &str,
-    path: &str,
-) -> Result<()> {
-    let started = Instant::now();
-    let (connection, mut send, mut recv) =
-        web_transport::open_session(options, origin, ticket, "debug-client", false).await?;
-    let mut write_buffer = Vec::new();
-    let mut read_buffer = Vec::new();
-
-    write_envelope(
-        &mut send,
-        &mut write_buffer,
-        proto::RemoteStarted {}.into_envelope(0, None, None),
-    )
-    .await?;
-    write_envelope(
-        &mut send,
-        &mut write_buffer,
-        proto::Ping {}.into_envelope(1, None, None),
-    )
-    .await?;
-    write_envelope(
-        &mut send,
-        &mut write_buffer,
-        proto::AddWorktree {
-            path: path.to_string(),
-            project_id: REMOTE_SERVER_PROJECT_ID,
-            visible: true,
-        }
-        .into_envelope(2, None, None),
-    )
-    .await?;
-
-    let mut entry_count = 0;
-    let mut next_message_id = 3;
-    let mut next_worktree_id = 0;
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let envelope = read_envelope(&mut recv, &mut read_buffer)
-                .await?
-                .context("the server closed the control stream")?;
-            if log::log_enabled!(log::Level::Debug) {
-                let description = format!("{:?}", envelope.payload);
-                log::debug!(
-                    "received {}",
-                    description.chars().take(160).collect::<String>()
-                );
-            }
-            match (&envelope.payload, envelope.responding_to) {
-                (Some(proto::envelope::Payload::RemoteStarted(_)), _) => {
-                    println!("server started after {:?}", started.elapsed());
-                }
-                (Some(proto::envelope::Payload::Ack(_)), Some(1)) => {
-                    println!("ping answered after {:?}", started.elapsed());
-                }
-                (Some(proto::envelope::Payload::AddWorktreeResponse(response)), Some(2)) => {
-                    println!(
-                        "worktree {} added: {}",
-                        response.worktree_id, response.canonicalized_path
-                    );
-                }
-                (Some(proto::envelope::Payload::AllocateWorktreeId(_)), _) => {
-                    next_worktree_id += 1;
-                    write_envelope(
-                        &mut send,
-                        &mut write_buffer,
-                        proto::AllocateWorktreeIdResponse {
-                            worktree_id: next_worktree_id,
-                        }
-                        .into_envelope(
-                            next_message_id,
-                            Some(envelope.id),
-                            None,
-                        ),
-                    )
-                    .await?;
-                    next_message_id += 1;
-                }
-                (Some(proto::envelope::Payload::Error(error)), _) => {
-                    anyhow::bail!("server error: {}", error.message);
-                }
-                (Some(proto::envelope::Payload::UpdateWorktree(update)), _) => {
-                    entry_count += update.updated_entries.len();
-                    if update.is_last_update {
-                        println!(
-                            "worktree {:?} scanned: {entry_count} entries after {:?}",
-                            update.root_name,
-                            started.elapsed()
-                        );
-                        return anyhow::Ok(());
-                    }
-                }
-                _ => {}
-            }
-        }
-    })
-    .await;
-    connection.close(VarInt::from_u32(0), b"handshake done");
-    result.context("timed out waiting for the worktree scan")?
 }
 
 #[cfg(test)]
