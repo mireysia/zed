@@ -185,6 +185,28 @@ The server logs show `ticket=<redacted>` instead of tickets, even with `RUST_LOG
 
 Then replay E5: the bench must stay usable.
 
+## Build caches
+
+Builds reuse three caches, shared by every checkout of the repository since the sources are
+always mounted or copied at `/src`:
+
+| Cache | Holds | Size |
+| --- | --- | --- |
+| BuildKit cache mounts (`zed-web-target-<arch>`, cargo registry and git) | `target/` of the image build, crates downloaded by cargo | about 20 GB |
+| Volume `zed-web_tests-target` | `target/` of `./dev.sh test` (dev profile) | about 27 GB |
+| Volumes `zed-web_cargo-registry`, `zed-web_cargo-git` | crates downloaded for the tests | about 1.3 GB |
+
+`./dev.sh reset` keeps them and only deletes the workspace (`zed-web_ws-demo-code`,
+`zed-web_ws-demo-home`). To reclaim the space of old image layers without losing them:
+
+```sh
+docker builder prune --filter 'type!=exec.cachemount'
+```
+
+To delete them for good: `docker volume rm zed-web_tests-target zed-web_cargo-registry
+zed-web_cargo-git` and `docker builder prune --filter type=exec.cachemount` (the latter also
+empties the cache mounts of other projects).
+
 ## macOS notes
 
 - Docker Desktop and OrbStack publish port 4433 over both UDP and TCP. If a VPN or a firewall

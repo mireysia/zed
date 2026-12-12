@@ -173,7 +173,11 @@ case "${1:-help}" in
         netem "tc qdisc del dev eth0 root" || true
         ;;
     down) "${compose[@]}" --profile tools down ;;
-    reset) "${compose[@]}" --profile tools down --volumes ;;
+    reset)
+        # The build caches (cargo registry, target of the tests) stay: rebuilding them takes long.
+        "${compose[@]}" --profile tools down
+        docker volume rm --force zed-web_ws-demo-code zed-web_ws-demo-home >/dev/null
+        ;;
     *)
         cat <<HELP
 Usage: ./dev.sh <command>
@@ -189,7 +193,7 @@ Usage: ./dev.sh <command>
   degrade     5% loss and 300 ms of RTT until restore
   restore     remove the network degradation
   down        stop everything
-  reset       stop everything and delete the volumes
+  reset       stop everything and delete the workspace (demo project, home of dev), not the caches
 HELP
         ;;
 esac
