@@ -27,8 +27,27 @@ struct TestServer {
 }
 
 impl TestServer {
+    /// Retries with other ports: between `free_port` and the server binding it, an outgoing
+    /// connection of another test can take the port.
     async fn start() -> Result<Self> {
-        let home = tempfile::tempdir()?;
+        const ATTEMPTS: usize = 5;
+        let mut attempt = 1;
+        loop {
+            match Self::try_start().await {
+                Err(error) if attempt < ATTEMPTS => {
+                    eprintln!("the test server did not start, retrying: {error:#}");
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn try_start() -> Result<Self> {
+        // The project server puts its sockets under the home directory, in
+        // `Library/Application Support` on macOS, which limits socket paths to 104 bytes: the
+        // default temporary directory there is too deep.
+        let home = tempfile::tempdir_in("/tmp")?;
         let workspace = tempfile::tempdir()?;
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n")?;
         let token_path = home.path().join("token");
