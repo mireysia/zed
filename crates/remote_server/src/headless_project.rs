@@ -80,6 +80,8 @@ pub struct HeadlessProject {
     // Local variant is used within LSP store, but that's a separate entity.
     pub _toolchain_store: Entity<ToolchainStore>,
     pub kernels: HashMap<String, Child>,
+    #[cfg(unix)]
+    pub(crate) process_server: Arc<crate::process_server::ProcessServer>,
     _global_skills: Entity<GlobalSkills>,
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
@@ -395,6 +397,8 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_open_server_settings);
         session.add_entity_request_handler(Self::handle_get_directory_environment);
         session.add_entity_request_handler(Self::handle_get_terminal_shell);
+        #[cfg(unix)]
+        session.add_entity_request_handler(Self::handle_terminal_open);
         session.add_entity_message_handler(Self::handle_toggle_lsp_logs);
         session.add_entity_request_handler(Self::handle_open_image_by_path);
         session.add_entity_request_handler(Self::handle_trust_worktrees);
@@ -505,6 +509,8 @@ impl HeadlessProject {
             profiling_collector: gpui::ProfilingCollector::new(startup_time),
             _toolchain_store: toolchain_store,
             kernels: Default::default(),
+            #[cfg(unix)]
+            process_server: Arc::new(crate::process_server::ProcessServer::new()),
             _global_skills: global_skills,
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
@@ -1552,6 +1558,23 @@ impl HeadlessProject {
             .into_iter()
             .collect();
         Ok(proto::DirectoryEnvironment { environment })
+    }
+
+    #[cfg(unix)]
+    async fn handle_terminal_open(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::TerminalOpen>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::TerminalOpenResponse> {
+        let opened = this.update(&mut cx, |this, cx| {
+            this.process_server.clone().open(
+                envelope.payload,
+                &this.environment,
+                &this.worktree_store,
+                cx,
+            )
+        });
+        opened.await.map_err(|error| anyhow!("{error:#}"))
     }
 
     async fn handle_get_terminal_shell(

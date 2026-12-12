@@ -103,6 +103,13 @@ const INHERITED_ENV_VARS: &[&str] = &[
 ];
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
+/// Whether the processes started by the server inherit `name` from its environment, without it
+/// being passed explicitly.
+pub(crate) fn is_inherited_env_var(name: &str) -> bool {
+    !name.starts_with(CONFIG_ENV_PREFIX)
+        && (INHERITED_ENV_VARS.contains(&name) || name.starts_with("LC_"))
+}
+
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
     /// Address of the WebTransport endpoint (UDP) and of the HTTP routes (TCP).
@@ -600,7 +607,7 @@ fn normalize_origin(origin: &str) -> Result<String> {
 
 /// The login shell of the user running the server, from the user database as a login would:
 /// `$SHELL` is often unset in containers, or left over from another user.
-fn login_shell() -> String {
+pub(crate) fn login_shell() -> String {
     #[cfg(unix)]
     match nix::unistd::User::from_uid(nix::unistd::Uid::current()) {
         // An empty shell field means `/bin/sh`.
@@ -635,10 +642,9 @@ fn proxy_environment(
         .into_iter()
         .filter(|(name, _)| {
             name.to_str().is_some_and(|name| {
-                !name.starts_with(CONFIG_ENV_PREFIX)
-                    && (INHERITED_ENV_VARS.contains(&name)
-                        || name.starts_with("LC_")
-                        || pass_env.iter().any(|passed| passed == name))
+                is_inherited_env_var(name)
+                    || (!name.starts_with(CONFIG_ENV_PREFIX)
+                        && pass_env.iter().any(|passed| passed == name))
             })
         })
         .collect::<BTreeMap<_, _>>();

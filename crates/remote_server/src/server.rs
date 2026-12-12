@@ -1,5 +1,7 @@
 mod global_skills;
 mod headless_project;
+#[cfg(unix)]
+mod process_server;
 mod tcp;
 mod web_server;
 
@@ -207,14 +209,33 @@ fn exec_with_script_fallback(
     working_dir: Option<&str>,
     mut exec: impl FnMut(std::process::Command) -> std::io::Error,
 ) -> std::io::Error {
-    let error = exec(exec_command(
+    match run_with_script_fallback(descriptor, working_dir, |command| {
+        Err::<std::convert::Infallible, _>(exec(command))
+    }) {
+        Ok(never) => match never {},
+        Err(error) => error,
+    }
+}
+
+/// Runs `descriptor` with `run`, which execs or spawns the command it is given. A program
+/// without a shebang fails with `ENOEXEC`: it then runs with `/bin/sh`, as a shell would.
+#[cfg(unix)]
+pub(crate) fn run_with_script_fallback<T>(
+    descriptor: &RemoteCommand,
+    working_dir: Option<&str>,
+    mut run: impl FnMut(std::process::Command) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let error = match run(exec_command(
         descriptor,
         working_dir,
         &descriptor.program,
         &descriptor.args,
-    ));
+    )) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
     if error.raw_os_error() != Some(libc::ENOEXEC) {
-        return error;
+        return Err(error);
     }
     let path = descriptor
         .env
@@ -222,24 +243,27 @@ fn exec_with_script_fallback(
         .map(OsString::from)
         .or_else(|| std::env::var_os("PATH"));
     for candidate in script_candidates(&descriptor.program, path.as_deref()) {
-        let candidate_error = exec(exec_command(
+        let candidate_error = match run(exec_command(
             descriptor,
             working_dir,
             &candidate,
             &descriptor.args,
-        ));
+        )) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
         match candidate_error.raw_os_error() {
             Some(libc::ENOEXEC) => {
                 let args = std::iter::once(candidate.into_os_string())
                     .chain(descriptor.args.iter().map(OsString::from))
                     .collect::<Vec<_>>();
-                return exec(exec_command(descriptor, working_dir, "/bin/sh", &args));
+                return run(exec_command(descriptor, working_dir, "/bin/sh", &args));
             }
             Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES) => {}
-            _ => return candidate_error,
+            _ => return Err(candidate_error),
         }
     }
-    error
+    Err(error)
 }
 
 #[cfg(unix)]
@@ -764,6 +788,8 @@ pub fn execute_run(
         .with_context(|| format!("failed to write pid file: {pid_file:?}"))?;
 
     let listeners = ServerListeners::new(stdin_socket, stdout_socket, stderr_socket)?;
+    #[cfg(unix)]
+    let process_listener = process_server::bind(&process_socket)?;
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)))
@@ -871,6 +897,14 @@ pub fn execute_run(
         });
 
         handle_crash_files_requests(&project, &session);
+        #[cfg(unix)]
+        project
+            .read(cx)
+            .process_server
+            .clone()
+            .listen(process_listener, cx)
+            .context("listening for process streams")
+            .log_err();
 
         cx.background_spawn(async move {
             cleanup_old_binaries_wsl();
