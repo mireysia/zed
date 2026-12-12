@@ -1,0 +1,16 @@
+[
+  {
+    "label": "cargo run",
+    "command": "cargo",
+    "args": ["run"]
+  },
+  {
+    "label": "cargo test",
+    "command": "cargo",
+    "args": ["test"]
+  },
+  {
+    "label": "slow build (60 s)",
+    "command": "for i in $(seq 1 60); do echo \"step $i\"; sleep 1; done"
+  }
+]

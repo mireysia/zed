@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1.7
+
+# Builds zed-web-server from this checkout, then a demo workspace image that runs it.
+# Images are built for the host architecture: arm64 on Apple Silicon, amd64 elsewhere.
+
+# `builder` compiles the server in Docker. On a Linux host, `prebuilt` instead takes a binary
+# already built with `cargo build -p remote_server`, copied to docker/web-ide/prebuilt/.
+ARG ZED_WEB_SERVER=builder
+
+FROM rust:1.100.0-bookworm AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && rm -rf /var/lib/apt/lists/*
+ENV CC=clang CXX=clang++
+WORKDIR /src
+COPY . .
+# `release` for images you keep, `dev` for faster rebuilds while iterating on the server.
+ARG CARGO_PROFILE=release
+ARG TARGETARCH
+# The target directory lives in a BuildKit cache, never on a macOS bind mount: that is much
+# slower through Docker Desktop's file sharing.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target,id=zed-web-target-${TARGETARCH} \
+    cargo build --profile "${CARGO_PROFILE}" --package remote_server --bin remote-server \
+    && profile_dir=$([ "${CARGO_PROFILE}" = dev ] && echo debug || echo "${CARGO_PROFILE}") \
+    && install -D "target/${profile_dir}/remote-server" /opt/zed-web/zed-web-server
+
+FROM scratch AS prebuilt
+COPY docker/web-ide/prebuilt/zed-web-server /opt/zed-web/zed-web-server
+
+FROM ${ZED_WEB_SERVER} AS server
+
+FROM alpine:3.20 AS netem
+RUN apk add --no-cache iproute2
+
+# The rust image already has git and curl, which the demo needs.
+FROM rust:1.100.0-bookworm AS ws-demo
+RUN useradd --create-home --shell /bin/bash dev \
+    && mkdir -p /workspace \
+    && chown dev:dev /workspace
+COPY --from=server /opt/zed-web /opt/zed-web
+COPY docker/web-ide/demo-repo /opt/demo-repo
+COPY docker/web-ide/entrypoint.sh docker/web-ide/wt-client.sh /opt/zed-web/
+USER dev
+# The rust image keeps cargo's home under /usr/local, which `dev` cannot write to.
+ENV CARGO_HOME=/home/dev/.cargo
+WORKDIR /workspace/repo
+EXPOSE 4433/udp 4433/tcp 8080/tcp
+ENTRYPOINT ["/opt/zed-web/entrypoint.sh"]

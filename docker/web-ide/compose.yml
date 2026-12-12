@@ -1,0 +1,100 @@
+# Test bench of the Zed web IDE. See README.md for the scenarios of each step.
+name: zed-web
+
+services:
+  ws-demo:
+    build:
+      context: ../..
+      dockerfile: docker/web-ide/Dockerfile
+      target: ws-demo
+      args:
+        CARGO_PROFILE: ${ZED_WEB_CARGO_PROFILE:-release}
+        ZED_WEB_SERVER: ${ZED_WEB_SERVER:-builder}
+    image: zed-web-demo:dev
+    # Reaps the project servers that the session proxies leave behind when they exit.
+    init: true
+    ports:
+      - "4433:4433/udp"
+      - "4433:4433/tcp"
+      - "127.0.0.1:8080:8080/tcp"
+    environment:
+      ZED_WEB_LISTEN: 0.0.0.0:4433
+      ZED_WEB_WORKSPACE: /workspace/repo
+      ZED_WEB_AUTH: token-file:/run/secrets/zed-token
+      ZED_WEB_SELF_SIGNED: "1"
+      ZED_WEB_SELF_SIGNED_NAMES: ws-demo
+      ZED_WEB_IDLE_TIMEOUT: "0"
+    secrets:
+      - zed-token
+    volumes:
+      - ws-demo-code:/workspace
+      - ws-demo-home:/home/dev
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+
+  # Command line WebTransport client: `docker compose run --rm wt-client probe`.
+  wt-client:
+    image: zed-web-demo:dev
+    profiles: ["tools"]
+    entrypoint: ["/opt/zed-web/wt-client.sh"]
+    environment:
+      ZED_WEB_URL: https://ws-demo:4433
+      ZED_WEB_HTTP_URL: http://ws-demo:4433
+    secrets:
+      - zed-token
+    depends_on:
+      ws-demo:
+        condition: service_healthy
+
+  # Degrades the network of ws-demo, used by `./dev.sh cut` and `./dev.sh degrade`.
+  netem:
+    build:
+      context: ../..
+      dockerfile: docker/web-ide/Dockerfile
+      target: netem
+    image: zed-web-netem:dev
+    profiles: ["tools"]
+    network_mode: "service:ws-demo"
+    cap_add:
+      - NET_ADMIN
+    command: ["sleep", "infinity"]
+
+  # Integration tests of the server, on Linux: `docker compose run --rm tests`.
+  tests:
+    build:
+      context: ../..
+      dockerfile: docker/web-ide/Dockerfile
+      target: builder
+      args:
+        CARGO_PROFILE: dev
+    image: zed-web-builder:dev
+    profiles: ["tools"]
+    working_dir: /src
+    command:
+      - sh
+      - -c
+      - >-
+        cargo test --package remote_server --test web_transport
+        && cargo test --package remote_server --lib web_server
+        && cargo test --package remote --lib web_transport
+    volumes:
+      - ../..:/src:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - tests-target:/target
+    environment:
+      CARGO_TARGET_DIR: /target
+
+secrets:
+  zed-token:
+    file: ./zed-token
+
+volumes:
+  ws-demo-code: {}
+  ws-demo-home: {}
+  cargo-registry: {}
+  cargo-git: {}
+  tests-target: {}
