@@ -860,3 +860,178 @@ async fn slow_clients_get_refreshes_instead_of_the_whole_output() -> Result<()> 
     );
     Ok(())
 }
+
+/// Zed's own terminal, in a window of the test app, attached to a terminal of the server
+/// through the same code as the editor: process stream, translation of its frames, and
+/// remote terminal.
+#[gpui::test]
+async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Entity, VisualTestContext, bounds, point, px, size};
+    use gpui_tokio::Tokio;
+    use project::terminals::attach_process_server_terminal;
+    use remote::process_stream;
+    use terminal::{
+        MouseInputMode, Terminal, TerminalBounds, TerminalBuilder, TerminalMode,
+        terminal_settings::{AlternateScroll, CursorShape},
+    };
+    use util::paths::PathStyle;
+
+    /// Checks `condition` every millisecond, timed by Tokio: a timer of the test scheduler only
+    /// fires when the scheduler wakes up, up to 100 ms late while it waits for other threads,
+    /// and so does the task that reports new output.
+    async fn wait_until(
+        terminal: &Entity<Terminal>,
+        what: &str,
+        condition: impl Fn(&Terminal) -> bool,
+        cx: &mut VisualTestContext,
+    ) -> Duration {
+        let started = Instant::now();
+        loop {
+            let (done, content) = terminal.read_with(cx, |terminal, _| {
+                (condition(terminal), terminal.get_content())
+            });
+            if done {
+                return started.elapsed();
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "timed out waiting for {what}: {content}"
+            );
+            cx.update(|_, cx| {
+                Tokio::spawn(cx, async {
+                    tokio::time::sleep(Duration::from_millis(1)).await
+                })
+            })
+            .await
+            .expect("sleeping on Tokio");
+        }
+    }
+
+    fn input(terminal: &Entity<Terminal>, text: &str, cx: &mut VisualTestContext) {
+        let text = text.as_bytes().to_vec();
+        terminal.update(cx, |terminal, _| terminal.input(text));
+    }
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        let settings_store = settings::SettingsStore::test(cx);
+        cx.set_global(settings_store);
+    });
+    let terminal_id = new_terminal_id();
+    let (server, session, response, stream) = cx
+        .update(|cx| {
+            let terminal_id = terminal_id.clone();
+            Tokio::spawn_result(cx, async move {
+                let server = TestServer::start().await?;
+                let mut session = TerminalSession::start(&server, "it-zed").await?;
+                let response = session
+                    .open(interactive_shell(&terminal_id, 80, 24))
+                    .await?;
+                let (send, recv) =
+                    web_transport::open_process_stream(&session.session.connection).await?;
+                let (stream, io) = process_stream::connect(recv, send);
+                tokio::spawn(io);
+                anyhow::Ok((server, session, response, stream))
+            })
+        })
+        .await
+        .expect("opening a terminal on the server");
+
+    let (completion_tx, completion_rx) = async_channel::bounded(1);
+    let window = cx.add_empty_window();
+    let builder = window.update(|_, cx| {
+        TerminalBuilder::new_remote(
+            attach_process_server_terminal(stream, terminal_id, &response),
+            TerminalMode::interactive_with_completion(completion_tx),
+            CursorShape::default(),
+            AlternateScroll::On,
+            None,
+            Vec::new(),
+            Duration::ZERO,
+            0,
+            Vec::new(),
+            PathStyle::Unix,
+            cx,
+        )
+    });
+    let terminal = window.new(|cx| builder.subscribe(cx));
+    terminal.read_with(window, |terminal, _| {
+        assert!(terminal.is_pty());
+        assert_eq!(terminal.process_id(), Some(response.pid));
+    });
+
+    input(&terminal, "echo zed-$((6 * 7))\r", window);
+    let command = wait_until(
+        &terminal,
+        "a command",
+        |terminal| terminal.get_content().contains("zed-42"),
+        window,
+    )
+    .await;
+    input(&terminal, "k", window);
+    let echo = wait_until(
+        &terminal,
+        "the echo of a key",
+        |terminal| terminal.get_content().trim_end().ends_with('k'),
+        window,
+    )
+    .await;
+    eprintln!("on loopback: command answered in {command:?}, key echoed in {echo:?}");
+    // Erases the key from the line.
+    input(&terminal, "\x15", window);
+
+    let terminal_bounds = TerminalBounds::new(
+        px(20.),
+        px(10.),
+        bounds(point(px(0.), px(0.)), size(px(1000.), px(600.))),
+    );
+    terminal.update_in(window, |terminal, window, cx| {
+        terminal.set_size(terminal_bounds);
+        terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+    });
+    input(&terminal, "stty size\r", window);
+    wait_until(
+        &terminal,
+        "the new size",
+        |terminal| terminal.get_content().contains("30 100"),
+        window,
+    )
+    .await;
+
+    input(&terminal, "sleep 100\r", window);
+    wait_until(
+        &terminal,
+        "the foreground process",
+        |terminal| terminal.foreground_process_command_name().as_deref() == Some("sleep"),
+        window,
+    )
+    .await;
+    input(&terminal, "\x03", window);
+    input(&terminal, "echo interrupted-$((1 + 1))\r", window);
+    let interrupt = wait_until(
+        &terminal,
+        "the prompt after Ctrl-C",
+        |terminal| terminal.get_content().contains("interrupted-2"),
+        window,
+    )
+    .await;
+    eprintln!("on loopback: Ctrl-C on sleep answered in {interrupt:?}");
+
+    input(&terminal, "exit 3\r", window);
+    let status = completion_rx
+        .recv()
+        .await
+        .expect("the terminal reports its exit")
+        .expect("an exit status");
+    assert_eq!(status.code(), Some(3));
+    terminal.read_with(window, |terminal, _| {
+        assert!(terminal.has_active_pty_resources());
+    });
+
+    drop(terminal);
+    window
+        .update(|_, cx| Tokio::spawn(cx, async move { drop((server, session)) }))
+        .await
+        .expect("stopping the server");
+}

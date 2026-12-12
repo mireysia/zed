@@ -10,8 +10,7 @@ use crate::{
     pty_info::{ProcessIdGetter, PtyProcessInfo},
 };
 
-/// Changes whenever the escape sequences of a snapshot change meaning.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub use crate::remote_process::SNAPSHOT_FORMAT_VERSION;
 /// Operating system commands longer than this are dropped from the mirror, which would otherwise
 /// buffer them whole: the parser does not bound them.
 pub const MAX_MIRRORED_OSC_LEN: usize = 64 * 1024;

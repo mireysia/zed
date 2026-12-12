@@ -23,6 +23,10 @@ use crate::{
     terminal_settings::AlternateScroll,
 };
 
+/// Changes whenever the escape sequences of a snapshot change meaning. Clients replay any
+/// version, since a snapshot is made of standard sequences, but a different one is worth a
+/// warning.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 /// Output parsed beyond the last acknowledgment, past which the process is told at once.
 const ACK_THRESHOLD: u64 = 32 * 1024;
 /// How often parsed output is acknowledged at most once the output pauses, so that outputs in
@@ -42,7 +46,7 @@ pub struct RemoteProcess {
     pub sender: RemoteProcessSender,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum RemoteProcessEvent {
     /// Output of the process, `offset` bytes after the start of its output.
     Output {
@@ -150,7 +154,7 @@ impl RemoteProcessSender {
         Self(Arc::new(send))
     }
 
-    pub(crate) fn send(&self, request: RemoteProcessRequest) {
+    pub fn send(&self, request: RemoteProcessRequest) {
         (self.0)(request);
     }
 }

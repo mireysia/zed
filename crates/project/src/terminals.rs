@@ -1,3 +1,5 @@
+mod process_server;
+
 use anyhow::{Context as _, Result};
 use collections::HashMap;
 use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
@@ -20,10 +22,15 @@ use terminal::{
     terminal_settings::TerminalSettings,
 };
 use util::{
-    command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
+    command::new_std_command, get_default_system_shell, get_system_shell, maybe, paths::PathStyle,
+    rel_path::RelPath,
 };
+use uuid::Uuid;
+use worktree::WorktreeId;
 
 use crate::{Project, ProjectPath};
+
+pub use process_server::attach_process_server_terminal;
 
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
@@ -92,6 +99,7 @@ impl Project {
         }
         let settings = TerminalSettings::get(settings_location, cx).clone();
         let detect_venv = settings.detect_venv.as_option().is_some();
+        let worktree_id = settings_location.map(|location| location.worktree_id);
 
         let terminal_mode = TerminalMode::task(spawn_task.clone());
 
@@ -134,7 +142,7 @@ impl Project {
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            env.extend(settings.env.clone());
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -171,39 +179,58 @@ impl Project {
                             (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
                         env.extend(spawn_task.env);
                         match remote_client {
-                            Some(remote_client) => match activation_script.clone() {
-                                activation_script if !activation_script.is_empty() => {
-                                    let separator = shell_kind.sequential_commands_separator();
-                                    let activation_script =
-                                        activation_script.join(&format!("{separator} "));
-                                    let to_run = to_run.expect("activation command was formatted");
+                            Some(remote_client) => {
+                                let remote_shell = match activation_script.clone() {
+                                    activation_script if !activation_script.is_empty() => {
+                                        let separator = shell_kind.sequential_commands_separator();
+                                        let activation_script =
+                                            activation_script.join(&format!("{separator} "));
+                                        let to_run =
+                                            to_run.expect("activation command was formatted");
 
-                                    let arg = format!("{activation_script}{separator} {to_run}");
-                                    let args = shell_kind.args_for_shell(true, arg);
-                                    let shell = remote_client
-                                        .read(cx)
-                                        .shell()
-                                        .unwrap_or_else(get_default_system_shell);
+                                        let arg =
+                                            format!("{activation_script}{separator} {to_run}");
+                                        let args = shell_kind.args_for_shell(true, arg);
+                                        let shell = remote_client
+                                            .read(cx)
+                                            .shell()
+                                            .unwrap_or_else(get_default_system_shell);
 
-                                    create_remote_shell(
-                                        Some((&shell, &args)),
+                                        create_remote_shell(
+                                            Some((&shell, &args)),
+                                            env,
+                                            path,
+                                            worktree_id,
+                                            remote_client,
+                                            cx,
+                                        )?
+                                    }
+                                    _ => create_remote_shell(
+                                        spawn_task
+                                            .command
+                                            .as_ref()
+                                            .map(|command| (command, &spawn_task.args)),
                                         env,
                                         path,
+                                        worktree_id,
                                         remote_client,
                                         cx,
-                                    )?
+                                    )?,
+                                };
+                                match remote_shell {
+                                    RemoteShell::Command(shell, env) => (shell, env),
+                                    RemoteShell::ProcessServer(command) => {
+                                        return anyhow::Ok(open_process_server_terminal(
+                                            command,
+                                            terminal_mode,
+                                            &settings,
+                                            Vec::new(),
+                                            path_style,
+                                            cx,
+                                        ));
+                                    }
                                 }
-                                _ => create_remote_shell(
-                                    spawn_task
-                                        .command
-                                        .as_ref()
-                                        .map(|command| (command, &spawn_task.args)),
-                                    env,
-                                    path,
-                                    remote_client,
-                                    cx,
-                                )?,
-                            },
+                            }
                             None => match activation_script.clone() {
                                 activation_script if !activation_script.is_empty() => {
                                     let separator = shell_kind.sequential_commands_separator();
@@ -330,6 +357,7 @@ impl Project {
         }
         let settings = TerminalSettings::get(settings_location, cx).clone();
         let detect_venv = settings.detect_venv.as_option().is_some();
+        let worktree_id = settings_location.map(|location| location.worktree_id);
         let local_path = if is_via_remote { None } else { path.clone() };
 
         // See create_terminal_task: scope the toolchain lookup to the
@@ -403,7 +431,7 @@ impl Project {
             let shell_program = remote_shell.as_ref().map(Shell::program).unwrap_or(shell);
             let shell_kind = ShellKind::new(&shell_program, path_style.is_windows());
             let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            env.extend(settings.env.clone());
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -437,7 +465,26 @@ impl Project {
                                         Some((program, args))
                                     }
                                 };
-                                create_remote_shell(spawn_command, env, path, remote_client, cx)?
+                                match create_remote_shell(
+                                    spawn_command,
+                                    env,
+                                    path,
+                                    worktree_id,
+                                    remote_client,
+                                    cx,
+                                )? {
+                                    RemoteShell::Command(shell, env) => (shell, env),
+                                    RemoteShell::ProcessServer(command) => {
+                                        return anyhow::Ok(open_process_server_terminal(
+                                            command,
+                                            TerminalMode::interactive(),
+                                            &settings,
+                                            activation_script,
+                                            path_style,
+                                            cx,
+                                        ));
+                                    }
+                                }
                             }
                             None => (settings.shell, env),
                         }
@@ -494,7 +541,9 @@ impl Project {
     ) -> Task<Result<Entity<Terminal>>> {
         // We cannot clone the task's terminal, as it will effectively re-spawn the task, which might not be desirable.
         // For now, create a new shell instead.
-        if terminal.read(cx).task().is_some() {
+        // A terminal of the process server is opened there again, rather than from its template,
+        // which would start its program locally.
+        if terminal.read(cx).task().is_some() || self.has_process_server(cx) {
             return self.create_terminal_shell(cwd, cx);
         }
         let local_path = if self.is_via_remote_server() {
@@ -531,6 +580,12 @@ impl Project {
                 terminal_handle
             })
         })
+    }
+
+    fn has_process_server(&self, cx: &App) -> bool {
+        self.remote_client
+            .as_ref()
+            .is_some_and(|remote_client| remote_client.read(cx).has_process_server())
     }
 
     pub fn terminal_settings<'a>(
@@ -619,6 +674,14 @@ impl Project {
         remote_client: Option<Entity<RemoteClient>>,
         cx: &mut App,
     ) -> Shared<Task<Option<HashMap<String, String>>>> {
+        // The process server builds the environment of its terminals itself, the same way as it
+        // does for language servers: the client only sends what it adds.
+        if remote_client
+            .as_ref()
+            .is_some_and(|remote_client| remote_client.read(cx).has_process_server())
+        {
+            return Task::ready(None).shared();
+        }
         if let Some(path) = &path {
             let shell = Shell::Program(shell.to_string());
             self.environment
@@ -637,19 +700,50 @@ impl Project {
     }
 }
 
+/// How a remote terminal runs.
+enum RemoteShell {
+    /// A local command that reaches the remote host, for SSH, Docker and WSL.
+    Command(Shell, HashMap<String, String>),
+    /// A terminal of the process server of the remote server.
+    ProcessServer(ProcessServerCommand),
+}
+
+struct ProcessServerCommand {
+    remote_client: Entity<RemoteClient>,
+    /// The terminal shell configured on the server when absent.
+    program: Option<String>,
+    args: Vec<String>,
+    /// Added to the environment that the server builds.
+    env: HashMap<String, String>,
+    cwd: Option<String>,
+    /// Where the server reads the terminal settings from.
+    worktree_id: Option<WorktreeId>,
+}
+
 fn create_remote_shell(
     spawn_command: Option<(&String, &Vec<String>)>,
     mut env: HashMap<String, String>,
     working_directory: Option<Arc<Path>>,
+    worktree_id: Option<WorktreeId>,
     remote_client: Entity<RemoteClient>,
     cx: &mut App,
-) -> Result<(Shell, HashMap<String, String>)> {
-    insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
-
+) -> Result<RemoteShell> {
     let (program, args) = match spawn_command {
         Some((program, args)) => (Some(program.clone()), args),
         None => (None, &Vec::new()),
     };
+    if remote_client.read(cx).has_process_server() {
+        return Ok(RemoteShell::ProcessServer(ProcessServerCommand {
+            remote_client,
+            program,
+            args: args.clone(),
+            env,
+            cwd: working_directory.map(|path| path.display().to_string()),
+            worktree_id,
+        }));
+    }
+
+    insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
 
     let command = remote_client.read(cx).build_command(
         program,
@@ -663,7 +757,7 @@ fn create_remote_shell(
     log::debug!("Connecting to a remote server: {:?}", command.program);
     let host = remote_client.read(cx).connection_options().display_name();
 
-    Ok((
+    Ok(RemoteShell::Command(
         Shell::WithArguments {
             program: command.program,
             args: command.args,
@@ -671,6 +765,61 @@ fn create_remote_shell(
         },
         command.env,
     ))
+}
+
+/// Opens a terminal on the process server, then attaches to it through a process stream.
+fn open_process_server_terminal(
+    command: ProcessServerCommand,
+    mode: TerminalMode,
+    settings: &TerminalSettings,
+    activation_script: Vec<String>,
+    path_style: PathStyle,
+    cx: &mut Context<Project>,
+) -> Task<Result<TerminalBuilder>> {
+    let terminal_id = Uuid::new_v4().to_string();
+    let remote_client = command.remote_client.read(cx);
+    let open = remote_client.proto_client().request(proto::TerminalOpen {
+        project_id: proto::REMOTE_SERVER_PROJECT_ID,
+        terminal_id: terminal_id.clone(),
+        kind: proto::TerminalKind::Shell.into(),
+        pty: true,
+        program: command.program,
+        args: command.args,
+        env: command.env.into_iter().collect(),
+        cwd: command.cwd,
+        worktree_id: command.worktree_id.map(WorktreeId::to_proto),
+        // The terminal learns its size once shown, and then resizes the remote one.
+        size: None,
+    });
+    // Opened meanwhile, but attached only once the server has the terminal.
+    let stream = remote_client.open_process_stream(cx);
+    let settings = settings.clone();
+    let window_id = cx.entity_id().as_u64();
+    cx.spawn(async move |_, cx| {
+        let response = open.await.context("opening a terminal on the server")?;
+        let stream = stream.await.context("attaching to the terminal")?;
+        log::debug!(
+            "opened terminal {terminal_id} on the server: {:?} with PID {}",
+            response.program,
+            response.pid
+        );
+        let process = attach_process_server_terminal(stream, terminal_id, &response);
+        Ok(cx.update(|cx| {
+            TerminalBuilder::new_remote(
+                process,
+                mode,
+                settings.cursor_shape,
+                settings.alternate_scroll,
+                settings.max_scroll_history_lines,
+                settings.path_hyperlink_regexes,
+                Duration::from_millis(settings.path_hyperlink_timeout_ms),
+                window_id,
+                activation_script,
+                path_style,
+                cx,
+            )
+        }))
+    })
 }
 
 fn format_task_for_activation(
@@ -907,11 +1056,15 @@ mod tests {
                 None,
                 HashMap::default(),
                 Some(Arc::from(Path::new("/work"))),
+                None,
                 remote_client,
                 cx,
             )
             .unwrap();
-            (title, shell)
+            let RemoteShell::Command(shell, env) = shell else {
+                panic!("a mock connection runs a command");
+            };
+            (title, (shell, env))
         });
         assert_eq!(
             terminal_shell,
