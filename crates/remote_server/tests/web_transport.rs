@@ -177,6 +177,33 @@ async fn probe_echoes_without_starting_a_project() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn probe_echoes_datagrams() -> Result<()> {
+    let server = TestServer::start().await?;
+    let ticket = server.ticket().await?;
+    let (connection, _send, _recv) = web_transport::open_session_with_query(
+        &server.options,
+        Some(&server.origin),
+        &[("ticket", ticket.as_str()), ("probe", "1")],
+    )
+    .await?;
+    // Datagrams can be lost even on loopback: send again until an echo comes back.
+    let echo = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            connection.send_datagram(b"ping")?;
+            let wait = std::time::Duration::from_millis(500);
+            if let Ok(datagram) = tokio::time::timeout(wait, connection.receive_datagram()).await {
+                return anyhow::Ok(datagram?.payload());
+            }
+        }
+    })
+    .await
+    .context("no datagram came back")??;
+    assert_eq!(&echo[..], b"ping");
+    connection.close(wtransport::VarInt::from_u32(0), b"done");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tickets_are_single_use() -> Result<()> {
     let server = TestServer::start().await?;
     let ticket = server.ticket().await?;

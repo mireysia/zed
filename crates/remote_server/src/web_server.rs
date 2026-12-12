@@ -80,6 +80,10 @@ const CONTROL_STREAM_PRIORITY: i32 = 2;
 const PROCESS_STREAM_PRIORITY: i32 = 1;
 const PROXY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_DURATION: Duration = Duration::from_secs(30);
+/// Tells the web client whether its session request reached the WebTransport endpoint.
+const TICKET_STATUS_PATH: &str = "/zed/ticket/status";
+/// A ticket has 64 characters.
+const MAX_TICKET_STATUS_BODY: usize = 256;
 const TICKET_RATE_WINDOW: Duration = Duration::from_secs(10);
 const TICKETS_PER_WINDOW: usize = 20;
 const MAX_IDENTIFIER_LEN: usize = 40;
@@ -284,6 +288,30 @@ struct ServerState {
 struct PendingTicket {
     expiry: Instant,
     origin: String,
+    /// Whether a session request carried the ticket, even one refused before using it up.
+    requested: bool,
+}
+
+/// What the WebTransport endpoint knows of a ticket, for a page whose session failed.
+#[derive(Debug, PartialEq, Eq)]
+enum TicketStatus {
+    /// No session request carried it: UDP does not get through, since the ticket itself came
+    /// over TCP.
+    Waiting,
+    /// A session request carried it, so the server refused or ended that session itself.
+    Requested,
+    /// Used up, expired, or never issued.
+    Unknown,
+}
+
+impl TicketStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Requested => "requested",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -681,6 +709,7 @@ impl ServerState {
             PendingTicket {
                 expiry: now + TICKET_LIFETIME,
                 origin: origin.to_string(),
+                requested: false,
             },
         );
         TicketResponse {
@@ -706,6 +735,22 @@ impl ServerState {
             Some(pending) if pending.origin != origin => Err(TicketRefusal::IssuedToAnotherOrigin),
             Some(_) => Ok(()),
             None => Err(TicketRefusal::InvalidOrExpired),
+        }
+    }
+
+    /// Marks the ticket of a session request as seen, before any check that could refuse it.
+    fn note_session_request(&self, ticket: &str) {
+        if let Some(pending) = self.tickets.lock().get_mut(ticket) {
+            pending.requested = true;
+        }
+    }
+
+    fn ticket_status(&self, ticket: &str) -> TicketStatus {
+        match self.tickets.lock().get(ticket) {
+            Some(pending) if pending.expiry <= Instant::now() => TicketStatus::Unknown,
+            Some(pending) if pending.requested => TicketStatus::Requested,
+            Some(_) => TicketStatus::Waiting,
+            None => TicketStatus::Unknown,
         }
     }
 }
@@ -781,6 +826,7 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         request.not_found().await;
         return Ok(());
     };
+    state.note_session_request(&params.ticket);
     // Browsers attach the origin of the page, and WebTransport has no CORS: this check is what
     // keeps other sites from opening sessions.
     let origin = request.origin().map(ToString::to_string);
@@ -1071,10 +1117,11 @@ fn refuse_stream(
     recv.stop(reason.to_code());
 }
 
-/// Echoes the first bidirectional stream for a while, so that clients can check that UDP gets
-/// through and measure the round trip time without starting a project server.
+/// Echoes the first bidirectional stream and every datagram for a while, so that clients can
+/// check that UDP gets through and measure the round trip time without starting a project
+/// server. Browsers without datagrams, such as Safari on iOS 26.6, measure it on the stream.
 async fn run_probe(connection: wtransport::Connection) -> Result<()> {
-    let echo = async {
+    let echo_stream = async {
         let (mut send, mut recv) = connection.accept_bi().await?;
         let mut buffer = vec![0; 1024];
         while let Some(count) = recv.read(&mut buffer).await? {
@@ -1082,11 +1129,27 @@ async fn run_probe(connection: wtransport::Connection) -> Result<()> {
         }
         anyhow::Ok(())
     };
+    let echo = async {
+        // The datagram echo outlives the stream: it ends with the connection.
+        let ((), never) = tokio::try_join!(echo_stream, echo_probe_datagrams(&connection))?;
+        match never {}
+    };
     match tokio::time::timeout(PROBE_DURATION, echo).await {
         // A probe ends with the client closing the connection, which interrupts the read.
         Ok(Err(_)) if connection.closed().now_or_never().is_some() => Ok(()),
         Ok(result) => result,
         Err(_) => Ok(()),
+    }
+}
+
+/// Returns only when the connection fails or closes.
+async fn echo_probe_datagrams(connection: &wtransport::Connection) -> Result<Infallible> {
+    loop {
+        let datagram = connection.receive_datagram().await?;
+        // Datagrams are unreliable anyway: the client counts a lost echo as a lost datagram.
+        if let Err(error) = connection.send_datagram(datagram.payload()) {
+            log::debug!("probe datagram not echoed: {error}");
+        }
     }
 }
 
@@ -1180,10 +1243,34 @@ async fn handle_http_request(state: &ServerState, request: Request<Incoming>) ->
                 }
             }
         }
+        (&Method::POST, TICKET_STATUS_PATH) => {
+            let origin = request_origin(request.headers());
+            if !state.is_origin_allowed(origin) {
+                log::warn!("refused a ticket status request: origin {origin:?} not allowed");
+                return plain_response(StatusCode::FORBIDDEN, "origin not allowed\n");
+            }
+            // The ticket travels in the body: in the query, it would end up in logs.
+            let body = http_body_util::Limited::new(request.into_body(), MAX_TICKET_STATUS_BODY);
+            let ticket = match body.collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(error) => {
+                    log::debug!("reading a ticket status request: {error}");
+                    return plain_response(StatusCode::BAD_REQUEST, "unreadable body\n");
+                }
+            };
+            let ticket = String::from_utf8_lossy(&ticket);
+            let body = serde_json::json!({ "status": state.ticket_status(ticket.trim()).as_str() });
+            let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+            set_header(&mut response, header::CONTENT_TYPE, "application/json");
+            set_header(&mut response, header::CACHE_CONTROL, "no-store");
+            response
+        }
         (&Method::GET, "/zed/dev-info") => {
             let body = serde_json::json!({
                 "certificate_hash": state.certificate_hash,
                 "port": state.port,
+                // The web client asks for a token only when the server checks one.
+                "token_required": state.token_hash.is_some(),
             });
             let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
             set_header(&mut response, header::CONTENT_TYPE, "application/json");
@@ -1459,6 +1546,26 @@ mod tests {
             state.consume_ticket("forged", ORIGIN),
             Err(TicketRefusal::InvalidOrExpired)
         );
+    }
+
+    #[test]
+    fn ticket_status_tells_whether_a_session_request_carried_it() {
+        let state = test_state(Some("secret"));
+        let ticket = state.issue_ticket(ORIGIN).ticket;
+        assert_eq!(state.ticket_status(&ticket), TicketStatus::Waiting);
+        // Seen even when the request is then refused, e.g. for its origin.
+        state.note_session_request(&ticket);
+        assert_eq!(state.ticket_status(&ticket), TicketStatus::Requested);
+        assert_eq!(state.consume_ticket(&ticket, ORIGIN), Ok(()));
+        assert_eq!(state.ticket_status(&ticket), TicketStatus::Unknown);
+        state.note_session_request("forged");
+        assert_eq!(state.ticket_status("forged"), TicketStatus::Unknown);
+
+        let expired = state.issue_ticket(ORIGIN).ticket;
+        if let Some(pending) = state.tickets.lock().get_mut(&expired) {
+            pending.expiry = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(state.ticket_status(&expired), TicketStatus::Unknown);
     }
 
     #[test]
