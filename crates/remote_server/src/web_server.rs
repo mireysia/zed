@@ -333,7 +333,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
     if let Some(session) = state.active_session.lock().take() {
         session.take_over.send(()).ok();
     }
-    endpoint.close(SessionCloseReason::ServerShutdown.to_code(), b"server shutdown");
+    endpoint.close(
+        SessionCloseReason::ServerShutdown.to_code(),
+        b"server shutdown",
+    );
     tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle())
         .await
         .ok();
@@ -360,19 +363,18 @@ fn tcp_tls_acceptor(identity: &Identity) -> Result<tokio_rustls::TlsAcceptor> {
         .certificate_chain()
         .as_slice()
         .iter()
-        .map(|certificate| {
-            rustls::pki_types::CertificateDer::from(certificate.der().to_vec())
-        })
+        .map(|certificate| rustls::pki_types::CertificateDer::from(certificate.der().to_vec()))
         .collect::<Vec<_>>();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
         identity.private_key().secret_der().to_vec().into(),
     );
-    let mut config =
-        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(certificates, key)
-            .context("configuring TLS for the HTTP routes")?;
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certificates, key)
+    .context("configuring TLS for the HTTP routes")?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
@@ -542,7 +544,14 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         params.reconnect
     );
 
-    let result = relay_session(&state, &connection, &identifier, params.reconnect, take_over_rx).await;
+    let result = relay_session(
+        &state,
+        &connection,
+        &identifier,
+        params.reconnect,
+        take_over_rx,
+    )
+    .await;
     {
         let mut active_session = state.active_session.lock();
         if active_session
@@ -564,7 +573,10 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         }
     };
     log::info!("session {session_id} closed: {close_reason:?}");
-    connection.close(close_reason.to_code(), format!("{close_reason:?}").as_bytes());
+    connection.close(
+        close_reason.to_code(),
+        format!("{close_reason:?}").as_bytes(),
+    );
     Ok(())
 }
 
@@ -747,10 +759,9 @@ async fn handle_http_request(state: &ServerState, request: Request<Incoming>) ->
                     set_header(&mut response, header::CACHE_CONTROL, "no-store");
                     response
                 }
-                Err(error) => plain_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("{error}\n"),
-                ),
+                Err(error) => {
+                    plain_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error}\n"))
+                }
             }
         }
         (&Method::GET, "/zed/dev-info") => {
@@ -1000,7 +1011,11 @@ async fn debug_handshake(
                         proto::AllocateWorktreeIdResponse {
                             worktree_id: next_worktree_id,
                         }
-                        .into_envelope(next_message_id, Some(envelope.id), None),
+                        .into_envelope(
+                            next_message_id,
+                            Some(envelope.id),
+                            None,
+                        ),
                     )
                     .await?;
                     next_message_id += 1;
@@ -1044,20 +1059,27 @@ mod tests {
 
     #[test]
     fn request_paths_stay_in_the_bundle() {
-        assert_eq!(sanitize_request_path("/"), Some(PathBuf::from("index.html")));
+        assert_eq!(
+            sanitize_request_path("/"),
+            Some(PathBuf::from("index.html"))
+        );
         assert_eq!(
             sanitize_request_path("/assets/app-1234.wasm"),
             Some(PathBuf::from("assets/app-1234.wasm"))
         );
         assert_eq!(sanitize_request_path("/../secret"), None);
         assert_eq!(sanitize_request_path("/assets/%2e%2e/%2e%2e/secret"), None);
-        assert_eq!(sanitize_request_path("//etc/passwd"), Some(PathBuf::from("etc/passwd")));
+        assert_eq!(
+            sanitize_request_path("//etc/passwd"),
+            Some(PathBuf::from("etc/passwd"))
+        );
     }
 
     #[test]
     fn session_requests_are_parsed() {
-        let params = parse_session_request("/zed/session?ticket=abc&session=workspace-1&reconnect=1")
-            .expect("valid request");
+        let params =
+            parse_session_request("/zed/session?ticket=abc&session=workspace-1&reconnect=1")
+                .expect("valid request");
         assert_eq!(params.ticket, "abc");
         assert_eq!(params.identifier.as_deref(), Some("workspace-1"));
         assert!(params.reconnect);

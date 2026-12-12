@@ -91,9 +91,11 @@ impl TestServer {
 
     async fn ticket(&self) -> Result<String> {
         let http_client = reqwest_client::ReqwestClient::new();
-        Ok(web_transport::request_ticket(&http_client, &self.options, TOKEN)
-            .await?
-            .ticket)
+        Ok(
+            web_transport::request_ticket(&http_client, &self.options, TOKEN)
+                .await?
+                .ticket,
+        )
     }
 
     async fn open(&self, identifier: &str, reconnect: bool) -> Result<Session> {
@@ -164,11 +166,7 @@ fn is_remote_started(envelope: &Envelope) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn health_and_ticket_routes() -> Result<()> {
     let server = TestServer::start().await?;
-    let health = reqwest_get(&format!(
-        "http://127.0.0.1:{}/healthz",
-        server.health_port
-    ))
-    .await?;
+    let health = reqwest_get(&format!("http://127.0.0.1:{}/healthz", server.health_port)).await?;
     assert_eq!(health.trim(), "ok");
 
     let http_client = reqwest_client::ReqwestClient::new();

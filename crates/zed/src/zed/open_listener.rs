@@ -1499,7 +1499,9 @@ mod tests {
         let request = cx.update(|cx| {
             OpenRequest::parse(
                 RawOpenRequest {
-                    urls: vec![format!("zed-web://localhost:4433/workspace/repo?cert={hash}")],
+                    urls: vec![format!(
+                        "zed-web://localhost:4433/workspace/repo?cert={hash}"
+                    )],
                     ..Default::default()
                 },
                 cx,

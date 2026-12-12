@@ -21,7 +21,9 @@ pub enum RemoteConnectionIdentity<'a> {
         url: Cow<'a, str>,
     },
     #[cfg(any(test, feature = "test-support"))]
-    Mock { id: u64 },
+    Mock {
+        id: u64,
+    },
 }
 
 impl RemoteConnectionIdentity<'_> {

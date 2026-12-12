@@ -268,7 +268,11 @@ pub async fn open_session(
     ticket: &str,
     identifier: &str,
     reconnect: bool,
-) -> Result<(wtransport::Connection, wtransport::SendStream, wtransport::RecvStream)> {
+) -> Result<(
+    wtransport::Connection,
+    wtransport::SendStream,
+    wtransport::RecvStream,
+)> {
     open_session_with_query(
         options,
         &[
@@ -285,7 +289,11 @@ pub async fn open_session(
 pub async fn open_session_with_query(
     options: &WebTransportConnectionOptions,
     query: &[(&str, &str)],
-) -> Result<(wtransport::Connection, wtransport::SendStream, wtransport::RecvStream)> {
+) -> Result<(
+    wtransport::Connection,
+    wtransport::SendStream,
+    wtransport::RecvStream,
+)> {
     // The default dual-stack socket needs IPv6, which containers often disable.
     let endpoint = match Endpoint::client(client_config(options, None)?) {
         Ok(endpoint) => endpoint,
@@ -680,7 +688,11 @@ mod tests {
                 .expect("url should parse");
         assert_eq!(options.ticket_url(), "http://ws-demo:4433/zed/ticket");
         assert_eq!(
-            options.session_url(&[("ticket", "abc"), ("session", "workspace-1"), ("reconnect", "1")]),
+            options.session_url(&[
+                ("ticket", "abc"),
+                ("session", "workspace-1"),
+                ("reconnect", "1")
+            ]),
             "https://ws-demo:4433/zed/session?ticket=abc&session=workspace-1&reconnect=1"
         );
     }
@@ -694,7 +706,10 @@ mod tests {
             SessionCloseReason::ServerShutdown,
             SessionCloseReason::ProtocolError,
         ] {
-            assert_eq!(SessionCloseReason::from_code(reason.to_code()), Some(reason));
+            assert_eq!(
+                SessionCloseReason::from_code(reason.to_code()),
+                Some(reason)
+            );
         }
         assert_eq!(SessionCloseReason::from_code(VarInt::from_u32(0)), None);
     }
