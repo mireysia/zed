@@ -92,8 +92,11 @@ services:
       - -c
       - >-
         cargo test --package remote_server --features debug-embed --test web_transport
-        && cargo test --package remote_server --features debug-embed --lib web_server
-        && cargo test --package remote --lib web_transport
+        && cargo test --package remote_server --features debug-embed --test process_server
+        && cargo test --package remote_server --features debug-embed --lib -- web_server
+        process_server
+        && cargo test --package remote --lib -- web_transport process_stream
+        && cargo test --package terminal --features mirror --lib -- mirror snapshot
     volumes:
       - ../..:/src:ro
       - cargo-registry:/usr/local/cargo/registry

@@ -39,13 +39,16 @@ FROM ${ZED_WEB_SERVER} AS server
 FROM alpine:3.20 AS netem
 RUN apk add --no-cache iproute2
 
-# The rust image already has git and curl, which the demo needs.
+# The rust image already has git and curl, which the demo needs. vim and htop exercise terminals.
 FROM rust:1.100.0-bookworm AS ws-demo
 # The project server takes its environment from a login shell, whose /etc/profile resets PATH
 # without cargo: rust-analyzer then fails to load the workspace. It also needs the standard
 # library sources, which the image's minimal profile leaves out.
 # The hash of the access token is mounted in /run/zed-web, which only root can enter: the
 # entrypoint starts as root to open it, then drops to `dev` for good (see entrypoint.sh).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends vim htop \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --shell /bin/bash dev \
     && mkdir -p /workspace \
     && chown dev:dev /workspace \

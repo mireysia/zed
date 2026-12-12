@@ -136,8 +136,10 @@ and the debugger are not expected before phase 1: Zed shows an explicit error.
 ```
 
 Runs `crates/remote_server/tests/web_transport.rs` (real WebTransport exchanges on loopback:
-tickets, probe, resumption, take-over, oversized message) and the unit tests of the `web_server`
-and `web_transport` modules.
+tickets, probe, resumption, take-over, oversized message, stream types),
+`crates/remote_server/tests/process_server.rs` (terminals, see E8), and the unit tests of the
+`web_server`, `process_server`, `web_transport` and `process_stream` modules and of the terminal
+mirror.
 
 ### E7 — Resumption and take-over
 
@@ -184,6 +186,40 @@ docker compose exec ws-demo sh -c 'tr "\0" "\n" < /proc/$(pgrep -f "zed-web-serv
 The server logs show `ticket=<redacted>` instead of tickets, even with `RUST_LOG=debug`.
 
 Then replay E5: the bench must stay usable.
+
+### E8 — Terminals
+
+```sh
+docker compose run --rm -it wt-client term
+```
+
+Opens a shell in `ws-demo` and attaches the terminal of the Mac to it: Terminal.app does the
+emulation. Check that:
+
+- resizing the Terminal.app window resizes the shell (`stty size`, `tput cols`);
+- `vim` and `htop` draw full screen, and the screen comes back when they quit;
+- Ctrl-C interrupts `yes` within about a round trip, also under `./dev.sh degrade`;
+- Ctrl-] detaches and prints the terminal id. `docker compose run --rm -it wt-client term
+  --terminal-id <id>` attaches again to the same shell, with its screen: within the last MiB of
+  output, the output is replayed, beyond it a snapshot redraws the screen.
+
+`term` takes over the active session, like `handshake`: Zed disconnects. Its terminals live in
+the project server of the `debug-client` session, apart from those of Zed; a terminal left
+detached for 15 minutes is hung up.
+
+Other forms:
+
+```sh
+docker compose run --rm -it wt-client term -- htop          # another program
+docker compose run --rm -it wt-client term --cwd /tmp --env FOO=bar
+docker compose run --rm wt-client term -- sh -c 'exit 3'    # prints the exit code
+```
+
+`./dev.sh test` runs the end-to-end tests of terminals: same id reopening the same process,
+resizes, exit codes and signals, programs that ignore their input, the environment built by
+the server, snapshots after a million lines and of the alternate screen, Ctrl-C after a flood,
+clearing, the mirror never answering the program, huge operating system commands, metadata and
+the memory budget.
 
 ## Build caches
 
