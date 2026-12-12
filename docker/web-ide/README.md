@@ -25,6 +25,16 @@ connect. On first start, the `/workspace` volume receives a small demo Rust proj
 
 To iterate faster on the server: `ZED_WEB_CARGO_PROFILE=dev ./dev.sh up`.
 
+On a Linux x86_64 host, you can also provide a binary built beforehand (static, so that it does
+not depend on the glibc of the image):
+
+```sh
+cargo build -p remote_server --features debug-embed --target x86_64-unknown-linux-musl
+mkdir -p docker/web-ide/prebuilt
+cp target/x86_64-unknown-linux-musl/debug/remote-server docker/web-ide/prebuilt/zed-web-server
+ZED_WEB_SERVER=prebuilt docker/web-ide/dev.sh up
+```
+
 ## Services
 
 | Service | Role |

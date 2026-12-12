@@ -3,8 +3,9 @@
 set -eu
 
 workspace="${ZED_WEB_WORKSPACE:-/workspace/repo}"
-if [ ! -e "$workspace" ]; then
-    cp -R /opt/demo-repo "$workspace"
+if [ -z "$(ls -A "$workspace" 2>/dev/null)" ]; then
+    mkdir -p "$workspace"
+    cp -R /opt/demo-repo/. "$workspace"
     cd "$workspace"
     git init --quiet
     git add --all

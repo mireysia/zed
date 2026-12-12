@@ -8,7 +8,8 @@ port=4433
 
 ensure_token() {
     if [[ ! -s zed-token ]]; then
-        LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32 > zed-token
+        # od stops reading by itself: `tr < /dev/urandom | head` dies of SIGPIPE under pipefail.
+        od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > zed-token
         echo "Created an access token in docker/web-ide/zed-token"
     fi
 }

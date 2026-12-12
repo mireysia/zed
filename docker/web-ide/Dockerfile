@@ -3,8 +3,8 @@
 # Builds zed-web-server from this checkout, then a demo workspace image that runs it.
 # Images are built for the host architecture: arm64 on Apple Silicon, amd64 elsewhere.
 
-# `builder` compiles the server in Docker. On a Linux host, `prebuilt` instead takes a binary
-# already built with `cargo build -p remote_server`, copied to docker/web-ide/prebuilt/.
+# `builder` compiles the server in Docker. On a Linux host, `prebuilt` instead takes a static
+# binary already built and copied to docker/web-ide/prebuilt/ (see README.md).
 ARG ZED_WEB_SERVER=builder
 
 FROM rust:1.100.0-bookworm AS builder
@@ -17,12 +17,15 @@ COPY . .
 # `release` for images you keep, `dev` for faster rebuilds while iterating on the server.
 ARG CARGO_PROFILE=release
 ARG TARGETARCH
+# `debug-embed` embeds the assets in dev builds too: they otherwise read them from the checkout,
+# which is not in the image.
 # The target directory lives in a BuildKit cache, never on a macOS bind mount: that is much
 # slower through Docker Desktop's file sharing.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,id=zed-web-target-${TARGETARCH} \
     cargo build --profile "${CARGO_PROFILE}" --package remote_server --bin remote-server \
+        --features debug-embed \
     && profile_dir=$([ "${CARGO_PROFILE}" = dev ] && echo debug || echo "${CARGO_PROFILE}") \
     && install -D "target/${profile_dir}/remote-server" /opt/zed-web/zed-web-server
 
@@ -45,6 +48,6 @@ COPY docker/web-ide/entrypoint.sh docker/web-ide/wt-client.sh /opt/zed-web/
 USER dev
 # The rust image keeps cargo's home under /usr/local, which `dev` cannot write to.
 ENV CARGO_HOME=/home/dev/.cargo
-WORKDIR /workspace/repo
+WORKDIR /workspace
 EXPOSE 4433/udp 4433/tcp 8080/tcp
 ENTRYPOINT ["/opt/zed-web/entrypoint.sh"]
