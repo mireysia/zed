@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Checks which crates compile for wasm32-unknown-unknown, the target of the web client, and
+# lists the dependencies that stop the others.
+#
+#   script/audit-wasm [package...]
+#
+# Without arguments, it checks the crates the web client will need, from the UI layer up to the
+# editor and the workspace. It runs `cargo check --keep-going`, so one failure doesn't hide the
+# next, and prints the crates of this workspace that compiled, then the ones that failed. The
+# full cargo output stays in target/web/audit.log.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+source script/lib/wasm-toolchain.sh
+
+packages=("$@")
+if [[ ${#packages[@]} -eq 0 ]]; then
+    packages=(ui theme settings assets component_preview workspace editor)
+fi
+package_args=()
+for package in "${packages[@]}"; do
+    package_args+=(--package "$package")
+done
+
+target_dir=${CARGO_TARGET_DIR:-target}
+mkdir -p "$target_dir/web"
+messages="$target_dir/web/audit.json"
+log="$target_dir/web/audit.log"
+
+# Cargo exits with an error as soon as one crate fails: that is the expected outcome here.
+cargo check --target wasm32-unknown-unknown --keep-going --message-format=json \
+    "${package_args[@]}" > "$messages" 2> "$log" || true
+
+echo "Workspace crates that compile for wasm:"
+jq -r 'select(.reason == "compiler-artifact")
+    | select(.package_id | startswith("path+file://"))
+    | select(.target.kind != ["custom-build"])
+    | .target.name' "$messages" | sort -u | paste -sd ' ' - | fold -s -w 100 | sed 's/^/  /'
+
+echo
+echo "Crates that fail:"
+failures=$(grep -E "^error: (could not compile|failed to run custom build command for)" "$log" \
+    | sed -E 's/^error: could not compile `([^`]+)`.*/\1/; s/^error: failed to run custom build command for `([^ ]+) .*/\1 (build script)/' \
+    | sort -u)
+if [[ -z "$failures" ]]; then
+    echo "  none"
+else
+    echo "$failures" | sed 's/^/  /'
+fi
+echo
+echo "Details in $log"
