@@ -19,12 +19,10 @@ test-support = ["gpui/test-support", "fs/test-support"]
 anyhow.workspace = true
 collections.workspace = true
 ec4rs.workspace = true
-fs.workspace = true
 futures.workspace = true
 gpui.workspace = true
 inventory.workspace = true
 log = { workspace = true, features = ["kv_unstable_std"] }
-migrator.workspace = true
 paths.workspace = true
 release_channel.workspace = true
 schemars.workspace = true
@@ -32,10 +30,17 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_lenient.workspace = true
 settings_content.workspace = true
-settings_json = { workspace = true, features = ["editing"] }
+settings_json.workspace = true
 settings_macros.workspace = true
 smallvec.workspace = true
 util.workspace = true
+
+# The web client reads its settings from memory, and will write them through the server: it does
+# not watch, load or write settings files, migrate them, or edit their text.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+fs.workspace = true
+migrator.workspace = true
+settings_json = { workspace = true, features = ["editing"] }
 
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }

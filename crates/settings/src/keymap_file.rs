@@ -1,17 +1,15 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use collections::{BTreeMap, HashMap, IndexMap};
-use fs::Fs;
 use gpui::{
     Action, ActionBuildError, App, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE,
-    KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, KeybindingKeystroke, Keystroke,
-    NoAction, SharedString, Unbind, generate_list_of_all_registered_actions, register_action,
+    KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, KeybindingKeystroke, NoAction,
+    SharedString, Unbind, generate_list_of_all_registered_actions, register_action,
 };
 use schemars::{JsonSchema, json_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::{any::TypeId, fmt::Write, rc::Rc, sync::Arc, sync::LazyLock};
-use util::ResultExt as _;
+use std::{any::TypeId, fmt::Write, rc::Rc, sync::LazyLock};
 use util::{
     asset_str,
     markdown::{MarkdownEscaped, MarkdownInlineCode, MarkdownString},
@@ -20,9 +18,19 @@ use util::{
 
 use crate::SettingsAssets;
 use settings_content::{ActionName, ActionWithArguments};
-use settings_json::{
-    append_top_level_array_value_in_json_text, parse_json_with_comments,
-    replace_top_level_array_value_in_json_text,
+use settings_json::parse_json_with_comments;
+
+// The web client doesn't read or edit the keymap file.
+#[cfg(not(target_family = "wasm"))]
+use {
+    anyhow::Context as _,
+    fs::Fs,
+    gpui::Keystroke,
+    settings_json::{
+        append_top_level_array_value_in_json_text, replace_top_level_array_value_in_json_text,
+    },
+    std::sync::Arc,
+    util::ResultExt as _,
 };
 
 pub trait KeyBindingValidator: Send + Sync {
@@ -868,6 +876,7 @@ impl KeymapFile {
         self.0.iter()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub async fn load_keymap_file(fs: &Arc<dyn Fs>) -> Result<String> {
         match fs.load(paths::keymap_file()).await {
             result @ Ok(_) => result,
@@ -882,6 +891,7 @@ impl KeymapFile {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn update_keybinding<'a>(
         mut operation: KeybindUpdateOperation<'a>,
         mut keymap_contents: String,
@@ -1364,6 +1374,7 @@ pub struct KeybindUpdateTarget<'a> {
 }
 
 impl<'a> KeybindUpdateTarget<'a> {
+    #[cfg(not(target_family = "wasm"))]
     fn action_value(&self) -> Result<Value> {
         if self.action_name == gpui::NoAction.name() {
             return Ok(Value::Null);

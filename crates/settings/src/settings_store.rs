@@ -1,11 +1,6 @@
 use anyhow::{Context as _, Result};
 use collections::{BTreeMap, HashMap, TypeIdHashMap, btree_map, hash_map};
-use fs::Fs;
-use futures::{
-    FutureExt, StreamExt,
-    channel::{mpsc, oneshot},
-    future::LocalBoxFuture,
-};
+use futures::{StreamExt, channel::mpsc, future::LocalBoxFuture};
 use gpui::{
     App, AppContext, AsyncApp, BorrowAppContext, Entity, Global, SharedString, Task, UpdateGlobal,
 };
@@ -17,7 +12,6 @@ use settings_content::{CommandAliasTarget, ParseStatus};
 use std::{
     any::{Any, TypeId, type_name},
     fmt::Debug,
-    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     str,
@@ -34,14 +28,22 @@ use crate::editorconfig_store::EditorconfigStore;
 use crate::{
     ActiveSettingsProfileName, FileTypeMap, FontFamilyName, IconThemeName, LanguageSettingsContent,
     LanguageToSettingsMap, LspSettings, LspSettingsMap, SemanticTokenRules, ThemeName,
-    UserSettingsContentExt, VsCodeSettings, WorktreeId,
+    UserSettingsContentExt, WorktreeId,
     settings_content::{
         ExtendingSet, ExtensionsSettingsContent, ProfileBase, ProjectSettingsContent,
         RootUserSettings, SettingsContent, UserSettingsContent, merge_from::MergeFrom,
     },
 };
 
-use settings_json::{infer_json_indent_size, update_value_in_json_text};
+// The web client doesn't watch, write or edit settings files.
+#[cfg(not(target_family = "wasm"))]
+use {
+    crate::VsCodeSettings,
+    fs::Fs,
+    futures::{FutureExt, channel::oneshot},
+    settings_json::{infer_json_indent_size, update_value_in_json_text},
+    std::ops::Range,
+};
 
 pub const LSP_SETTINGS_SCHEMA_URL_PREFIX: &str = "zed://schemas/settings/lsp/";
 
@@ -162,6 +164,8 @@ pub struct SettingsStore {
 
     _settings_files_watcher: Option<Task<()>>,
     _setting_file_updates: Task<()>,
+    // Only writing settings files, which the web client doesn't do, sends updates.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     setting_file_updates_tx:
         mpsc::UnboundedSender<Box<dyn FnOnce(AsyncApp) -> LocalBoxFuture<'static, Result<()>>>>,
     file_errors: BTreeMap<SettingsFile, SettingsParseResult>,
@@ -352,6 +356,7 @@ impl SettingsStore {
         cx.update_global(f)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn watch_settings_files(
         &mut self,
         fs: Arc<dyn Fs>,
@@ -544,6 +549,7 @@ impl SettingsStore {
         trail(self, content, cx);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub async fn load_settings(fs: &Arc<dyn Fs>) -> Result<String> {
         match fs.load(paths::settings_file()).await {
             result @ Ok(_) => result,
@@ -558,6 +564,7 @@ impl SettingsStore {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn update_settings_file_inner(
         &self,
         fs: Arc<dyn Fs>,
@@ -620,6 +627,7 @@ impl SettingsStore {
         return rx;
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn update_settings_file(
         &self,
         fs: Arc<dyn Fs>,
@@ -628,6 +636,7 @@ impl SettingsStore {
         _ = self.update_settings_file_with_completion(fs, update);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn update_settings_file_with_completion(
         &self,
         fs: Arc<dyn Fs>,
@@ -647,6 +656,7 @@ impl SettingsStore {
         )
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn import_vscode_settings(
         &self,
         fs: Arc<dyn Fs>,
@@ -663,6 +673,7 @@ impl SettingsStore {
         )
     }
 
+    #[cfg(not(target_family = "wasm"))]
     /// Writes this host's settings file and applies it to the server settings layer.
     pub fn update_server_settings_file(
         &self,
@@ -828,7 +839,11 @@ impl SettingsStore {
         let (settings, parse_status) = if user_settings_content.is_empty() {
             SettingsContentType::parse_json("{}")
         } else {
+            #[cfg(not(target_family = "wasm"))]
             let migration_res = migrator::migrate_settings(user_settings_content);
+            // The web client gets its settings from the server, which migrates them.
+            #[cfg(target_family = "wasm")]
+            let migration_res: Result<Option<String>> = Ok(None);
             migration_status = match &migration_res {
                 Ok(Some(_)) => MigrationStatus::Succeeded,
                 Ok(None) => MigrationStatus::NotNeeded,
@@ -861,6 +876,7 @@ impl SettingsStore {
 }
 
 impl SettingsStore {
+    #[cfg(not(target_family = "wasm"))]
     /// Updates the value of a setting in a JSON file, returning the new text
     /// for that JSON file.
     pub fn new_text_for_update(
@@ -874,6 +890,7 @@ impl SettingsStore {
         })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn new_text_for_update_inner(
         &self,
         old_text: String,
@@ -887,12 +904,14 @@ impl SettingsStore {
         Ok(new_text)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn get_vscode_edits(&self, old_text: String, vscode: &VsCodeSettings) -> Result<String> {
         self.new_text_for_update(old_text, |content| {
             content.merge_from(&vscode.settings_content())
         })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     /// Updates the value of a setting in a JSON file, returning a list
     /// of edits to apply to the JSON file.
     pub fn edits_for_update(
@@ -906,6 +925,7 @@ impl SettingsStore {
         })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn edits_for_update_inner(
         &self,
         text: &str,

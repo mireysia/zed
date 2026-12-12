@@ -6,15 +6,17 @@ use ec4rs::{
         EndOfLine, FinalNewline, IndentSize, IndentStyle, MaxLineLen, TabWidth, TrimTrailingWs,
     },
 };
-use fs::Fs;
-use futures::StreamExt;
-use gpui::{Context, EventEmitter, Task};
+use gpui::{EventEmitter, Task};
 use paths::EDITORCONFIG_NAME;
 use smallvec::SmallVec;
 use std::{path::Path, str::FromStr, sync::Arc};
 use util::rel_path::RelPath;
 
-use crate::{InvalidSettingsError, LocalSettingsPath, WorktreeId, watch_config_file};
+use crate::{InvalidSettingsError, LocalSettingsPath, WorktreeId};
+
+// The web client doesn't watch configuration files outside of worktrees.
+#[cfg(not(target_family = "wasm"))]
+use {crate::watch_config_file, fs::Fs, futures::StreamExt, gpui::Context};
 
 pub type EditorconfigProperties = ec4rs::Properties;
 
@@ -223,6 +225,7 @@ impl EditorconfigStore {
         external.chain(internal)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn discover_local_external_configs_chain(
         &mut self,
         worktree_id: WorktreeId,
@@ -293,6 +296,7 @@ impl EditorconfigStore {
             .insert(worktree_id, task);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn watch_local_external_config(
         fs: Arc<dyn Fs>,
         dir_path: Arc<Path>,

@@ -1,9 +1,13 @@
-use crate::{settings_content::SettingsContent, settings_store::SettingsStore};
-use collections::HashSet;
-use fs::{Fs, PathEventKind};
-use futures::{StreamExt, channel::mpsc};
-use gpui::{App, BackgroundExecutor, ReadGlobal};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+// The web client doesn't watch or write settings files.
+#[cfg(not(target_family = "wasm"))]
+use {
+    crate::{settings_content::SettingsContent, settings_store::SettingsStore},
+    collections::HashSet,
+    fs::{Fs, PathEventKind},
+    futures::{StreamExt, channel::mpsc},
+    gpui::{App, BackgroundExecutor, ReadGlobal},
+    std::{path::PathBuf, sync::Arc, time::Duration},
+};
 
 #[cfg(test)]
 mod tests {
@@ -168,6 +172,7 @@ pub fn test_settings() -> &'static str {
     &CACHED
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn watch_config_file(
     executor: &BackgroundExecutor,
     fs: Arc<dyn Fs>,
@@ -199,6 +204,7 @@ pub fn watch_config_file(
     (rx, task)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn watch_config_dir(
     executor: &BackgroundExecutor,
     fs: Arc<dyn Fs>,
@@ -266,6 +272,7 @@ pub fn watch_config_dir(
     rx
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn update_settings_file(
     fs: Arc<dyn Fs>,
     cx: &App,
@@ -274,6 +281,7 @@ pub fn update_settings_file(
     SettingsStore::global(cx).update_settings_file(fs, update)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn update_settings_file_with_completion(
     fs: Arc<dyn Fs>,
     cx: &App,
