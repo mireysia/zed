@@ -120,6 +120,7 @@ services:
         process_server
         && cargo test --package remote --lib -- web_transport process_stream
         && cargo test --package terminal --features mirror --lib -- mirror snapshot
+        remote_process
         && cargo check --target wasm32-unknown-unknown --package zed_web
     volumes:
       - ../..:/src:ro

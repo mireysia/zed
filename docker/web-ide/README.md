@@ -128,8 +128,8 @@ ZED_WEB_TOKEN=$(cat docker/web-ide/zed-token) \
 
 Without `ZED_WEB_TOKEN`, Zed asks for the token in a dialog. Check: editing and saving
 (`docker compose exec ws-demo cat /workspace/repo/src/main.rs`), rust-analyzer completions and
-diagnostics, the git panel, project search, reopening from recent projects. The terminal, tasks
-and the debugger are not expected before phase 1: Zed shows an explicit error.
+diagnostics, the git panel, project search, reopening from recent projects. Terminals come with
+E9, below. The debugger is not expected before E12: Zed shows an explicit error.
 
 ### E6 — Integration tests on Linux
 
@@ -139,10 +139,11 @@ and the debugger are not expected before phase 1: Zed shows an explicit error.
 
 Runs `crates/remote_server/tests/web_transport.rs` (real WebTransport exchanges on loopback:
 tickets, probe, resumption, take-over, oversized message, stream types),
-`crates/remote_server/tests/process_server.rs` (terminals, see E8), and the unit tests of the
-`web_server`, `process_server`, `web_transport` and `process_stream` modules and of the terminal
-mirror. It ends with `cargo check --target wasm32-unknown-unknown --package zed_web`: what the web
-client compiles for wasm must not regress.
+`crates/remote_server/tests/process_server.rs` (terminals, see E8 and E9), and the unit tests of
+the `web_server`, `process_server`, `web_transport` and `process_stream` modules, of the terminal
+mirror and of the remote terminal of Zed. It ends with
+`cargo check --target wasm32-unknown-unknown --package zed_web`: what the web client compiles for
+wasm must not regress.
 
 ### E7 — Resumption and take-over
 
@@ -223,6 +224,33 @@ resizes, exit codes and signals, programs that ignore their input, the environme
 the server, snapshots after a million lines and of the alternate screen, Ctrl-C after a flood,
 clearing, the mirror never answering the program, huge operating system commands, metadata and
 the memory budget.
+
+### E9 — Terminals in Zed desktop
+
+Start Zed as in E5, with `RUST_LOG=terminal=trace` in front to time the echo. The terminal panel
+opens its shells in `ws-demo`, through the process server: Zed does the emulation. Check that:
+
+- `echo $PATH` in the terminal matches the `PATH` of the language servers, and `which
+  rust-analyzer` finds it:
+
+  ```sh
+  docker compose exec ws-demo sh -c 'tr "\0" "\n" < /proc/$(pgrep -n rust-analyzer)/environ | grep ^PATH='
+  ```
+
+- colors (`ls --color`, `printf '\e[38;2;255;100;0mtruecolor\e[0m\n'`) and `vim` draw as in a
+  local terminal;
+- resizing the panel resizes the shell (`stty size`);
+- Ctrl-C interrupts `sleep 100`;
+- the tooltip of the tab shows the PID of the shell in the container (`echo $$`);
+- a key echoes within about a round trip and a frame: in the log of Zed, from `Writing to PTY` to
+  the next `parsed … bytes of remote output`. Again under `./dev.sh degrade` (300 ms of round
+  trip), then `./dev.sh restore`;
+- closing the tab hangs up its shell (`docker compose exec ws-demo ps -u dev`);
+- after `./dev.sh cut 10`, open terminals end with `[Disconnected from the server]` and keep their
+  output. They are not attached again before E10, but a new terminal works once Zed has
+  reconnected.
+
+Tasks run in the process server too, as shells: E11 gives them a kind of their own.
 
 ### E14 — WebTransport pre-test in the page, browser tests
 
