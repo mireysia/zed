@@ -23,6 +23,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
+use futures::FutureExt as _;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -78,7 +79,12 @@ pub struct ServeArgs {
     tls_key: Option<PathBuf>,
     /// Generates a self-signed certificate valid for 14 days, to be pinned by its hash.
     /// Development only: the TCP routes are then served over plain HTTP.
-    #[arg(long, env = "ZED_WEB_SELF_SIGNED", conflicts_with_all = ["tls_cert", "tls_key"])]
+    #[arg(
+        long,
+        env = "ZED_WEB_SELF_SIGNED",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        conflicts_with_all = ["tls_cert", "tls_key"]
+    )]
     self_signed: bool,
     /// Names added to the self-signed certificate, besides localhost, 127.0.0.1 and ::1.
     #[arg(
@@ -659,6 +665,8 @@ async fn run_probe(connection: wtransport::Connection) -> Result<()> {
         anyhow::Ok(())
     };
     match tokio::time::timeout(PROBE_DURATION, echo).await {
+        // A probe ends with the client closing the connection, which interrupts the read.
+        Ok(Err(_)) if connection.closed().now_or_never().is_some() => Ok(()),
         Ok(result) => result,
         Err(_) => Ok(()),
     }

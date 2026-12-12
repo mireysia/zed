@@ -1,13 +1,6 @@
 //! End-to-end tests of `remote-server serve`, over real WebTransport sessions on loopback.
 
-use std::{
-    io::{BufRead as _, BufReader},
-    net::TcpListener,
-    path::Path,
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    time::Duration,
-};
+use std::{net::TcpListener, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context as _, Result};
 use remote::web_transport::{
@@ -16,21 +9,25 @@ use remote::web_transport::{
 };
 use rpc::proto::{self, Envelope, EnvelopedMessage as _};
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt as _;
+use tokio::{
+    io::{AsyncBufReadExt as _, BufReader},
+    process::{Child, Command},
+};
 
 const TOKEN: &str = "integration-test-token";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TestServer {
-    child: Child,
     options: WebTransportConnectionOptions,
     health_port: u16,
+    // Killed on drop.
+    _child: Child,
     _home: TempDir,
     _workspace: TempDir,
 }
 
 impl TestServer {
-    fn start() -> Result<Self> {
+    async fn start() -> Result<Self> {
         let home = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n")?;
@@ -57,32 +54,31 @@ impl TestServer {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .context("starting remote-server serve")?;
 
         let stdout = child.stdout.take().context("server stdout")?;
-        let (hash_tx, hash_rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let mut lines = BufReader::new(stdout).lines();
+        let certificate_hash = tokio::time::timeout(TIMEOUT, async {
             const MARKER: &str = "self-signed certificate SHA-256: ";
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else {
-                    break;
-                };
+            while let Some(line) = lines.next_line().await? {
                 if let Some(index) = line.find(MARKER) {
-                    let hash = line[index + MARKER.len()..]
+                    return Ok(line[index + MARKER.len()..]
                         .chars()
                         .take_while(char::is_ascii_hexdigit)
-                        .collect::<String>();
-                    hash_tx.send(hash).ok();
+                        .collect::<String>());
                 }
             }
-        });
-        let certificate_hash = hash_rx
-            .recv_timeout(TIMEOUT)
-            .context("the server did not print its certificate hash")?;
+            anyhow::bail!("the server exited before printing its certificate hash")
+        })
+        .await
+        .context("the server did not print its certificate hash")??;
+        // Keeps the pipe drained so that the server never blocks on a full stdout.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
         Ok(Self {
-            child,
+            _child: child,
             options: WebTransportConnectionOptions::new(
                 &format!("https://127.0.0.1:{port}"),
                 Some(certificate_hash),
@@ -110,13 +106,6 @@ impl TestServer {
             recv,
             buffer: Vec::new(),
         })
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
     }
 }
 
@@ -174,7 +163,7 @@ fn is_remote_started(envelope: &Envelope) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn health_and_ticket_routes() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
     let health = reqwest_get(&format!(
         "http://127.0.0.1:{}/healthz",
         server.health_port
@@ -208,7 +197,7 @@ async fn reqwest_get(url: &str) -> Result<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn probe_echoes_without_starting_a_project() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
     let ticket = server.ticket().await?;
     let (connection, mut send, mut recv) = web_transport::open_session_with_query(
         &server.options,
@@ -225,7 +214,7 @@ async fn probe_echoes_without_starting_a_project() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tickets_are_single_use() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
     let ticket = server.ticket().await?;
     let first = web_transport::open_session_with_query(
         &server.options,
@@ -246,7 +235,7 @@ async fn tickets_are_single_use() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnecting_resumes_the_same_project_server() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
 
     let mut session = server.open("it-reconnect", false).await?;
     session
@@ -290,7 +279,7 @@ async fn reconnecting_resumes_the_same_project_server() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnecting_to_an_unknown_session_reports_server_not_running() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
     let session = server.open("it-unknown", true).await?;
     assert_eq!(
         session.close_reason().await,
@@ -303,7 +292,7 @@ async fn reconnecting_to_an_unknown_session_reports_server_not_running() -> Resu
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_session_takes_over_the_previous_one() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
 
     let mut first = server.open("it-first", false).await?;
     first
@@ -326,7 +315,7 @@ async fn a_new_session_takes_over_the_previous_one() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_messages_close_the_session() -> Result<()> {
-    let server = TestServer::start()?;
+    let server = TestServer::start().await?;
     let mut session = server.open("it-oversized", false).await?;
     session
         .send
