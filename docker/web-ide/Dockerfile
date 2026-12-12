@@ -8,8 +8,10 @@
 ARG ZED_WEB_SERVER=builder
 
 FROM rust:1.100.0-bookworm AS builder
+# `.cargo/config.toml` links aarch64-unknown-linux-gnu with `-fuse-ld=lld`, the target on Apple
+# Silicon.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake clang \
+    && apt-get install -y --no-install-recommends cmake clang lld \
     && rm -rf /var/lib/apt/lists/*
 ENV CC=clang CXX=clang++
 WORKDIR /src
