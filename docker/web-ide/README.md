@@ -21,7 +21,9 @@ cd docker/web-ide
 
 `up` creates an access token in `zed-token` and its SHA-256 in `zed-token.sha256` (both ignored
 by git), builds the image, starts the workspace and prints the token, the hash of the
-self-signed certificate and the commands to connect. On first start, the `/workspace` volume
+self-signed certificate and the commands to connect. When the token changed since the workspace
+started (a new token, or `up` from another checkout), it recreates the workspace container,
+which also changes the certificate. On first start, the `/workspace` volume
 receives a small demo Rust project.
 
 The workspace container only receives the hash of the token, in `/run/zed-web`, which `dev`
@@ -164,6 +166,9 @@ Checks, against the running workspace:
 - the proxies and project servers have no `ZED_WEB_*` variable (with Zed connected, the
   proxy of its session is listed too);
 - the ticket announces `/bin/bash`, the shell of `dev`.
+
+A run asks for about ten tickets: wait 10 seconds before the next one, or the rate limit of
+`/zed/ticket` (20 per 10 seconds) makes checks fail.
 
 The same checks by hand:
 

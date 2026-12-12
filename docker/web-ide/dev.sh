@@ -141,7 +141,15 @@ netem() {
 case "${1:-help}" in
     up)
         ensure_token
-        "${compose[@]}" up -d --build --wait ws-demo
+        # The server reads the token hash once, at start, and compose does not notice that the
+        # hash file changed (a new token, or `up` from another checkout): recreate it then.
+        recreate=""
+        serving=$("${compose[@]}" exec -T ws-demo cat /run/zed-web/serving.sha256 2>/dev/null || true)
+        if [[ -n "$serving" && "$serving" != "$(cat zed-token.sha256)" ]]; then
+            echo "The access token changed: recreating the workspace container"
+            recreate=--force-recreate
+        fi
+        "${compose[@]}" up -d --build --wait ${recreate:+"$recreate"} ws-demo
         info
         ;;
     info) info ;;

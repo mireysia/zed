@@ -1,5 +1,5 @@
 .git
 **/target
 **/node_modules
-docker/web-ide/zed-token
+docker/web-ide/zed-token*
 .DS_Store
