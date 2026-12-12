@@ -4,13 +4,14 @@ use std::{net::TcpListener, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context as _, Result};
 use remote::web_transport::{
-    self, InvalidToken, MAX_ENVELOPE_LEN, SessionCloseReason, WebTransportConnectionOptions,
-    read_envelope, write_envelope,
+    self, InvalidToken, MAX_ENVELOPE_LEN, OriginNotAllowed, SessionCloseReason,
+    WebTransportConnectionOptions, read_envelope, write_envelope,
 };
 use rpc::proto::{self, Envelope, EnvelopedMessage as _};
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     process::{Child, Command},
 };
 
@@ -19,9 +20,11 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TestServer {
     options: WebTransportConnectionOptions,
+    origin: String,
     health_port: u16,
-    // Killed on drop.
-    _child: Child,
+    // Killed on drop. Its pid is only read on Linux, where the tests inspect `/proc`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    child: Child,
     _home: TempDir,
     _workspace: TempDir,
 }
@@ -50,8 +53,6 @@ impl TestServer {
         let home = tempfile::tempdir_in("/tmp")?;
         let workspace = tempfile::tempdir()?;
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n")?;
-        let token_path = home.path().join("token");
-        std::fs::write(&token_path, format!("{TOKEN}\n"))?;
         let port = free_port()?;
         let health_port = free_port()?;
 
@@ -63,19 +64,27 @@ impl TestServer {
             .arg(format!("127.0.0.1:{health_port}"))
             .arg("--workspace")
             .arg(workspace.path())
+            // The token hash comes on stdin, as the Docker image passes it.
             .arg("--auth")
-            .arg(format!("token-file:{}", token_path.display()))
+            .arg("token-file:-")
             .arg("--self-signed")
             .arg("--idle-timeout")
             .arg("10")
             .env("HOME", home.path())
             .env("RUST_LOG", "info")
-            .stdin(Stdio::null())
+            .env("ZED_WEB_UNUSED_SETTING", "server only")
+            .env("UNLISTED_SECRET", "server only")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .context("starting remote-server serve")?;
+        let mut stdin = child.stdin.take().context("server stdin")?;
+        stdin
+            .write_all(format!("sha256:{}\n", hex::encode(Sha256::digest(TOKEN))).as_bytes())
+            .await?;
+        drop(stdin);
 
         let stdout = child.stdout.take().context("server stdout")?;
         let mut lines = BufReader::new(stdout).lines();
@@ -96,12 +105,14 @@ impl TestServer {
         // Keeps the pipe drained so that the server never blocks on a full stdout.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
+        let options = WebTransportConnectionOptions::new(
+            &format!("https://127.0.0.1:{port}"),
+            Some(certificate_hash),
+        )?;
         Ok(Self {
-            _child: child,
-            options: WebTransportConnectionOptions::new(
-                &format!("https://127.0.0.1:{port}"),
-                Some(certificate_hash),
-            )?,
+            child,
+            origin: options.origin(),
+            options,
             health_port,
             _home: home,
             _workspace: workspace,
@@ -111,7 +122,7 @@ impl TestServer {
     async fn ticket(&self) -> Result<String> {
         let http_client = reqwest_client::ReqwestClient::new();
         Ok(
-            web_transport::request_ticket(&http_client, &self.options, TOKEN)
+            web_transport::request_ticket(&http_client, &self.options, TOKEN, Some(&self.origin))
                 .await?
                 .ticket,
         )
@@ -119,8 +130,14 @@ impl TestServer {
 
     async fn open(&self, identifier: &str, reconnect: bool) -> Result<Session> {
         let ticket = self.ticket().await?;
-        let (connection, send, recv) =
-            web_transport::open_session(&self.options, &ticket, identifier, reconnect).await?;
+        let (connection, send, recv) = web_transport::open_session(
+            &self.options,
+            Some(&self.origin),
+            &ticket,
+            identifier,
+            reconnect,
+        )
+        .await?;
         Ok(Session {
             connection,
             send,
@@ -189,14 +206,129 @@ async fn health_and_ticket_routes() -> Result<()> {
     assert_eq!(health.trim(), "ok");
 
     let http_client = reqwest_client::ReqwestClient::new();
-    let error = web_transport::request_ticket(&http_client, &server.options, "wrong-token")
+    let origin = Some(server.origin.as_str());
+    let error = web_transport::request_ticket(&http_client, &server.options, "wrong-token", origin)
         .await
         .expect_err("a wrong token must be refused");
     assert!(error.is::<InvalidToken>(), "unexpected error: {error:#}");
 
-    let ticket = web_transport::request_ticket(&http_client, &server.options, TOKEN).await?;
+    let ticket =
+        web_transport::request_ticket(&http_client, &server.options, TOKEN, origin).await?;
     assert_eq!(ticket.expires_in_seconds, 60);
     assert!(Path::new(&ticket.workspace).is_dir());
+    #[cfg(unix)]
+    if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::current()) {
+        assert_eq!(
+            Path::new(&ticket.shell),
+            user.shell,
+            "the shell of the user database"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ticket_requests_need_an_allowed_origin() -> Result<()> {
+    let server = TestServer::start().await?;
+    let http_client = reqwest_client::ReqwestClient::new();
+    for origin in [None, Some("https://evil.example"), Some("null")] {
+        // Refused before the token is even checked.
+        let error = web_transport::request_ticket(&http_client, &server.options, TOKEN, origin)
+            .await
+            .expect_err("the origin must be refused");
+        assert!(
+            error.is::<OriginNotAllowed>(),
+            "unexpected error for {origin:?}: {error:#}"
+        );
+    }
+    let other_allowed_origin = server.origin.replace("127.0.0.1", "localhost");
+    web_transport::request_ticket(
+        &http_client,
+        &server.options,
+        TOKEN,
+        Some(&other_allowed_origin),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_need_the_origin_of_their_ticket() -> Result<()> {
+    let server = TestServer::start().await?;
+    let other_allowed_origin = server.origin.replace("127.0.0.1", "localhost");
+    for origin in [
+        None,
+        Some("https://evil.example"),
+        Some(other_allowed_origin.as_str()),
+    ] {
+        let ticket = server.ticket().await?;
+        let result = web_transport::open_session_with_query(
+            &server.options,
+            origin,
+            &[("ticket", ticket.as_str()), ("probe", "1")],
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the session from {origin:?} must be refused"
+        );
+    }
+    let ticket = server.ticket().await?;
+    web_transport::open_session_with_query(
+        &server.options,
+        Some(&server.origin),
+        &[("ticket", ticket.as_str()), ("probe", "1")],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Reads the environment of the `proxy` serving a session from `/proc`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn proxies_do_not_inherit_the_server_configuration() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = server.open("it-environment", false).await?;
+    session
+        .send(proto::RemoteStarted {}.into_envelope(0, None, None))
+        .await?;
+    session.receive_ack(0).await?;
+
+    let server_pid = server.child.id().context("server pid")?;
+    let mut proxy_environments = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{server_pid}/task"))? {
+        let children = std::fs::read_to_string(task?.path().join("children"))?;
+        for child in children.split_whitespace() {
+            let command_line = std::fs::read(format!("/proc/{child}/cmdline"))?;
+            if command_line
+                .split(|byte| *byte == 0)
+                .any(|arg| arg == b"proxy")
+            {
+                proxy_environments.push(std::fs::read(format!("/proc/{child}/environ"))?);
+            }
+        }
+    }
+    assert_eq!(proxy_environments.len(), 1, "one proxy serves the session");
+    let variables = proxy_environments[0]
+        .split(|byte| *byte == 0)
+        .map(String::from_utf8_lossy)
+        .collect::<Vec<_>>();
+    assert!(
+        !variables
+            .iter()
+            .any(|variable| variable.starts_with("ZED_WEB_") || variable.contains("server only")),
+        "the proxy inherited the server configuration: {variables:?}"
+    );
+    assert!(
+        variables
+            .iter()
+            .any(|variable| variable.starts_with("SHELL=/"))
+    );
+    assert!(
+        variables
+            .iter()
+            .any(|variable| variable.starts_with("HOME="))
+    );
     Ok(())
 }
 
@@ -218,6 +350,7 @@ async fn probe_echoes_without_starting_a_project() -> Result<()> {
     let ticket = server.ticket().await?;
     let (connection, mut send, mut recv) = web_transport::open_session_with_query(
         &server.options,
+        Some(&server.origin),
         &[("ticket", ticket.as_str()), ("probe", "1")],
     )
     .await?;
@@ -233,19 +366,23 @@ async fn probe_echoes_without_starting_a_project() -> Result<()> {
 async fn tickets_are_single_use() -> Result<()> {
     let server = TestServer::start().await?;
     let ticket = server.ticket().await?;
+    let origin = Some(server.origin.as_str());
     let first = web_transport::open_session_with_query(
         &server.options,
+        origin,
         &[("ticket", ticket.as_str()), ("probe", "1")],
     )
     .await;
     assert!(first.is_ok());
     let second = web_transport::open_session_with_query(
         &server.options,
+        origin,
         &[("ticket", ticket.as_str()), ("probe", "1")],
     )
     .await;
     assert!(second.is_err(), "a ticket must not be accepted twice");
-    let forged = web_transport::open_session(&server.options, "forged", "session-1", false).await;
+    let forged =
+        web_transport::open_session(&server.options, origin, "forged", "session-1", false).await;
     assert!(forged.is_err(), "a forged ticket must be refused");
     Ok(())
 }

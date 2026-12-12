@@ -4,6 +4,10 @@
 //! `POST /zed/ticket`, then opens a WebTransport session on `/zed/session`. The first
 //! bidirectional stream carries the regular remote protocol (`u32` little-endian length
 //! followed by a protobuf `Envelope`), unchanged from the SSH, WSL and Docker transports.
+//!
+//! The server only answers requests carrying an allowed `Origin`, and a ticket only opens a
+//! session from the origin it was issued to. Zed presents the origin of the server's own web
+//! client, as that client would in a browser.
 
 use std::{
     collections::HashMap as StdHashMap,
@@ -35,7 +39,10 @@ use parking_lot::Mutex;
 use rpc::proto::Envelope;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use util::paths::{PathStyle, RemotePathBuf};
-use wtransport::{ClientConfig, Endpoint, VarInt, error::ConnectionError, tls::Sha256Digest};
+use wtransport::{
+    ClientConfig, Endpoint, VarInt, endpoint::ConnectOptions, error::ConnectionError,
+    tls::Sha256Digest,
+};
 
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
@@ -184,15 +191,32 @@ impl WebTransportConnectionOptions {
             .unwrap_or_else(|| self.display_name())
     }
 
-    fn ticket_url(&self) -> String {
-        if self.certificate_hash.is_some() {
-            format!(
-                "http://{}{TICKET_PATH}",
-                self.url.strip_prefix("https://").unwrap_or(&self.url)
-            )
-        } else {
-            format!("{}{TICKET_PATH}", self.url)
+    /// Base URL of the server's HTTP routes. `serve --self-signed` serves them over plain HTTP,
+    /// on the port of the WebTransport endpoint.
+    fn http_url(&self) -> String {
+        if self.certificate_hash.is_none() {
+            return self.url.clone();
         }
+        match Url::parse(&self.url) {
+            Ok(url) => format!(
+                "http://{}:{}",
+                url.host_str().unwrap_or_default(),
+                url.port_or_known_default().unwrap_or(443)
+            ),
+            Err(_) => self.url.replacen("https://", "http://", 1),
+        }
+    }
+
+    fn ticket_url(&self) -> String {
+        format!("{}{TICKET_PATH}", self.http_url())
+    }
+
+    /// The origin of the server's own web client, which Zed presents to the server.
+    pub fn origin(&self) -> String {
+        let http_url = self.http_url();
+        Url::parse(&http_url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or(http_url)
     }
 
     fn session_url(&self, query: &[(&str, &str)]) -> String {
@@ -223,17 +247,21 @@ pub fn parse_certificate_hash(hash: &str) -> Result<Sha256Digest> {
     Ok(Sha256Digest::new(bytes))
 }
 
-/// Exchanges an access token for a session ticket.
+/// Exchanges an access token for a session ticket, which only opens a session from `origin`.
 pub async fn request_ticket(
     http_client: &dyn HttpClient,
     options: &WebTransportConnectionOptions,
     token: &str,
+    origin: Option<&str>,
 ) -> Result<TicketResponse> {
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(Method::POST)
         .uri(options.ticket_url())
-        .header("Authorization", format!("Bearer {token}"))
-        .body(AsyncBody::empty())?;
+        .header("Authorization", format!("Bearer {token}"));
+    if let Some(origin) = origin {
+        request = request.header("Origin", origin);
+    }
+    let request = request.body(AsyncBody::empty())?;
     let mut response = http_client
         .send(request)
         .await
@@ -247,6 +275,9 @@ pub async fn request_ticket(
     match response.status() {
         StatusCode::OK => serde_json::from_str(&body).context("parsing the session ticket"),
         StatusCode::UNAUTHORIZED => Err(anyhow!(InvalidToken)),
+        StatusCode::FORBIDDEN => Err(anyhow!(OriginNotAllowed {
+            origin: origin.map(ToString::to_string),
+        })),
         StatusCode::TOO_MANY_REQUESTS => Err(anyhow!(
             "too many ticket requests to {}, try again in a few seconds",
             options.display_name()
@@ -262,9 +293,19 @@ pub async fn request_ticket(
 #[error("the web server rejected the access token")]
 pub struct InvalidToken;
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the web server does not allow the origin {}: add it to the server's allowed origins",
+    origin.as_deref().unwrap_or("(none)")
+)]
+pub struct OriginNotAllowed {
+    pub origin: Option<String>,
+}
+
 /// Opens a project session and its control stream. Must run on a Tokio runtime.
 pub async fn open_session(
     options: &WebTransportConnectionOptions,
+    origin: Option<&str>,
     ticket: &str,
     identifier: &str,
     reconnect: bool,
@@ -275,6 +316,7 @@ pub async fn open_session(
 )> {
     open_session_with_query(
         options,
+        origin,
         &[
             ("ticket", ticket),
             ("session", identifier),
@@ -288,6 +330,7 @@ pub async fn open_session(
 /// run on a Tokio runtime.
 pub async fn open_session_with_query(
     options: &WebTransportConnectionOptions,
+    origin: Option<&str>,
     query: &[(&str, &str)],
 ) -> Result<(
     wtransport::Connection,
@@ -304,8 +347,13 @@ pub async fn open_session_with_query(
                 .context("creating the QUIC endpoint")?
         }
     };
+    let mut connect_options = ConnectOptions::builder(options.session_url(query));
+    if let Some(origin) = origin {
+        // HTTP/3 field names are lowercase, and the server looks this one up as such.
+        connect_options = connect_options.add_header("origin", origin);
+    }
     let connection = endpoint
-        .connect(options.session_url(query))
+        .connect(connect_options.build())
         .await
         .with_context(|| format!("opening a WebTransport session to {}", options.url))?;
     let (send, recv) = connection
@@ -397,6 +445,7 @@ static TOKENS: LazyLock<Mutex<StdHashMap<String, String>>> = LazyLock::new(Defau
 pub(crate) struct WebTransportRemoteConnection {
     options: WebTransportConnectionOptions,
     token: String,
+    origin: String,
     platform: RemotePlatform,
     shell: String,
     killed: AtomicBool,
@@ -410,10 +459,11 @@ impl WebTransportRemoteConnection {
         cx: &mut AsyncApp,
     ) -> Result<Self> {
         let http_client = cx.update(|cx| cx.http_client());
+        let origin = options.origin();
         let (token, ticket) = loop {
             let token = Self::token(&options, &delegate, cx).await?;
             delegate.set_status(Some("Requesting a session ticket"), cx);
-            match request_ticket(http_client.as_ref(), &options, &token).await {
+            match request_ticket(http_client.as_ref(), &options, &token, Some(&origin)).await {
                 Ok(ticket) => break (token, ticket),
                 Err(error) if error.is::<InvalidToken>() => {
                     TOKENS.lock().remove(&options.url);
@@ -443,6 +493,7 @@ impl WebTransportRemoteConnection {
         Ok(Self {
             options,
             token,
+            origin,
             platform,
             shell: ticket.shell,
             killed: AtomicBool::new(false),
@@ -480,6 +531,7 @@ impl WebTransportRemoteConnection {
 
     async fn run_session(
         options: WebTransportConnectionOptions,
+        origin: String,
         ticket: String,
         identifier: String,
         reconnect: bool,
@@ -489,7 +541,7 @@ impl WebTransportRemoteConnection {
         session_slot: Arc<Mutex<Option<wtransport::Connection>>>,
     ) -> Result<i32> {
         let (connection, mut send, mut recv) =
-            open_session(&options, &ticket, &identifier, reconnect).await?;
+            open_session(&options, Some(&origin), &ticket, &identifier, reconnect).await?;
         *session_slot.lock() = Some(connection.clone());
 
         let write = async {
@@ -557,14 +609,17 @@ impl RemoteConnection for WebTransportRemoteConnection {
         delegate.set_status(Some("Opening a WebTransport session"), cx);
         let options = self.options.clone();
         let token = self.token.clone();
+        let origin = self.origin.clone();
         let session_slot = self.session.clone();
         let http_client = cx.update(|cx| cx.http_client());
         cx.spawn(async move |cx| {
-            let ticket = request_ticket(http_client.as_ref(), &options, &token).await?;
+            let ticket =
+                request_ticket(http_client.as_ref(), &options, &token, Some(&origin)).await?;
             Tokio::spawn_result(
                 cx,
                 Self::run_session(
                     options,
+                    origin,
                     ticket.ticket,
                     unique_identifier,
                     reconnect,
@@ -681,12 +736,18 @@ mod tests {
             .expect("url should parse");
         assert_eq!(options.url, "https://localhost:4433");
         assert_eq!(options.ticket_url(), "https://localhost:4433/zed/ticket");
+        assert_eq!(options.origin(), "https://localhost:4433");
         assert!(WebTransportConnectionOptions::new("http://localhost:4433", None).is_err());
+
+        let options = WebTransportConnectionOptions::new("https://IDE.example.com:443", None)
+            .expect("url should parse");
+        assert_eq!(options.origin(), "https://ide.example.com");
 
         let options =
             WebTransportConnectionOptions::new("https://ws-demo:4433", Some("00".repeat(32)))
                 .expect("url should parse");
         assert_eq!(options.ticket_url(), "http://ws-demo:4433/zed/ticket");
+        assert_eq!(options.origin(), "http://ws-demo:4433");
         assert_eq!(
             options.session_url(&[
                 ("ticket", "abc"),
@@ -695,6 +756,12 @@ mod tests {
             ]),
             "https://ws-demo:4433/zed/session?ticket=abc&session=workspace-1&reconnect=1"
         );
+
+        // The self-signed server serves plain HTTP on the QUIC port, even on 443.
+        let options = WebTransportConnectionOptions::new("https://[::1]", Some("00".repeat(32)))
+            .expect("url should parse");
+        assert_eq!(options.ticket_url(), "http://[::1]:443/zed/ticket");
+        assert_eq!(options.origin(), "http://[::1]:443");
     }
 
     #[test]

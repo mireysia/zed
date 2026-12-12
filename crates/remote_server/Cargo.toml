@@ -70,6 +70,7 @@ rustls = { workspace = true, features = ["ring"] }
 rust-embed = { workspace = true, optional = true, features = ["debug-embed"] }
 semver.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 settings.workspace = true
 shellexpand.workspace = true
 smol.workspace = true
@@ -90,6 +91,7 @@ wtransport.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui = { workspace = true, features = ["windows-manifest"] }

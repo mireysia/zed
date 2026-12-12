@@ -5,12 +5,18 @@
 //! of the session's identifier, so reconnection, buffering and replay of messages keep working
 //! as they do over SSH. Only one session is active at a time: a new one takes over the
 //! previous one.
+//!
+//! The proxy and everything it starts, terminals included, run as the same user as `serve`.
+//! They inherit none of its configuration: `serve` only knows the hash of the access token,
+//! and passes an environment built from an allowlist.
 
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::Infallible,
+    ffi::OsString,
     io::Write as _,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     process::Stdio,
     str::FromStr,
@@ -26,7 +32,7 @@ use bytes::Bytes;
 use futures::FutureExt as _;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
-    Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode,
     body::Incoming,
     header::{self, HeaderValue},
     server::conn::http1,
@@ -42,6 +48,7 @@ use remote::{
     },
 };
 use rpc::proto::{self, EnvelopedMessage as _, REMOTE_SERVER_PROJECT_ID};
+use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     net::TcpListener,
@@ -59,6 +66,29 @@ const PROBE_DURATION: Duration = Duration::from_secs(30);
 const TICKET_RATE_WINDOW: Duration = Duration::from_secs(10);
 const TICKETS_PER_WINDOW: usize = 20;
 const MAX_IDENTIFIER_LEN: usize = 40;
+const TOKEN_HASH_PREFIX: &str = "sha256:";
+
+/// Prefix of the variables that configure `serve`, which never reach the processes it starts.
+const CONFIG_ENV_PREFIX: &str = "ZED_WEB_";
+/// Variables that the processes started by `serve` inherit, besides `LC_*` and `--pass-env`.
+const INHERITED_ENV_VARS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+];
+const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
@@ -93,7 +123,17 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     self_signed_names: Vec<String>,
-    /// `token-file:<path>`, or `none` to accept any token (local tests only).
+    /// Origins allowed to request tickets and open sessions, compared exactly, e.g.
+    /// `https://ide.example.com`. Requests without an `Origin` are refused. With
+    /// `--self-signed`, `http://<name>:<port>` is allowed for each name of the certificate.
+    #[arg(
+        long = "allowed-origin",
+        env = "ZED_WEB_ALLOWED_ORIGINS",
+        value_delimiter = ','
+    )]
+    allowed_origins: Vec<String>,
+    /// `token-file:<path>`, a file holding `sha256:<hex>`, the SHA-256 of the access token
+    /// (`-` reads it from stdin), or `none` to accept any token (local tests only).
     #[arg(long, env = "ZED_WEB_AUTH")]
     auth: AuthMode,
     /// Seconds a project server keeps running without a client. 0 means forever.
@@ -102,6 +142,11 @@ pub struct ServeArgs {
     /// Address of the internal health routes (plain HTTP).
     #[arg(long, env = "ZED_WEB_HEALTH_LISTEN", default_value = "0.0.0.0:8080")]
     health_listen: SocketAddr,
+    /// Environment variables passed to the project server and its processes, besides HOME,
+    /// USER, LOGNAME, PATH, the locale, TZ, TMPDIR, XDG_* and RUST_LOG. `ZED_WEB_*` variables
+    /// are never passed.
+    #[arg(long = "pass-env", env = "ZED_WEB_PASS_ENV", value_delimiter = ',')]
+    pass_env: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +184,14 @@ pub struct DebugClientArgs {
     /// Access token, read from `ZED_WEB_TOKEN` when absent.
     #[arg(long, env = "ZED_WEB_TOKEN", hide_env_values = true)]
     token: String,
+    /// `Origin` sent with the ticket request and the session, `none` to send none. Defaults to
+    /// the origin of the server's own web client.
+    #[arg(long)]
+    origin: Option<String>,
+    /// `Origin` sent with the session only, to check that a ticket only opens a session from
+    /// the origin it was issued to. `none` sends none.
+    #[arg(long)]
+    session_origin: Option<String>,
     #[command(subcommand)]
     command: DebugClientCommand,
 }
@@ -189,26 +242,79 @@ fn init_stdout_logging() {
         .target(env_logger::Target::Stdout)
         .format(|buffer, record| {
             let mut log_record = LogRecord::new(record);
-            log_record.message =
-                std::borrow::Cow::Owned(format!("(web server) {}", log_record.message));
+            log_record.message = Cow::Owned(format!(
+                "(web server) {}",
+                redact_tickets(&log_record.message)
+            ));
             serde_json::to_writer(&mut *buffer, &log_record)?;
             buffer.write_all(b"\n")
         })
         .init();
 }
 
+/// Replaces the value of every `ticket=` parameter. Session URLs carry their ticket in the
+/// query, since browsers cannot add headers to a WebTransport request, and wtransport logs the
+/// request headers at the debug level.
+fn redact_tickets(text: &str) -> Cow<'_, str> {
+    const PARAMETER: &str = "ticket=";
+    if !text.contains(PARAMETER) {
+        return Cow::Borrowed(text);
+    }
+    let mut redacted = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(PARAMETER) {
+        let value_start = index + PARAMETER.len();
+        redacted.push_str(&rest[..value_start]);
+        let value = &rest[value_start..];
+        let value_len = value
+            .find(|character: char| {
+                !(character.is_ascii_alphanumeric() || "-._~%+".contains(character))
+            })
+            .unwrap_or(value.len());
+        if value_len > 0 {
+            redacted.push_str("<redacted>");
+        }
+        rest = &value[value_len..];
+    }
+    redacted.push_str(rest);
+    Cow::Owned(redacted)
+}
+
+type TokenHash = [u8; 32];
+
 struct ServerState {
-    token: Option<String>,
-    tickets: Mutex<HashMap<String, Instant>>,
+    token_hash: Option<TokenHash>,
+    allowed_origins: BTreeSet<String>,
+    tickets: Mutex<HashMap<String, PendingTicket>>,
     ticket_requests: Mutex<Vec<Instant>>,
     workspace: PathBuf,
     shell: String,
+    proxy_environment: BTreeMap<OsString, OsString>,
     www: Option<PathBuf>,
     certificate_hash: Option<String>,
     port: u16,
-    idle_timeout: u64,
     active_session: Mutex<Option<ActiveSession>>,
     next_session_id: AtomicU64,
+}
+
+struct PendingTicket {
+    expiry: Instant,
+    origin: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TicketRefusal {
+    InvalidOrExpired,
+    IssuedToAnotherOrigin,
+}
+
+impl std::fmt::Display for TicketRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidOrExpired => "invalid or expired ticket",
+            Self::IssuedToAnotherOrigin => "ticket issued to another origin",
+        })
+    }
 }
 
 struct ActiveSession {
@@ -223,30 +329,38 @@ async fn serve(args: ServeArgs) -> Result<()> {
         workspace.is_dir(),
         "workspace {workspace:?} is not a directory"
     );
-    let token = match &args.auth {
-        AuthMode::TokenFile(path) => {
-            let token = std::fs::read_to_string(path)
-                .with_context(|| format!("reading the token file {path:?}"))?
-                .trim()
-                .to_string();
-            anyhow::ensure!(!token.is_empty(), "the token file {path:?} is empty");
-            Some(token)
-        }
+    let token_hash = match &args.auth {
+        AuthMode::TokenFile(path) => Some(read_token_hash(path)?),
         AuthMode::None => {
             log::warn!("authentication is disabled: anyone reaching this server can use it");
             None
         }
     };
-
-    let (identity, tcp_tls) = if args.self_signed {
+    let self_signed_names = args.self_signed.then(|| {
         let mut names = vec![
             "localhost".to_string(),
             "127.0.0.1".to_string(),
             "::1".to_string(),
         ];
         names.extend(args.self_signed_names.iter().cloned());
+        names
+    });
+    let allowed_origins = allowed_origins(
+        &args.allowed_origins,
+        self_signed_names.as_deref(),
+        args.listen.port(),
+    )?;
+    let shell = login_shell();
+    let proxy_environment = proxy_environment(
+        std::env::vars_os(),
+        &args.pass_env,
+        &shell,
+        args.idle_timeout,
+    )?;
+
+    let (identity, tcp_tls) = if let Some(names) = &self_signed_names {
         let identity = Identity::self_signed_builder()
-            .subject_alt_names(&names)
+            .subject_alt_names(names)
             .from_now_utc()
             .validity_days(14)
             .build()
@@ -272,15 +386,16 @@ async fn serve(args: ServeArgs) -> Result<()> {
     });
 
     let state = Arc::new(ServerState {
-        token,
+        token_hash,
+        allowed_origins,
         tickets: Mutex::default(),
         ticket_requests: Mutex::default(),
         workspace,
-        shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
+        shell,
+        proxy_environment,
         www: args.www.clone(),
         certificate_hash,
         port: args.listen.port(),
-        idle_timeout: args.idle_timeout,
         active_session: Mutex::default(),
         next_session_id: AtomicU64::new(1),
     });
@@ -309,6 +424,16 @@ async fn serve(args: ServeArgs) -> Result<()> {
         if tcp_tls.is_some() { "S" } else { "" },
         args.health_listen
     );
+    log::info!(
+        "allowed origins: {}",
+        state
+            .allowed_origins
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    log::info!("announced shell: {}", state.shell);
     if let Some(hash) = &state.certificate_hash {
         let port = state.port;
         let workspace = state.workspace.display();
@@ -379,7 +504,155 @@ fn tcp_tls_acceptor(identity: &Identity) -> Result<tokio_rustls::TlsAcceptor> {
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
+/// Reads the SHA-256 of the access token. The token itself never reaches the server, so that
+/// no process of the workspace can read it from a file or from the server's memory.
+fn read_token_hash(path: &Path) -> Result<TokenHash> {
+    let contents = if path == Path::new("-") {
+        // Lets a privileged parent open a file that the server's user cannot read.
+        std::io::read_to_string(std::io::stdin()).context("reading the token hash from stdin")?
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading the token file {path:?}"))?
+    };
+    parse_token_hash(contents.trim()).with_context(|| format!("invalid token file {path:?}"))
+}
+
+/// Never echoes the contents, which may be a token written there by mistake.
+fn parse_token_hash(contents: &str) -> Result<TokenHash> {
+    anyhow::ensure!(!contents.is_empty(), "the file is empty");
+    let Some(hex_digest) = contents.strip_prefix(TOKEN_HASH_PREFIX) else {
+        anyhow::bail!(
+            "the file must hold `{TOKEN_HASH_PREFIX}` followed by the SHA-256 of the token, not \
+             the token itself, e.g. `printf '{TOKEN_HASH_PREFIX}%s' \"$(printf %s \"$TOKEN\" | \
+             sha256sum | cut -d' ' -f1)\"`"
+        );
+    };
+    let digest = hex::decode(hex_digest).context("the SHA-256 is not hexadecimal")?;
+    digest
+        .try_into()
+        .map_err(|_| anyhow!("a SHA-256 has 64 hexadecimal digits"))
+}
+
+fn hash_token(token: &str) -> TokenHash {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+/// The configured origins, plus `http://<name>:<port>` for each name of a self-signed
+/// certificate: that is where the server serves its web client then.
+fn allowed_origins(
+    configured: &[String],
+    self_signed_names: Option<&[String]>,
+    port: u16,
+) -> Result<BTreeSet<String>> {
+    let mut origins = configured
+        .iter()
+        .map(|origin| normalize_origin(origin))
+        .collect::<Result<BTreeSet<_>>>()?;
+    for name in self_signed_names.unwrap_or_default() {
+        let host = if name.parse::<Ipv6Addr>().is_ok() {
+            format!("[{name}]")
+        } else {
+            name.clone()
+        };
+        match normalize_origin(&format!("http://{host}:{port}")) {
+            Ok(origin) => {
+                origins.insert(origin);
+            }
+            Err(error) => log::warn!("no origin for the certificate name {name:?}: {error:#}"),
+        }
+    }
+    anyhow::ensure!(
+        !origins.is_empty(),
+        "pass --allowed-origin with the origin the web client is served from, e.g. \
+         https://ide.example.com"
+    );
+    Ok(origins)
+}
+
+/// Serializes an origin the way browsers send it, so that it can be compared exactly.
+fn normalize_origin(origin: &str) -> Result<String> {
+    let url = Url::parse(origin).with_context(|| format!("invalid origin {origin:?}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid origin {origin:?}: expected a scheme, a host and an optional port, like \
+         https://ide.example.com"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+/// The login shell of the user running the server, from the user database as a login would:
+/// `$SHELL` is often unset in containers, or left over from another user.
+fn login_shell() -> String {
+    #[cfg(unix)]
+    match nix::unistd::User::from_uid(nix::unistd::Uid::current()) {
+        // An empty shell field means `/bin/sh`.
+        Ok(Some(user)) if user.shell.as_os_str().is_empty() => return "/bin/sh".to_string(),
+        Ok(Some(user)) => return user.shell.to_string_lossy().into_owned(),
+        Ok(None) => log::warn!("the current user has no entry in the user database"),
+        Err(error) => log::warn!("looking up the current user: {error}"),
+    }
+    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+}
+
+/// The environment of the `proxy` processes, which the project server and the processes it
+/// starts inherit. Built from an allowlist, so that the server's own configuration and secrets
+/// handed to it never reach a terminal.
+fn proxy_environment(
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    pass_env: &[String],
+    shell: &str,
+    idle_timeout: u64,
+) -> Result<BTreeMap<OsString, OsString>> {
+    for name in pass_env {
+        anyhow::ensure!(
+            !name.is_empty() && !name.contains('='),
+            "invalid variable name {name:?} in --pass-env"
+        );
+        anyhow::ensure!(
+            !name.starts_with(CONFIG_ENV_PREFIX),
+            "{name} configures the server and cannot be passed with --pass-env"
+        );
+    }
+    let mut environment = inherited
+        .into_iter()
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                !name.starts_with(CONFIG_ENV_PREFIX)
+                    && (INHERITED_ENV_VARS.contains(&name)
+                        || name.starts_with("LC_")
+                        || pass_env.iter().any(|passed| passed == name))
+            })
+        })
+        .collect::<BTreeMap<_, _>>();
+    environment
+        .entry(OsString::from("PATH"))
+        .or_insert_with(|| OsString::from(DEFAULT_PATH));
+    // The shell announced to clients, which the project server then uses too.
+    environment.insert(OsString::from("SHELL"), OsString::from(shell));
+    environment.insert(
+        OsString::from(IDLE_TIMEOUT_ENV_VAR),
+        OsString::from(idle_timeout.to_string()),
+    );
+    Ok(environment)
+}
+
+/// The single `Origin` header of a request, if any.
+fn request_origin(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let origin = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(origin)
+}
+
 impl ServerState {
+    fn is_origin_allowed(&self, origin: Option<&str>) -> bool {
+        origin.is_some_and(|origin| self.allowed_origins.contains(origin))
+    }
+
     fn ticket_rate_exceeded(&self) -> bool {
         let now = Instant::now();
         let mut requests = self.ticket_requests.lock();
@@ -392,7 +665,7 @@ impl ServerState {
     }
 
     fn token_matches(&self, authorization: Option<&HeaderValue>) -> bool {
-        let Some(token) = &self.token else {
+        let Some(token_hash) = &self.token_hash else {
             return true;
         };
         let Some(provided) = authorization
@@ -401,10 +674,11 @@ impl ServerState {
         else {
             return false;
         };
-        constant_time_eq(provided.trim().as_bytes(), token.as_bytes())
+        constant_time_eq(&hash_token(provided.trim()), token_hash)
     }
 
-    fn issue_ticket(&self) -> TicketResponse {
+    /// Issues a ticket that only opens a session from `origin`.
+    fn issue_ticket(&self, origin: &str) -> TicketResponse {
         let ticket = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -412,8 +686,14 @@ impl ServerState {
         );
         let now = Instant::now();
         let mut tickets = self.tickets.lock();
-        tickets.retain(|_, expiry| *expiry > now);
-        tickets.insert(ticket.clone(), now + TICKET_LIFETIME);
+        tickets.retain(|_, pending| pending.expiry > now);
+        tickets.insert(
+            ticket.clone(),
+            PendingTicket {
+                expiry: now + TICKET_LIFETIME,
+                origin: origin.to_string(),
+            },
+        );
         TicketResponse {
             ticket,
             expires_in_seconds: TICKET_LIFETIME.as_secs(),
@@ -428,11 +708,15 @@ impl ServerState {
         }
     }
 
-    /// Tickets are single use: a valid ticket is removed as it is checked.
-    fn consume_ticket(&self, ticket: &str) -> bool {
+    /// Tickets are single use: a ticket is removed as it is checked, even when refused.
+    fn consume_ticket(&self, ticket: &str, origin: &str) -> Result<(), TicketRefusal> {
         match self.tickets.lock().remove(ticket) {
-            Some(expiry) => expiry > Instant::now(),
-            None => false,
+            Some(pending) if pending.expiry <= Instant::now() => {
+                Err(TicketRefusal::InvalidOrExpired)
+            }
+            Some(pending) if pending.origin != origin => Err(TicketRefusal::IssuedToAnotherOrigin),
+            Some(_) => Ok(()),
+            None => Err(TicketRefusal::InvalidOrExpired),
         }
     }
 }
@@ -508,8 +792,19 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         request.not_found().await;
         return Ok(());
     };
-    if !state.consume_ticket(&params.ticket) {
-        log::warn!("refused a session from {remote_address}: invalid or expired ticket");
+    // Browsers attach the origin of the page, and WebTransport has no CORS: this check is what
+    // keeps other sites from opening sessions.
+    let origin = request.origin().map(ToString::to_string);
+    let Some(origin) = origin.filter(|origin| state.is_origin_allowed(Some(origin))) else {
+        log::warn!(
+            "refused a session from {remote_address}: origin {:?} not allowed",
+            request.origin()
+        );
+        request.forbidden().await;
+        return Ok(());
+    };
+    if let Err(refusal) = state.consume_ticket(&params.ticket, &origin) {
+        log::warn!("refused a session from {remote_address} ({origin}): {refusal}");
         request.forbidden().await;
         return Ok(());
     }
@@ -540,7 +835,8 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         previous.take_over.send(()).ok();
     }
     log::info!(
-        "session {session_id} opened from {remote_address} for {identifier:?} (reconnect: {})",
+        "session {session_id} opened from {remote_address} ({origin}) for {identifier:?} \
+         (reconnect: {})",
         params.reconnect
     );
 
@@ -601,7 +897,8 @@ async fn relay_session(
         .arg("proxy")
         .arg("--identifier")
         .arg(identifier)
-        .env(IDLE_TIMEOUT_ENV_VAR, state.idle_timeout.to_string())
+        .env_clear()
+        .envs(&state.proxy_environment)
         .current_dir(&state.workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -620,7 +917,7 @@ async fn relay_session(
         let mut lines = BufReader::new(proxy_stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let mut stdout = std::io::stdout().lock();
-            if writeln!(stdout, "{line}").is_err() {
+            if writeln!(stdout, "{}", redact_tickets(&line)).is_err() {
                 break;
             }
         }
@@ -746,13 +1043,23 @@ async fn handle_http_request(state: &ServerState, request: Request<Incoming>) ->
             if state.ticket_rate_exceeded() {
                 return plain_response(StatusCode::TOO_MANY_REQUESTS, "too many requests\n");
             }
+            // Checked before the token: once tickets are issued on the strength of a cookie,
+            // this is what stops cross-site requests.
+            let origin = request_origin(request.headers());
+            let Some(origin) = origin
+                .filter(|origin| state.is_origin_allowed(Some(origin)))
+                .map(ToString::to_string)
+            else {
+                log::warn!("refused a ticket request: origin {origin:?} not allowed");
+                return plain_response(StatusCode::FORBIDDEN, "origin not allowed\n");
+            };
             if !state.token_matches(request.headers().get(header::AUTHORIZATION)) {
-                log::warn!("refused a ticket request: invalid token");
+                log::warn!("refused a ticket request from {origin}: invalid token");
                 return plain_response(StatusCode::UNAUTHORIZED, "invalid token\n");
             }
             // The body is unused, but reading it lets the connection be reused.
             request.into_body().collect().await.ok();
-            match serde_json::to_vec(&state.issue_ticket()) {
+            match serde_json::to_vec(&state.issue_ticket(&origin)) {
                 Ok(body) => {
                     let mut response = Response::new(Full::new(Bytes::from(body)));
                     set_header(&mut response, header::CONTENT_TYPE, "application/json");
@@ -898,29 +1205,52 @@ fn sanitize_request_path(path: &str) -> Option<PathBuf> {
 
 async fn debug_client(args: DebugClientArgs) -> Result<()> {
     let options = WebTransportConnectionOptions::new(&args.url, args.cert_hash.clone())?;
+    let origin = match args.origin.as_deref() {
+        None => Some(options.origin()),
+        Some("none") => None,
+        Some(origin) => Some(origin.to_string()),
+    };
+    let session_origin = match args.session_origin.as_deref() {
+        None => origin.clone(),
+        Some("none") => None,
+        Some(origin) => Some(origin.to_string()),
+    };
     let http_client = reqwest_client::ReqwestClient::new();
-    let ticket = web_transport::request_ticket(&http_client, &options, &args.token).await?;
+    let ticket =
+        web_transport::request_ticket(&http_client, &options, &args.token, origin.as_deref())
+            .await?;
     println!(
-        "ticket issued, workspace {} on {} {}",
-        ticket.workspace, ticket.os, ticket.arch
+        "ticket issued to {}: workspace {} on {} {}, shell {}",
+        origin.as_deref().unwrap_or("no origin"),
+        ticket.workspace,
+        ticket.os,
+        ticket.arch,
+        ticket.shell
     );
+    let session_origin = session_origin.as_deref();
     match args.command {
-        DebugClientCommand::Probe { count } => debug_probe(&options, &ticket.ticket, count).await,
+        DebugClientCommand::Probe { count } => {
+            debug_probe(&options, session_origin, &ticket.ticket, count).await
+        }
         DebugClientCommand::Handshake { path } => {
             let path = path.unwrap_or(ticket.workspace);
-            debug_handshake(&options, &ticket.ticket, &path).await
+            debug_handshake(&options, session_origin, &ticket.ticket, &path).await
         }
     }
 }
 
 async fn debug_probe(
     options: &WebTransportConnectionOptions,
+    origin: Option<&str>,
     ticket: &str,
     count: u32,
 ) -> Result<()> {
-    let (connection, mut send, mut recv) =
-        web_transport::open_session_with_query(options, &[("ticket", ticket), ("probe", "1")])
-            .await?;
+    let (connection, mut send, mut recv) = web_transport::open_session_with_query(
+        options,
+        origin,
+        &[("ticket", ticket), ("probe", "1")],
+    )
+    .await?;
     let mut buffer = [0; 8];
     for index in 0..count {
         let started = Instant::now();
@@ -942,12 +1272,13 @@ async fn debug_probe(
 
 async fn debug_handshake(
     options: &WebTransportConnectionOptions,
+    origin: Option<&str>,
     ticket: &str,
     path: &str,
 ) -> Result<()> {
     let started = Instant::now();
     let (connection, mut send, mut recv) =
-        web_transport::open_session(options, ticket, "debug-client", false).await?;
+        web_transport::open_session(options, origin, ticket, "debug-client", false).await?;
     let mut write_buffer = Vec::new();
     let mut read_buffer = Vec::new();
 
@@ -1098,17 +1429,20 @@ mod tests {
         assert!("token".parse::<AuthMode>().is_err());
     }
 
+    const ORIGIN: &str = "http://localhost:4433";
+
     fn test_state(token: Option<&str>) -> ServerState {
         ServerState {
-            token: token.map(ToString::to_string),
+            token_hash: token.map(hash_token),
+            allowed_origins: BTreeSet::from([ORIGIN.to_string()]),
             tickets: Mutex::default(),
             ticket_requests: Mutex::default(),
             workspace: PathBuf::from("/workspace/repo"),
             shell: "/bin/sh".to_string(),
+            proxy_environment: BTreeMap::default(),
             www: None,
             certificate_hash: None,
             port: 4433,
-            idle_timeout: 0,
             active_session: Mutex::default(),
             next_session_id: AtomicU64::new(1),
         }
@@ -1117,30 +1451,201 @@ mod tests {
     #[test]
     fn tickets_are_single_use() {
         let state = test_state(Some("secret"));
-        let ticket = state.issue_ticket().ticket;
-        assert!(state.consume_ticket(&ticket));
-        assert!(!state.consume_ticket(&ticket));
-        assert!(!state.consume_ticket("forged"));
+        let ticket = state.issue_ticket(ORIGIN).ticket;
+        assert_eq!(state.consume_ticket(&ticket, ORIGIN), Ok(()));
+        assert_eq!(
+            state.consume_ticket(&ticket, ORIGIN),
+            Err(TicketRefusal::InvalidOrExpired)
+        );
+        assert_eq!(
+            state.consume_ticket("forged", ORIGIN),
+            Err(TicketRefusal::InvalidOrExpired)
+        );
     }
 
     #[test]
     fn expired_tickets_are_refused() {
         let state = test_state(Some("secret"));
-        let ticket = state.issue_ticket().ticket;
-        if let Some(expiry) = state.tickets.lock().get_mut(&ticket) {
-            *expiry = Instant::now() - Duration::from_secs(1);
+        let ticket = state.issue_ticket(ORIGIN).ticket;
+        if let Some(pending) = state.tickets.lock().get_mut(&ticket) {
+            pending.expiry = Instant::now() - Duration::from_secs(1);
         }
-        assert!(!state.consume_ticket(&ticket));
+        assert_eq!(
+            state.consume_ticket(&ticket, ORIGIN),
+            Err(TicketRefusal::InvalidOrExpired)
+        );
     }
 
     #[test]
-    fn tokens_are_checked() {
+    fn tickets_are_bound_to_their_origin() {
+        let state = test_state(Some("secret"));
+        let ticket = state.issue_ticket(ORIGIN).ticket;
+        assert_eq!(
+            state.consume_ticket(&ticket, "http://127.0.0.1:4433"),
+            Err(TicketRefusal::IssuedToAnotherOrigin)
+        );
+        // The failed attempt used the ticket up.
+        assert_eq!(
+            state.consume_ticket(&ticket, ORIGIN),
+            Err(TicketRefusal::InvalidOrExpired)
+        );
+    }
+
+    #[test]
+    fn origins_are_checked_exactly() {
+        let state = test_state(None);
+        assert!(state.is_origin_allowed(Some(ORIGIN)));
+        assert!(!state.is_origin_allowed(None));
+        assert!(!state.is_origin_allowed(Some("null")));
+        assert!(!state.is_origin_allowed(Some("https://evil.example")));
+        assert!(!state.is_origin_allowed(Some("http://localhost:4433/")));
+        assert!(!state.is_origin_allowed(Some("http://LOCALHOST:4433")));
+        assert!(!state.is_origin_allowed(Some("http://localhost:4434")));
+        assert!(!state.is_origin_allowed(Some("https://localhost:4433")));
+    }
+
+    #[test]
+    fn requests_need_a_single_origin() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(request_origin(&headers), None);
+        headers.append(header::ORIGIN, HeaderValue::from_static(ORIGIN));
+        assert_eq!(request_origin(&headers), Some(ORIGIN));
+        headers.append(header::ORIGIN, HeaderValue::from_static(ORIGIN));
+        assert_eq!(request_origin(&headers), None);
+    }
+
+    #[test]
+    fn allowed_origins_are_normalized() {
+        let configured = vec![
+            "https://IDE.example.com:443/".to_string(),
+            "http://localhost:9443".to_string(),
+        ];
+        let origins = allowed_origins(&configured, None, 4433).expect("valid origins");
+        assert_eq!(
+            origins.into_iter().collect::<Vec<_>>(),
+            ["http://localhost:9443", "https://ide.example.com"]
+        );
+
+        let names = ["localhost", "::1", "ws-demo"].map(ToString::to_string);
+        let origins = allowed_origins(&[], Some(&names), 4433).expect("valid origins");
+        assert_eq!(
+            origins.into_iter().collect::<Vec<_>>(),
+            [
+                "http://[::1]:4433",
+                "http://localhost:4433",
+                "http://ws-demo:4433"
+            ]
+        );
+
+        assert!(allowed_origins(&[], None, 443).is_err());
+        for invalid in [
+            "null",
+            "ide.example.com",
+            "ftp://ide.example.com",
+            "https://ide.example.com/app",
+            "https://ide.example.com?x=1",
+            "https://user@ide.example.com",
+        ] {
+            assert!(
+                allowed_origins(&[invalid.to_string()], None, 443).is_err(),
+                "{invalid} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn tokens_are_checked_against_their_hash() {
         let state = test_state(Some("secret"));
         assert!(state.token_matches(Some(&HeaderValue::from_static("Bearer secret"))));
+        assert!(state.token_matches(Some(&HeaderValue::from_static("Bearer secret "))));
         assert!(!state.token_matches(Some(&HeaderValue::from_static("Bearer other"))));
         assert!(!state.token_matches(Some(&HeaderValue::from_static("secret"))));
         assert!(!state.token_matches(None));
         assert!(test_state(None).token_matches(None));
+    }
+
+    #[test]
+    fn token_files_hold_a_hash() {
+        let digest = hex::encode(hash_token("secret"));
+        assert_eq!(
+            parse_token_hash(&format!("sha256:{digest}")).expect("valid hash"),
+            hash_token("secret")
+        );
+        assert!(parse_token_hash("").is_err());
+        assert!(parse_token_hash("sha256:abcd").is_err());
+        assert!(parse_token_hash("sha256:zz").is_err());
+
+        let error = parse_token_hash("my-plain-token").expect_err("a plain token is refused");
+        assert!(!format!("{error:#}").contains("my-plain-token"));
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("token.sha256");
+        std::fs::write(&path, format!("sha256:{digest}\n")).expect("writing the token file");
+        assert_eq!(
+            read_token_hash(&path).expect("valid token file"),
+            hash_token("secret")
+        );
+    }
+
+    #[test]
+    fn tickets_are_redacted() {
+        assert_eq!(
+            redact_tickets("opening /zed/session?ticket=0a1b2c&session=s-1&reconnect=0"),
+            "opening /zed/session?ticket=<redacted>&session=s-1&reconnect=0"
+        );
+        assert_eq!(
+            redact_tickets(r#"Headers: {":path": "/zed/session?ticket=a%2Fb", "ticket=": "x"}"#),
+            r#"Headers: {":path": "/zed/session?ticket=<redacted>", "ticket=": "x"}"#
+        );
+        assert_eq!(
+            redact_tickets("ticket=one ticket=two"),
+            "ticket=<redacted> ticket=<redacted>"
+        );
+        assert!(matches!(
+            redact_tickets("session 1 closed"),
+            Cow::Borrowed("session 1 closed")
+        ));
+    }
+
+    #[test]
+    fn proxies_inherit_an_allowlisted_environment() {
+        let inherited = [
+            ("HOME", "/home/dev"),
+            ("PATH", "/usr/local/cargo/bin:/usr/bin"),
+            ("LC_ALL", "C.UTF-8"),
+            ("SHELL", "/bin/zsh"),
+            ("RUSTUP_HOME", "/usr/local/rustup"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ("ZED_WEB_AUTH", "token-file:-"),
+            ("ZED_WEB_TOKEN", "secret"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let environment =
+            proxy_environment(inherited, &["RUSTUP_HOME".to_string()], "/bin/bash", 0)
+                .expect("valid environment");
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (name.to_str().unwrap_or(""), value.to_str().unwrap_or("")))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            environment,
+            [
+                ("HOME", "/home/dev"),
+                ("LC_ALL", "C.UTF-8"),
+                ("PATH", "/usr/local/cargo/bin:/usr/bin"),
+                ("RUSTUP_HOME", "/usr/local/rustup"),
+                ("SHELL", "/bin/bash"),
+                (IDLE_TIMEOUT_ENV_VAR, "0"),
+            ]
+        );
+
+        let environment = proxy_environment([], &[], "/bin/sh", 30).expect("valid environment");
+        assert_eq!(
+            environment.get(&OsString::from("PATH")),
+            Some(&OsString::from(DEFAULT_PATH))
+        );
+        assert!(proxy_environment([], &["ZED_WEB_TOKEN".to_string()], "/bin/sh", 0).is_err());
+        assert!(proxy_environment([], &["A=B".to_string()], "/bin/sh", 0).is_err());
     }
 
     #[test]
