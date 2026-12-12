@@ -73,12 +73,14 @@ services:
     image: zed-web-builder:dev
     profiles: ["tools"]
     working_dir: /src
+    # `debug-embed`, as in the image: the binary lives in /target and the project servers run in
+    # their workspace, so a dev build finds no checkout to read its assets from and panics.
     command:
       - sh
       - -c
       - >-
-        cargo test --package remote_server --test web_transport
-        && cargo test --package remote_server --lib web_server
+        cargo test --package remote_server --features debug-embed --test web_transport
+        && cargo test --package remote_server --features debug-embed --lib web_server
         && cargo test --package remote --lib web_transport
     volumes:
       - ../..:/src:ro
