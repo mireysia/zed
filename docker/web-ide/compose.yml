@@ -74,6 +74,28 @@ services:
       - NET_ADMIN
     command: ["sleep", "infinity"]
 
+  # Browser tests of the web client, in headless Chromium: `./dev.sh e2e`. Like netem, it shares
+  # the network namespace of ws-demo: the page loads from loopback, a secure context, where
+  # WebTransport works, unlike http://ws-demo:4433. NET_ADMIN lets the UDP scenarios block port
+  # 4433 on that loopback.
+  e2e:
+    build:
+      context: e2e
+    image: zed-web-e2e:dev
+    profiles: ["e2e"]
+    network_mode: "service:ws-demo"
+    cap_add:
+      - NET_ADMIN
+    # Chromium runs out of the default 64 MB of shared memory, and leaves processes to reap.
+    shm_size: 1gb
+    init: true
+    # The page asks for the token, as a user would type it.
+    secrets:
+      - zed-token
+    depends_on:
+      ws-demo:
+        condition: service_healthy
+
   # Integration tests of the server, on Linux, and the check that the web client still compiles
   # for wasm: `docker compose run --rm tests`.
   tests:

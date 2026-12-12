@@ -3,8 +3,16 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-compose=(docker compose)
 port=4433
+# ws-demo serves the web client when it is built (see compose.web.yml), its diagnostic page
+# otherwise. Every command uses the same files: one without the bundle would recreate ws-demo.
+bundle=${ZED_WEB_BUNDLE:-../../target/web/release}
+compose=(docker compose -f compose.yml)
+if [[ -f "$bundle/index.html" ]]; then
+    ZED_WEB_BUNDLE=$(cd "$bundle" && pwd)
+    export ZED_WEB_BUNDLE
+    compose+=(-f compose.web.yml)
+fi
 
 ensure_token() {
     if [[ ! -s zed-token ]]; then
@@ -118,14 +126,19 @@ certificate_hash() {
 }
 
 info() {
-    local hash
+    local hash page
     hash=$(certificate_hash)
+    if [[ -n "${ZED_WEB_BUNDLE:-}" ]]; then
+        page="web client from ${ZED_WEB_BUNDLE}"
+    else
+        page="diagnostic page (script/build-web --release serves the web client)"
+    fi
     cat <<INFO
 
 Workspace served on UDP and TCP ${port}.
   Token:            $(cat zed-token)
   Certificate hash: ${hash}
-  Browser check:    http://localhost:${port}/
+  Browser:          http://localhost:${port}/, ${page}
   Health:           http://localhost:8080/healthz
 
 Zed desktop (built from this branch):
@@ -138,19 +151,48 @@ netem() {
     "${compose[@]}" --profile tools exec -T netem sh -c "$1"
 }
 
+# Builds and starts ws-demo. The arguments are further compose files (`-f <file>`).
+start_workspace() {
+    ensure_token
+    # The server reads the token hash once, at start, and compose does not notice that the
+    # hash file changed (a new token, or `up` from another checkout): recreate it then.
+    local recreate="" serving
+    serving=$("${compose[@]}" exec -T ws-demo cat /run/zed-web/serving.sha256 2>/dev/null || true)
+    if [[ -n "$serving" && "$serving" != "$(cat zed-token.sha256)" ]]; then
+        echo "The access token changed: recreating the workspace container"
+        recreate=--force-recreate
+    fi
+    "${compose[@]}" "$@" up -d --build --wait ${recreate:+"$recreate"} ws-demo
+}
+
 case "${1:-help}" in
     up)
-        ensure_token
-        # The server reads the token hash once, at start, and compose does not notice that the
-        # hash file changed (a new token, or `up` from another checkout): recreate it then.
-        recreate=""
-        serving=$("${compose[@]}" exec -T ws-demo cat /run/zed-web/serving.sha256 2>/dev/null || true)
-        if [[ -n "$serving" && "$serving" != "$(cat zed-token.sha256)" ]]; then
-            echo "The access token changed: recreating the workspace container"
-            recreate=--force-recreate
-        fi
-        "${compose[@]}" up -d --build --wait ${recreate:+"$recreate"} ws-demo
+        files=()
+        for option in "${@:2}"; do
+            case "$option" in
+                --no-udp) files+=(-f compose.no-udp.yml) ;;
+                *)
+                    echo "unknown option for up: $option" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+        start_workspace ${files[@]+"${files[@]}"}
         info
+        if ((${#files[@]})); then
+            echo
+            echo "UDP ${port} is not published: the browser must say that UDP is blocked."
+        fi
+        ;;
+    e2e)
+        if [[ -z "${ZED_WEB_BUNDLE:-}" ]]; then
+            echo "No web client in $bundle: run script/build-web --release at the root of the" \
+                "repository, or point ZED_WEB_BUNDLE to a bundle" >&2
+            exit 1
+        fi
+        start_workspace
+        # The tests read the token from the zed-token secret: it never reaches the output.
+        "${compose[@]}" --profile e2e run --rm --build e2e "${@:2}"
         ;;
     info) info ;;
     logs) "${compose[@]}" logs -f ws-demo ;;
@@ -172,10 +214,10 @@ case "${1:-help}" in
     restore)
         netem "tc qdisc del dev eth0 root" || true
         ;;
-    down) "${compose[@]}" --profile tools down ;;
+    down) "${compose[@]}" --profile tools --profile e2e down ;;
     reset)
         # The build caches (cargo registry, target of the tests) stay: rebuilding them takes long.
-        "${compose[@]}" --profile tools down
+        "${compose[@]}" --profile tools --profile e2e down
         docker volume rm --force zed-web_ws-demo-code zed-web_ws-demo-home >/dev/null
         ;;
     *)
@@ -183,7 +225,9 @@ case "${1:-help}" in
 Usage: ./dev.sh <command>
 
   up          build and start the demo workspace, then print how to connect
+  up --no-udp the same, but publish port 4433 over TCP only, until the next up
   info        print the token, certificate hash and connection commands
+  e2e [args]  browser tests of the web client (Playwright, Chromium); args go to playwright test
   logs        follow the server logs
   probe       WebTransport round trips, without starting a project server
   handshake   open a project session and scan the workspace

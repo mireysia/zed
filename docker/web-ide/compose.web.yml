@@ -1,0 +1,14 @@
+# Serves the web client in place of the server's diagnostic page. `./dev.sh` adds this file when
+# the bundle exists: `script/build-web --release` at the root of the repository, or
+# ZED_WEB_BUNDLE pointing to another bundle directory.
+services:
+  ws-demo:
+    environment:
+      ZED_WEB_WWW: /opt/zed-web/www
+    volumes:
+      - type: bind
+        source: ${ZED_WEB_BUNDLE:-../../target/web/release}
+        target: /opt/zed-web/www
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,7 +1,8 @@
 # Docker Compose test bench — Zed web IDE, phase 0
 
-This folder tests phase 0 of the Zed web IDE (steps E0 to E7b) on a Mac, with Docker Desktop or
-OrbStack. Everything is driven by `./dev.sh`.
+This folder tests the Zed web IDE on a Mac, with Docker Desktop or OrbStack: phase 0 (steps E0
+to E7b), the terminals of E8 and the web client's pre-test of E14. Everything is driven by
+`./dev.sh`.
 
 ## Requirements
 
@@ -47,10 +48,11 @@ ZED_WEB_SERVER=prebuilt docker/web-ide/dev.sh up
 
 | Service | Role |
 | --- | --- |
-| `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health on `127.0.0.1:8080`. Allowed origins: `http://localhost:4433` and `http://ws-demo:4433` |
+| `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health on `127.0.0.1:8080`. Allowed origins: `http://localhost:4433`, `http://127.0.0.1:4433`, `http://[::1]:4433` and `http://ws-demo:4433` |
 | `wt-client` | Command line WebTransport client (`zed-web-server debug-client`) |
 | `netem` | Shares the network of `ws-demo` and applies `tc netem` to it (cut, loss, latency) |
 | `tests` | Integration tests of the server, on Linux, and the wasm check of the web client |
+| `e2e` | Browser tests of the web client: Playwright and headless Chromium, in the network namespace of `ws-demo` |
 
 ## Scenarios by step
 
@@ -221,6 +223,59 @@ resizes, exit codes and signals, programs that ignore their input, the environme
 the server, snapshots after a million lines and of the alternate screen, Ctrl-C after a flood,
 clearing, the mirror never answering the program, huge operating system commands, metadata and
 the memory budget.
+
+### E14 — WebTransport pre-test in the page, browser tests
+
+Build the web client at the root of the repository, on the Mac (`wasm-bindgen-cli` at the
+version of `Cargo.lock`, `binaryen` and `brotli`, see `script/build-web`), then start the
+workspace:
+
+```sh
+script/build-web --release
+cd docker/web-ide && ./dev.sh up
+```
+
+When `target/web/release/index.html` exists, `dev.sh` adds `compose.web.yml`: `ws-demo` serves
+the web client instead of its diagnostic page. `ZED_WEB_BUNDLE` points to another bundle (an
+absolute path, or relative to `docker/web-ide`). The bundle is mounted from the Mac: building it
+in the image, with `wasm-bindgen-cli`, `binaryen` and `brotli` in `builder`, is left for E26.
+
+Open `http://localhost:4433/` and type the token (`cat zed-token`). Before loading Zed, the page
+gets a ticket, opens a probe session, measures the round trip time (over datagrams, or on a
+stream in browsers without them) and shows the diagnostic. It only downloads the module once the
+check passes. Do it in Chrome, Firefox and Safari, and write down the round trip time, how it was
+measured, and `data-diagnostic-ms` of `#status` (from navigation to the diagnostic, without the
+time spent typing the token).
+
+UDP blocked, by hand:
+
+```sh
+./dev.sh up --no-udp    # publishes port 4433 over TCP only
+```
+
+The page must say "UDP blocked" at once: the Mac answers the closed UDP port with an ICMP error,
+which fails the session before it reaches the server. `./dev.sh up` publishes UDP again.
+
+Browser tests:
+
+```sh
+./dev.sh e2e                    # all of them
+./dev.sh e2e --grep blocked     # arguments go to `playwright test`
+```
+
+They run in headless Chromium, in the network namespace of `ws-demo`:
+
+- nominal: the diagnostic reports the session to `/workspace/repo` and a round trip time over
+  datagrams, then the gallery starts and its canvas exists;
+- without datagrams, as in Safari on iOS: the round trip time is measured on a stream;
+- UDP blocked: an `iptables` rule on loopback drops, then rejects, UDP 4433; the page says "UDP
+  blocked" and never requests the module.
+
+The page loads from `http://127.0.0.1:4433`: `http://ws-demo:4433` is not a secure context, so
+neither WebTransport nor WebGPU would work there, and Chromium may send QUIC for `localhost` to
+`::1`, where the server, bound to `0.0.0.0`, does not listen. There is no GPU in the container:
+the tests open `?backend=webgl`, which SwiftShader renders. The token comes from the `zed-token`
+secret and is only typed into the page; the tests record no trace, screenshot or video.
 
 ## Build caches
 

@@ -1,0 +1,8 @@
+{
+  "name": "zed-web-e2e",
+  "private": true,
+  "description": "Browser tests of the Zed web client against the test bench",
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}

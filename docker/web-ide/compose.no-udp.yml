@@ -1,0 +1,8 @@
+# Publishes port 4433 over TCP only, to check by hand that the web client says when UDP is
+# blocked: the browser on the Mac gets the page and a ticket, but WebTransport never reaches the
+# server. `./dev.sh up --no-udp`, until the next `./dev.sh up`.
+services:
+  ws-demo:
+    ports: !override
+      - "4433:4433/tcp"
+      - "127.0.0.1:8080:8080/tcp"
