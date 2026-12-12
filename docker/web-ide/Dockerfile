@@ -41,9 +41,14 @@ RUN apk add --no-cache iproute2
 
 # The rust image already has git and curl, which the demo needs.
 FROM rust:1.100.0-bookworm AS ws-demo
+# The project server takes its environment from a login shell, whose /etc/profile resets PATH
+# without cargo: rust-analyzer then fails to load the workspace. It also needs the standard
+# library sources, which the image's minimal profile leaves out.
 RUN useradd --create-home --shell /bin/bash dev \
     && mkdir -p /workspace \
-    && chown dev:dev /workspace
+    && chown dev:dev /workspace \
+    && echo 'export PATH="/usr/local/cargo/bin:$PATH"' > /etc/profile.d/cargo.sh \
+    && rustup component add rust-src
 COPY --from=server /opt/zed-web /opt/zed-web
 COPY docker/web-ide/demo-repo /opt/demo-repo
 COPY docker/web-ide/entrypoint.sh docker/web-ide/wt-client.sh /opt/zed-web/
