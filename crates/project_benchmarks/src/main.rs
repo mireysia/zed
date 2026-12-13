@@ -224,6 +224,10 @@ fn run_in_app(
             let dependencies = init(web_server_authority, cx);
             cx.spawn(async move |cx| {
                 let outcome = body(dependencies, cx).await;
+                // On macOS, quitting ends the process before `run` returns the outcome.
+                if let Err(error) = &outcome {
+                    eprintln!("Error: {error:#}");
+                }
                 result.replace(Some(outcome));
                 cx.update(|cx| cx.quit());
             })
