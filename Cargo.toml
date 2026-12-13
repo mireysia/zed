@@ -167,6 +167,7 @@ members = [
     "crates/recent_projects",
     "crates/release_channel",
     "crates/remote",
+    "crates/remote_codec",
     "crates/remote_connection",
     "crates/remote_server",
     "crates/repl",
@@ -429,6 +430,7 @@ proxy_handshake = { path = "crates/proxy_handshake" }
 recent_projects = { path = "crates/recent_projects" }
 release_channel = { path = "crates/release_channel" }
 remote = { path = "crates/remote" }
+remote_codec = { path = "crates/remote_codec" }
 remote_connection = { path = "crates/remote_connection" }
 remote_server = { path = "crates/remote_server" }
 repl = { path = "crates/repl" }

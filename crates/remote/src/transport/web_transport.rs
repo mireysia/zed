@@ -61,7 +61,7 @@ pub const SESSION_PATH: &str = "/zed/session";
 pub const TOKEN_ENV_VAR: &str = "ZED_WEB_TOKEN";
 /// Upper bound on the size of a single `Envelope`, checked before allocating its buffer
 /// because the length prefix is read from the network.
-pub const MAX_ENVELOPE_LEN: MessageLen = 64 * 1024 * 1024;
+pub use remote_codec::MAX_ENVELOPE_LEN;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -480,7 +480,7 @@ pub async fn read_frame_len<R: tokio::io::AsyncRead + Unpin>(
     }
     let len = MessageLen::from_le_bytes(len_bytes);
     anyhow::ensure!(
-        len <= MAX_ENVELOPE_LEN,
+        len as usize <= MAX_ENVELOPE_LEN,
         "message of {len} bytes exceeds the {MAX_ENVELOPE_LEN} bytes limit"
     );
     Ok(Some(len))
@@ -491,11 +491,8 @@ pub async fn write_envelope<W: tokio::io::AsyncWrite + Unpin>(
     buffer: &mut Vec<u8>,
     envelope: Envelope,
 ) -> Result<()> {
-    let len = envelope.encoded_size() as MessageLen;
     buffer.clear();
-    buffer.reserve(MESSAGE_LEN_SIZE + len as usize);
-    buffer.extend_from_slice(&len.to_le_bytes());
-    envelope.encode_to_buffer(buffer)?;
+    remote_codec::encode_envelope(&envelope, buffer)?;
     stream.write_all(buffer).await?;
     Ok(())
 }
@@ -867,7 +864,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_frames() {
-        let mut frame = (MAX_ENVELOPE_LEN + 1).to_le_bytes().to_vec();
+        let mut frame = (MAX_ENVELOPE_LEN as u32 + 1).to_le_bytes().to_vec();
         frame.extend_from_slice(&[0; 16]);
         let result = smol::block_on(read_frame_len(&mut frame.as_slice()));
         assert!(result.is_err());

@@ -1,0 +1,18 @@
+[package]
+name = "remote_codec"
+description = "Framing of the streams of a web IDE session, without I/O"
+edition.workspace = true
+version = "0.1.0"
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/remote_codec.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+proto.workspace = true

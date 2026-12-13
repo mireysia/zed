@@ -15741,6 +15741,7 @@ dependencies = [
  "parking_lot",
  "paths",
  "release_channel",
+ "remote_codec",
  "rpc",
  "schemars 1.0.4",
  "semver",
@@ -15756,6 +15757,14 @@ dependencies = [
  "util",
  "which",
  "wtransport",
+]
+
+[[package]]
+name = "remote_codec"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "proto",
 ]
 
 [[package]]
