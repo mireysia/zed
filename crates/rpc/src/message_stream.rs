@@ -2,7 +2,7 @@ pub use ::proto::*;
 
 use async_tungstenite::tungstenite::Message as WebSocketMessage;
 use futures::{SinkExt as _, StreamExt as _};
-use std::time::Instant;
+use proto::Instant;
 use std::{fmt::Debug, io};
 
 const KIB: usize = 1024;

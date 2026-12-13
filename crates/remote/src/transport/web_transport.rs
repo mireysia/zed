@@ -10,23 +10,33 @@
 //! The server only answers requests carrying an allowed `Origin`, and a ticket only opens a
 //! session from the origin it was issued to. Zed presents the origin of the server's own web
 //! client, as that client would in a browser.
+//!
+//! In the web client, the browser opens the session with its own WebTransport, and the page
+//! requests the tickets: see the `browser` module.
 
+#[cfg(target_family = "wasm")]
+mod browser;
+
+#[cfg(not(target_family = "wasm"))]
 use std::{
     collections::HashMap as StdHashMap,
-    fmt,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
+use std::{fmt, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow};
+#[cfg(not(target_family = "wasm"))]
 use askpass::IKnowWhatIAmDoingAndIHaveReadTheDocs;
+#[cfg(not(target_family = "wasm"))]
 use async_trait::async_trait;
+#[cfg(not(target_family = "wasm"))]
 use collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
 use futures::{
     AsyncReadExt as _, FutureExt as _, StreamExt as _,
     channel::{
@@ -34,26 +44,40 @@ use futures::{
         oneshot,
     },
 };
+#[cfg(not(target_family = "wasm"))]
 use gpui::{App, AsyncApp, Task};
+#[cfg(not(target_family = "wasm"))]
 use gpui_tokio::Tokio;
-use http_client::{AsyncBody, HttpClient, Method, Request, StatusCode, Url};
+#[cfg(not(target_family = "wasm"))]
+use http_client::{AsyncBody, HttpClient, Method, Request, StatusCode};
+#[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
+#[cfg(not(target_family = "wasm"))]
 use rpc::proto::Envelope;
+#[cfg(not(target_family = "wasm"))]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use url::Url;
+#[cfg(not(target_family = "wasm"))]
 use util::paths::{PathStyle, RemotePathBuf};
+#[cfg(not(target_family = "wasm"))]
 use wtransport::{
     ClientConfig, Endpoint, VarInt, endpoint::ConnectOptions, error::ConnectionError,
     tls::Sha256Digest,
 };
 
+use crate::{RemoteArch, RemoteOs, RemotePlatform};
+#[cfg(not(target_family = "wasm"))]
 use crate::{
-    RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform,
+    RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions,
     process_stream::{self, ProcessStream, StreamType, write_stream_type},
     protocol::{MESSAGE_LEN_SIZE, MessageLen},
     proxy::ProxyLaunchError,
     remote_client::{CommandTemplate, Interactive},
 };
+#[cfg(target_family = "wasm")]
+pub(crate) use browser::WebTransportRemoteConnection;
+#[cfg(target_family = "wasm")]
+pub use browser::{TicketRefused, WebClientPage};
 
 pub const TICKET_PATH: &str = "/zed/ticket";
 pub const SESSION_PATH: &str = "/zed/session";
@@ -64,7 +88,9 @@ pub const TOKEN_ENV_VAR: &str = "ZED_WEB_TOKEN";
 pub use remote_codec::MAX_ENVELOPE_LEN;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 
+#[cfg(not(target_family = "wasm"))]
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(not(target_family = "wasm"))]
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CLOSE_CODE_PROXY_EXITED: u32 = 0x5a_0000;
@@ -89,19 +115,17 @@ pub enum SessionCloseReason {
 }
 
 impl SessionCloseReason {
-    pub fn to_code(self) -> VarInt {
-        let code = match self {
+    pub fn to_u32(self) -> u32 {
+        match self {
             // Exit statuses are reported modulo 256 by every shell, keep the same convention.
             Self::ProxyExited(status) => CLOSE_CODE_PROXY_EXITED | (status as u32 & 0xff),
             Self::TakenOver => CLOSE_CODE_TAKEN_OVER,
             Self::ServerShutdown => CLOSE_CODE_SERVER_SHUTDOWN,
             Self::ProtocolError => CLOSE_CODE_PROTOCOL_ERROR,
-        };
-        VarInt::from_u32(code)
+        }
     }
 
-    pub fn from_code(code: VarInt) -> Option<Self> {
-        let code = u32::try_from(code.into_inner()).ok()?;
+    pub fn from_u32(code: u32) -> Option<Self> {
         match code {
             CLOSE_CODE_TAKEN_OVER => Some(Self::TakenOver),
             CLOSE_CODE_SERVER_SHUTDOWN => Some(Self::ServerShutdown),
@@ -113,6 +137,17 @@ impl SessionCloseReason {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn to_code(self) -> VarInt {
+        VarInt::from_u32(self.to_u32())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn from_code(code: VarInt) -> Option<Self> {
+        Self::from_u32(u32::try_from(code.into_inner()).ok()?)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn from_connection_error(error: &ConnectionError) -> Option<Self> {
         match error {
             ConnectionError::ApplicationClosed(close) => Self::from_code(close.code()),
@@ -135,23 +170,33 @@ pub enum StreamResetReason {
 }
 
 impl StreamResetReason {
-    pub fn to_code(self) -> VarInt {
-        VarInt::from_u32(match self {
+    pub fn to_u32(self) -> u32 {
+        match self {
             Self::UnknownType => STREAM_CODE_UNKNOWN_TYPE,
             Self::UnexpectedControl => STREAM_CODE_UNEXPECTED_CONTROL,
             Self::TooManyStreams => STREAM_CODE_TOO_MANY_STREAMS,
             Self::ProcessServerUnavailable => STREAM_CODE_PROCESS_SERVER_UNAVAILABLE,
-        })
+        }
     }
 
-    pub fn from_code(code: VarInt) -> Option<Self> {
-        match u32::try_from(code.into_inner()).ok()? {
+    pub fn from_u32(code: u32) -> Option<Self> {
+        match code {
             STREAM_CODE_UNKNOWN_TYPE => Some(Self::UnknownType),
             STREAM_CODE_UNEXPECTED_CONTROL => Some(Self::UnexpectedControl),
             STREAM_CODE_TOO_MANY_STREAMS => Some(Self::TooManyStreams),
             STREAM_CODE_PROCESS_SERVER_UNAVAILABLE => Some(Self::ProcessServerUnavailable),
             _ => None,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn to_code(self) -> VarInt {
+        VarInt::from_u32(self.to_u32())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn from_code(code: VarInt) -> Option<Self> {
+        Self::from_u32(u32::try_from(code.into_inner()).ok()?)
     }
 }
 
@@ -167,6 +212,24 @@ pub struct TicketResponse {
     /// `uname -m` style architecture of the server, e.g. `aarch64`.
     pub arch: String,
     pub shell: String,
+}
+
+impl TicketResponse {
+    /// The platform of the server, as the ticket reports it.
+    pub fn platform(&self) -> Result<RemotePlatform> {
+        Ok(RemotePlatform {
+            os: match self.os.as_str() {
+                "Linux" | "linux" => RemoteOs::Linux,
+                "Darwin" | "macos" => RemoteOs::MacOs,
+                os => anyhow::bail!("unsupported web server operating system {os:?}"),
+            },
+            arch: match self.arch.as_str() {
+                "x86_64" => RemoteArch::X86_64,
+                "aarch64" | "arm64" => RemoteArch::Aarch64,
+                arch => anyhow::bail!("unsupported web server architecture {arch:?}"),
+            },
+        })
+    }
 }
 
 #[derive(
@@ -205,7 +268,7 @@ impl WebTransportConnectionOptions {
             "web server url has no host: {url}"
         );
         if let Some(hash) = &certificate_hash {
-            parse_certificate_hash(hash)?;
+            certificate_hash_bytes(hash)?;
         }
         let port = parsed
             .port()
@@ -249,6 +312,7 @@ impl WebTransportConnectionOptions {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn ticket_url(&self) -> String {
         format!("{}{TICKET_PATH}", self.http_url())
     }
@@ -276,19 +340,25 @@ impl fmt::Display for WebTransportConnectionOptions {
 }
 
 /// Parses a SHA-256 digest written in hex, with or without `:` separators.
-pub fn parse_certificate_hash(hash: &str) -> Result<Sha256Digest> {
+pub fn certificate_hash_bytes(hash: &str) -> Result<[u8; 32]> {
     let hex_digits = hash
         .chars()
         .filter(|character| *character != ':' && !character.is_whitespace())
         .collect::<String>();
     let bytes = hex::decode(&hex_digits)
         .with_context(|| format!("certificate hash is not hexadecimal: {hash:?}"))?;
-    let bytes: [u8; 32] = bytes
+    bytes
         .try_into()
-        .map_err(|_| anyhow!("certificate hash must be 32 bytes long: {hash:?}"))?;
-    Ok(Sha256Digest::new(bytes))
+        .map_err(|_| anyhow!("certificate hash must be 32 bytes long: {hash:?}"))
 }
 
+/// Parses a SHA-256 digest written in hex, with or without `:` separators.
+#[cfg(not(target_family = "wasm"))]
+pub fn parse_certificate_hash(hash: &str) -> Result<Sha256Digest> {
+    Ok(Sha256Digest::new(certificate_hash_bytes(hash)?))
+}
+
+#[cfg(not(target_family = "wasm"))]
 /// Exchanges an access token for a session ticket, which only opens a session from `origin`.
 pub async fn request_ticket(
     http_client: &dyn HttpClient,
@@ -344,6 +414,7 @@ pub struct OriginNotAllowed {
     pub origin: Option<String>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Opens a project session and its control stream. Must run on a Tokio runtime.
 pub async fn open_session(
     options: &WebTransportConnectionOptions,
@@ -372,6 +443,7 @@ pub async fn open_session(
     Ok((connection, send, recv))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Opens the stream of one terminal on a project session.
 pub async fn open_process_stream(
     connection: &wtransport::Connection,
@@ -388,6 +460,7 @@ pub async fn open_process_stream(
     Ok((send, recv))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Opens a session with the given query parameters and its first bidirectional stream, without
 /// writing its type. Must run on a Tokio runtime.
 pub async fn open_session_with_query(
@@ -427,6 +500,7 @@ pub async fn open_session_with_query(
     Ok((connection, send, recv))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn client_config(
     options: &WebTransportConnectionOptions,
     bind_address: Option<SocketAddr>,
@@ -447,6 +521,7 @@ fn client_config(
         .build())
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Reads one length-prefixed `Envelope`, refusing lengths above [`MAX_ENVELOPE_LEN`].
 ///
 /// Returns `None` when the stream ends cleanly between two messages.
@@ -462,6 +537,7 @@ pub async fn read_envelope<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some(Envelope::decode_from_slice(buffer.as_slice())?))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Reads the length prefix of a frame, refusing lengths above [`MAX_ENVELOPE_LEN`].
 ///
 /// Returns `None` when the stream ends cleanly before the prefix.
@@ -486,6 +562,7 @@ pub async fn read_frame_len<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some(len))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub async fn write_envelope<W: tokio::io::AsyncWrite + Unpin>(
     stream: &mut W,
     buffer: &mut Vec<u8>,
@@ -497,10 +574,12 @@ pub async fn write_envelope<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Tokens entered by the user, kept for the life of the process so that reconnecting does
 /// not prompt again.
 static TOKENS: LazyLock<Mutex<StdHashMap<String, String>>> = LazyLock::new(Default::default);
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct WebTransportRemoteConnection {
     options: WebTransportConnectionOptions,
     token: String,
@@ -511,6 +590,7 @@ pub(crate) struct WebTransportRemoteConnection {
     session: Arc<Mutex<Option<wtransport::Connection>>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl WebTransportRemoteConnection {
     pub(crate) async fn new(
         options: WebTransportConnectionOptions,
@@ -536,18 +616,7 @@ impl WebTransportRemoteConnection {
         };
         TOKENS.lock().insert(options.url.clone(), token.clone());
 
-        let platform = RemotePlatform {
-            os: match ticket.os.as_str() {
-                "Linux" | "linux" => RemoteOs::Linux,
-                "Darwin" | "macos" => RemoteOs::MacOs,
-                os => anyhow::bail!("unsupported web server operating system {os:?}"),
-            },
-            arch: match ticket.arch.as_str() {
-                "x86_64" => RemoteArch::X86_64,
-                "aarch64" | "arm64" => RemoteArch::Aarch64,
-                arch => anyhow::bail!("unsupported web server architecture {arch:?}"),
-            },
-        };
+        let platform = ticket.platform()?;
 
         Ok(Self {
             options,
@@ -653,6 +722,7 @@ impl WebTransportRemoteConnection {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[async_trait(?Send)]
 impl RemoteConnection for WebTransportRemoteConnection {
     fn start_proxy(

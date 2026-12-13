@@ -35,6 +35,18 @@ impl StreamType {
     pub fn to_byte(self) -> u8 {
         self as u8
     }
+
+    /// The priority of the stream's sending side, on the server and on the client alike: QUIC
+    /// and browsers send the streams of higher priority first. The control stream goes before
+    /// terminals: with its flow control, a flooded terminal has enough data in flight to fill
+    /// the link, and would starve the RPC otherwise. Keystroke echoes are small and get through
+    /// anyway. File transfers will come last.
+    pub fn send_priority(self) -> i32 {
+        match self {
+            Self::Control => 2,
+            Self::Process => 1,
+        }
+    }
 }
 
 pub const FRAME_LEN_SIZE: usize = size_of::<u32>();
@@ -207,6 +219,11 @@ mod tests {
                 Some(stream_type)
             );
         }
+    }
+
+    #[test]
+    fn the_control_stream_goes_first() {
+        assert!(StreamType::Control.send_priority() > StreamType::Process.send_priority());
     }
 
     #[test]

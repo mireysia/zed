@@ -13,7 +13,7 @@ use futures::{
     stream::BoxStream,
 };
 use parking_lot::{Mutex, RwLock};
-use proto::{ErrorCode, ErrorCodeExt, ErrorExt, RpcError};
+use proto::{ErrorCode, ErrorCodeExt, ErrorExt, Instant, RpcError};
 use serde::{Serialize, ser::SerializeStruct};
 use std::{
     fmt, future,
@@ -24,7 +24,6 @@ use std::{
         atomic::{self, AtomicU32},
     },
     time::Duration,
-    time::Instant,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize)]
@@ -71,12 +70,7 @@ pub struct ConnectionState {
     #[serde(skip)]
     response_channels: Arc<
         Mutex<
-            Option<
-                HashMap<
-                    u32,
-                    oneshot::Sender<(proto::Envelope, std::time::Instant, oneshot::Sender<()>)>,
-                >,
-            >,
+            Option<HashMap<u32, oneshot::Sender<(proto::Envelope, Instant, oneshot::Sender<()>)>>>,
         >,
     >,
     #[serde(skip)]

@@ -36,6 +36,10 @@ strum.workspace = true
 tracing = { version = "0.1", default-features = false, features = ["std", "log"] }
 zstd.workspace = true
 
+# In the web client, random numbers come from the browser's `crypto.getRandomValues`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
 [dev-dependencies]
 collections = { workspace = true, features = ["test-support"] }
 ctor.workspace = true

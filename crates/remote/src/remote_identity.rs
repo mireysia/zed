@@ -61,15 +61,18 @@ impl RemoteConnectionIdentity<'_> {
 impl<'a> From<&'a RemoteConnectionOptions> for RemoteConnectionIdentity<'a> {
     fn from(options: &'a RemoteConnectionOptions) -> Self {
         match options {
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Ssh(options) => Self::Ssh {
                 host: options.host.to_cow(),
                 username: options.username.as_deref().map(Cow::Borrowed),
                 port: options.port,
             },
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Wsl(options) => Self::Wsl {
                 distro_name: Cow::Borrowed(&options.distro_name),
                 user: options.user.as_deref().map(Cow::Borrowed),
             },
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Docker(options) => Self::Docker {
                 container_id: Cow::Borrowed(&options.container_id),
                 remote_user: Cow::Borrowed(&options.remote_user),

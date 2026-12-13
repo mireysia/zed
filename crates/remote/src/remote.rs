@@ -15,10 +15,14 @@ pub use remote_client::{
     RemotePlatform, connect, has_active_connection,
 };
 pub use remote_identity::RemoteConnectionIdentity;
+// SSH, WSL and Docker run local processes, which the web client cannot.
+#[cfg(not(target_family = "wasm"))]
 pub use transport::docker::DockerConnectionOptions;
+#[cfg(not(target_family = "wasm"))]
 pub use transport::ssh::{SshConnectionOptions, SshPortForwardOption};
 pub use transport::web_transport;
 pub use transport::web_transport::WebTransportConnectionOptions;
+#[cfg(not(target_family = "wasm"))]
 pub use transport::wsl::WslConnectionOptions;
 #[cfg(target_os = "windows")]
 pub use transport::wsl::wsl_path_to_windows_path;

@@ -20,16 +20,12 @@ test-support = ["fs/test-support"]
 
 [dependencies]
 anyhow.workspace = true
-askpass.workspace = true
 async-trait.workspace = true
-base64.workspace = true
 collections.workspace = true
 fs = { workspace = true, optional = true }
 futures.workspace = true
 gpui.workspace = true
-gpui_tokio.workspace = true
 hex.workspace = true
-http_client.workspace = true
 log = { workspace = true, features = ["kv_unstable_std"] }
 parking_lot.workspace = true
 paths.workspace = true
@@ -40,16 +36,36 @@ schemars.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-settings_content.workspace = true
-smol.workspace = true
 telemetry.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt"] }
 url.workspace = true
 util.workspace = true
+
+# SSH, WSL, Docker and the native WebTransport client: processes, sockets and Tokio, which the
+# web client has none of.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+askpass.workspace = true
+base64.workspace = true
+gpui_tokio.workspace = true
+http_client.workspace = true
+settings_content.workspace = true
+smol.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt"] }
 which.workspace = true
 wtransport.workspace = true
+
+# The browser's WebTransport, bound in `transport/web_transport/browser.rs`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = [
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

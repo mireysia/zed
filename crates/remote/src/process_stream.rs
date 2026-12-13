@@ -7,17 +7,25 @@
 //! `TerminalClientFrame` from the client or a `TerminalServerFrame` from the server.
 //!
 //! The framing itself is in `remote_codec`, which does no I/O. This module adds its Tokio
-//! adapters.
+//! adapters, which the web client does without: it frames the browser's streams directly.
 
+#[cfg(not(target_family = "wasm"))]
 use std::pin::pin;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
+#[cfg(not(target_family = "wasm"))]
+use anyhow::Context as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+#[cfg(not(target_family = "wasm"))]
 use futures::{
     StreamExt as _,
-    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    channel::mpsc::unbounded,
     future::{Either, select},
 };
-use rpc::proto::{self, Message};
+use rpc::proto;
+#[cfg(not(target_family = "wasm"))]
+use rpc::proto::Message;
+#[cfg(not(target_family = "wasm"))]
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub use remote_codec::{
@@ -25,6 +33,7 @@ pub use remote_codec::{
     MAX_SERVER_FRAME_LEN, StreamType, encode_frame,
 };
 
+#[cfg(not(target_family = "wasm"))]
 /// Reads one frame of at most `max_len` bytes. Returns `None` when the stream ends cleanly
 /// between two frames.
 pub async fn read_frame<M, R>(
@@ -61,6 +70,7 @@ where
     ))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     buffer: &mut Vec<u8>,
@@ -72,6 +82,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub async fn write_stream_type<W: AsyncWrite + Unpin>(
     writer: &mut W,
     stream_type: StreamType,
@@ -80,6 +91,7 @@ pub async fn write_stream_type<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Reads the type byte of a stream. Returns the byte itself when it is not a known type.
 pub async fn read_stream_type<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -100,6 +112,7 @@ pub struct ProcessStream {
     pub outgoing: UnboundedSender<proto::TerminalClientFrame>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Exchanges the frames of a process stream over `reader` and `writer`, whose type byte is
 /// already written. Returns the stream, and the future that does its I/O, to run on Tokio.
 ///
@@ -137,6 +150,7 @@ where
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Reads frames until the server ends the stream. Frames that nobody listens to any more are
 /// dropped without stopping: stopping here would also stop the writer, before it writes the
 /// last frames of the owner.
@@ -167,6 +181,7 @@ async fn read_server_frames<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn write_client_frames<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut outgoing_rx: UnboundedReceiver<proto::TerminalClientFrame>,

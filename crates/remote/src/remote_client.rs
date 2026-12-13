@@ -1,19 +1,24 @@
 #[cfg(any(test, feature = "test-support"))]
 use crate::transport::mock::ConnectGuard;
 use crate::{
-    RemoteConnectionIdentity, SshConnectionOptions,
+    RemoteConnectionIdentity,
     command::RemoteCommand,
     process_stream::ProcessStream,
     protocol::MessageId,
     proxy::ProxyLaunchError,
+    transport::web_transport::{WebTransportConnectionOptions, WebTransportRemoteConnection},
+};
+#[cfg(not(target_family = "wasm"))]
+use crate::{
+    SshConnectionOptions,
     transport::{
         docker::{DockerConnectionOptions, DockerExecConnection},
         ssh::SshRemoteConnection,
-        web_transport::{WebTransportConnectionOptions, WebTransportRemoteConnection},
         wsl::{WslConnectionOptions, WslRemoteConnection},
     },
 };
 use anyhow::{Context as _, Result, anyhow};
+#[cfg(not(target_family = "wasm"))]
 use askpass::EncryptedPassword;
 use async_trait::async_trait;
 use collections::HashMap;
@@ -36,7 +41,9 @@ use parking_lot::Mutex;
 use release_channel::ReleaseChannel;
 use rpc::{
     AnyProtoClient, ErrorExt, ProtoClient, ProtoMessageHandlerSet, RpcError,
-    proto::{self, Envelope, EnvelopedMessage, PeerId, RequestMessage, build_typed_envelope},
+    proto::{
+        self, Envelope, EnvelopedMessage, Instant, PeerId, RequestMessage, build_typed_envelope,
+    },
 };
 use semver::Version;
 use std::{
@@ -49,7 +56,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use util::{
     ResultExt,
@@ -137,6 +144,8 @@ pub enum Interactive {
 }
 
 pub trait RemoteClientDelegate: Send + Sync {
+    /// The web client never asks for a password: its page keeps the access token.
+    #[cfg(not(target_family = "wasm"))]
     fn ask_password(
         &self,
         prompt: String,
@@ -357,6 +366,8 @@ impl EventEmitter<RemoteClientEvent> for RemoteClient {}
 pub enum ConnectionIdentifier {
     Setup(u64),
     Workspace(i64),
+    /// A browser running the web client. Random, and kept across page loads.
+    Browser(u32),
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -382,6 +393,7 @@ impl ConnectionIdentifier {
             Self::Workspace(workspace_id) => {
                 format!("{identifier_prefix}workspace-{workspace_id}",)
             }
+            Self::Browser(browser_id) => format!("{identifier_prefix}browser-{browser_id:08x}"),
         }
     }
 }
@@ -1336,6 +1348,10 @@ impl ConnectionPool {
     fn connect(
         &mut self,
         opts: RemoteConnectionOptions,
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(unused_variables, reason = "only SSH connections read it")
+        )]
         known_os: Option<RemoteOs>,
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut App,
@@ -1375,16 +1391,19 @@ impl ConnectionPool {
                 let delegate = delegate.clone();
                 async move |cx| {
                     let connection = match opts.clone() {
+                        #[cfg(not(target_family = "wasm"))]
                         RemoteConnectionOptions::Ssh(opts) => {
                             SshRemoteConnection::new(opts, known_os, delegate, cx)
                                 .await
                                 .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
                         }
+                        #[cfg(not(target_family = "wasm"))]
                         RemoteConnectionOptions::Wsl(opts) => {
                             WslRemoteConnection::new(opts, delegate, cx)
                                 .await
                                 .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
                         }
+                        #[cfg(not(target_family = "wasm"))]
                         RemoteConnectionOptions::Docker(opts) => {
                             DockerExecConnection::new(opts, delegate, cx)
                                 .await
@@ -1439,8 +1458,11 @@ impl ConnectionPool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RemoteConnectionOptions {
+    #[cfg(not(target_family = "wasm"))]
     Ssh(SshConnectionOptions),
+    #[cfg(not(target_family = "wasm"))]
     Wsl(WslConnectionOptions),
+    #[cfg(not(target_family = "wasm"))]
     Docker(DockerConnectionOptions),
     WebTransport(WebTransportConnectionOptions),
     #[cfg(any(test, feature = "test-support"))]
@@ -1455,6 +1477,7 @@ impl RemoteConnectionOptions {
     /// The connection key prefix used in created worktree registry.
     pub fn host_key(&self) -> String {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             Self::Ssh(options) => format!(
                 "ssh:{}@{}:{}",
                 options.username.as_deref().unwrap_or_default(),
@@ -1464,11 +1487,13 @@ impl RemoteConnectionOptions {
                     .map(|port| port.to_string())
                     .unwrap_or_default()
             ),
+            #[cfg(not(target_family = "wasm"))]
             Self::Wsl(options) => format!(
                 "wsl:{}@{}",
                 options.user.as_deref().unwrap_or_default(),
                 options.distro_name
             ),
+            #[cfg(not(target_family = "wasm"))]
             Self::Docker(options) => format!(
                 "docker:{}@{}:{}",
                 options.remote_user, options.name, options.container_id
@@ -1481,11 +1506,14 @@ impl RemoteConnectionOptions {
 
     pub fn display_name(&self) -> String {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Ssh(opts) => opts
                 .nickname
                 .clone()
                 .unwrap_or_else(|| opts.host.to_string()),
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Wsl(opts) => opts.distro_name.clone(),
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Docker(opts) => {
                 if opts.use_podman {
                     format!("[podman] {}", opts.name)
@@ -1503,8 +1531,11 @@ impl RemoteConnectionOptions {
     /// telemetry (e.g. `"ssh"`, `"wsl"`, `"docker"`, `"podman"`).
     pub fn connection_type(&self) -> &'static str {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Ssh(_) => "ssh",
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Wsl(_) => "wsl",
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Docker(opts) => {
                 if opts.use_podman {
                     "podman"
@@ -1520,8 +1551,11 @@ impl RemoteConnectionOptions {
 
     pub fn host(&self) -> String {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Ssh(opts) => opts.host.to_string(),
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Wsl(opts) => opts.distro_name.clone(),
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Docker(opts) => opts.name.clone(),
             RemoteConnectionOptions::WebTransport(opts) => opts.host(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1530,6 +1564,7 @@ impl RemoteConnectionOptions {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<SshConnectionOptions> for RemoteConnectionOptions {
     fn from(opts: SshConnectionOptions) -> Self {
         RemoteConnectionOptions::Ssh(opts)
@@ -1542,6 +1577,7 @@ impl From<WebTransportConnectionOptions> for RemoteConnectionOptions {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<WslConnectionOptions> for RemoteConnectionOptions {
     fn from(opts: WslConnectionOptions) -> Self {
         RemoteConnectionOptions::Wsl(opts)
@@ -1973,17 +2009,11 @@ impl ChannelClient {
     }
 
     async fn ping(&self, timeout: Duration) -> Result<()> {
-        smol::future::or(
-            async {
-                self.request(proto::Ping {}).await?;
-                Ok(())
-            },
-            async {
-                self.executor.timer(timeout).await;
-                anyhow::bail!("Timed out pinging remote client")
-            },
-        )
-        .await
+        self.request(proto::Ping {})
+            .with_timeout(timeout, &self.executor)
+            .await
+            .map_err(|_| anyhow!("Timed out pinging remote client"))??;
+        Ok(())
     }
 
     fn send<T: EnvelopedMessage>(&self, payload: T) -> Result<()> {

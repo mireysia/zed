@@ -1,12 +1,19 @@
 use crate::{Envelope, PeerId};
 use anyhow::{Context as _, Result};
 use serde::Serialize;
+use std::marker::PhantomData;
 use std::{
     any::{Any, TypeId},
     cmp,
     fmt::{self, Debug},
 };
-use std::{marker::PhantomData, time::Instant};
+
+/// The clock of [`TypedEnvelope::received_at`]. `std::time::Instant::now` panics on
+/// wasm32-unknown-unknown, where `web_time` reads the browser's clock instead.
+#[cfg(not(target_family = "wasm"))]
+pub use std::time::Instant;
+#[cfg(target_family = "wasm")]
+pub use web_time::Instant;
 
 pub trait EnvelopedMessage: Clone + Debug + Serialize + Sized + Send + Sync + 'static {
     const NAME: &'static str;

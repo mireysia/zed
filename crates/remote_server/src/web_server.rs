@@ -73,11 +73,6 @@ const STREAM_TYPE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Each process stream holds a socket to the project server.
 const MAX_PROCESS_STREAMS_PER_SESSION: usize = 64;
 const PROCESS_STREAM_BUFFER_SIZE: usize = 64 * 1024;
-/// QUIC sends the streams of higher priority first. The control stream goes before terminals:
-/// with its flow control, a flooded terminal has enough data in flight to fill the link, and
-/// would starve the RPC otherwise. Keystroke echoes are small and get through anyway.
-const CONTROL_STREAM_PRIORITY: i32 = 2;
-const PROCESS_STREAM_PRIORITY: i32 = 1;
 const PROXY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_DURATION: Duration = Duration::from_secs(30);
 /// Tells the web client whether its session request reached the WebTransport endpoint.
@@ -85,6 +80,8 @@ const TICKET_STATUS_PATH: &str = "/zed/ticket/status";
 /// A ticket has 64 characters.
 const MAX_TICKET_STATUS_BODY: usize = 256;
 const TICKET_RATE_WINDOW: Duration = Duration::from_secs(10);
+/// How long the server remembers why it closed a session, for the browser to ask.
+const CLOSED_SESSION_RETENTION: Duration = Duration::from_secs(60);
 const TICKETS_PER_WINDOW: usize = 20;
 const MAX_IDENTIFIER_LEN: usize = 40;
 const TOKEN_HASH_PREFIX: &str = "sha256:";
@@ -283,6 +280,10 @@ struct ServerState {
     port: u16,
     active_session: Mutex<Option<ActiveSession>>,
     next_session_id: AtomicU64,
+    /// Why the server closed its recent sessions, by the ticket that opened them. The QUIC
+    /// connection close carries it, but browsers only report a lost connection: the web client
+    /// asks with `POST /zed/ticket/status`, to tell a takeover from a network failure.
+    closed_sessions: Mutex<HashMap<String, (SessionCloseReason, Instant)>>,
 }
 
 struct PendingTicket {
@@ -411,6 +412,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         port: args.listen.port(),
         active_session: Mutex::default(),
         next_session_id: AtomicU64::new(1),
+        closed_sessions: Mutex::default(),
     });
 
     let server_config = ServerConfig::builder()
@@ -745,6 +747,23 @@ impl ServerState {
         }
     }
 
+    fn note_session_close(&self, ticket: &str, reason: SessionCloseReason) {
+        let now = Instant::now();
+        let mut closed_sessions = self.closed_sessions.lock();
+        closed_sessions
+            .retain(|_, (_, closed_at)| now.duration_since(*closed_at) < CLOSED_SESSION_RETENTION);
+        closed_sessions.insert(ticket.to_string(), (reason, now));
+    }
+
+    /// Why the server closed the session that `ticket` opened, if it did so recently.
+    fn session_close_reason(&self, ticket: &str) -> Option<SessionCloseReason> {
+        self.closed_sessions
+            .lock()
+            .get(ticket)
+            .filter(|(_, closed_at)| closed_at.elapsed() < CLOSED_SESSION_RETENTION)
+            .map(|(reason, _)| *reason)
+    }
+
     fn ticket_status(&self, ticket: &str) -> TicketStatus {
         match self.tickets.lock().get(ticket) {
             Some(pending) if pending.expiry <= Instant::now() => TicketStatus::Unknown,
@@ -904,6 +923,7 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         }
     };
     log::info!("session {session_id} closed: {close_reason:?}");
+    state.note_session_close(&params.ticket, close_reason);
     connection.close(
         close_reason.to_code(),
         format!("{close_reason:?}").as_bytes(),
@@ -932,7 +952,7 @@ async fn relay_session(
     })
     .await
     .context("the client did not open the control stream")??;
-    send.set_priority(CONTROL_STREAM_PRIORITY);
+    send.set_priority(StreamType::Control.send_priority());
 
     let mut command = tokio::process::Command::new(
         std::env::current_exe().context("locating the server binary")?,
@@ -1076,7 +1096,7 @@ async fn relay_process_stream(
         );
         return refuse_stream(send, recv, StreamResetReason::TooManyStreams);
     };
-    send.set_priority(PROCESS_STREAM_PRIORITY);
+    send.set_priority(StreamType::Process.send_priority());
 
     #[cfg(unix)]
     {
@@ -1289,7 +1309,11 @@ async fn handle_http_request(state: &ServerState, request: Request<Incoming>) ->
                 }
             };
             let ticket = String::from_utf8_lossy(&ticket);
-            let body = serde_json::json!({ "status": state.ticket_status(ticket.trim()).as_str() });
+            let ticket = ticket.trim();
+            let mut body = serde_json::json!({ "status": state.ticket_status(ticket).as_str() });
+            if let Some(reason) = state.session_close_reason(ticket) {
+                body["close_code"] = reason.to_u32().into();
+            }
             let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
             set_header(&mut response, header::CONTENT_TYPE, "application/json");
             set_header(&mut response, header::CACHE_CONTROL, "no-store");
@@ -1626,6 +1650,7 @@ mod tests {
             port: 4433,
             active_session: Mutex::default(),
             next_session_id: AtomicU64::new(1),
+            closed_sessions: Mutex::default(),
         }
     }
 
@@ -1662,6 +1687,32 @@ mod tests {
             pending.expiry = Instant::now() - Duration::from_secs(1);
         }
         assert_eq!(state.ticket_status(&expired), TicketStatus::Unknown);
+    }
+
+    #[test]
+    fn closed_sessions_are_reported_by_ticket() {
+        let state = test_state(Some("secret"));
+        let ticket = state.issue_ticket(ORIGIN).ticket;
+        assert_eq!(state.consume_ticket(&ticket, ORIGIN), Ok(()));
+        assert_eq!(state.session_close_reason(&ticket), None);
+        state.note_session_close(&ticket, SessionCloseReason::TakenOver);
+        assert_eq!(
+            state.session_close_reason(&ticket),
+            Some(SessionCloseReason::TakenOver)
+        );
+        assert_eq!(state.session_close_reason("forged"), None);
+
+        if let Some((_, closed_at)) = state.closed_sessions.lock().get_mut(&ticket) {
+            *closed_at = Instant::now() - CLOSED_SESSION_RETENTION;
+        }
+        assert_eq!(state.session_close_reason(&ticket), None);
+        let other = state.issue_ticket(ORIGIN).ticket;
+        state.note_session_close(&other, SessionCloseReason::ProxyExited(90));
+        assert_eq!(
+            state.closed_sessions.lock().len(),
+            1,
+            "old entries are dropped"
+        );
     }
 
     #[test]

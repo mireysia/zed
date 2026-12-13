@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, ensure};
 use collections::HashMap;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+#[cfg(not(target_family = "wasm"))]
 use util::shell::ShellKind;
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +48,7 @@ impl RemoteCommand {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn stdio_launcher_command(shell_kind: ShellKind, remote_binary_path: &str) -> Result<String> {
     let helper = shell_kind
         .try_quote(remote_binary_path)
@@ -54,6 +56,7 @@ pub fn stdio_launcher_command(shell_kind: ShellKind, remote_binary_path: &str) -
     Ok(format!("exec {helper} exec"))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn home_stdio_launcher_command(
     shell_kind: ShellKind,
     home_dir: Option<&str>,
@@ -71,6 +74,7 @@ pub fn home_stdio_launcher_command(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn home_relative_path(shell_kind: ShellKind, relative_path: Option<&str>) -> Result<String> {
     let quoted = relative_path
         .map(|relative_path| shell_kind.try_quote(relative_path).context("shell quoting"))

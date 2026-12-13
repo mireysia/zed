@@ -14969,6 +14969,7 @@ dependencies = [
  "prost-build",
  "protox",
  "serde",
+ "web-time",
 ]
 
 [[package]]
@@ -15737,6 +15738,7 @@ dependencies = [
  "gpui_http_client",
  "gpui_tokio",
  "hex",
+ "js-sys",
  "log",
  "parking_lot",
  "paths",
@@ -15755,6 +15757,9 @@ dependencies = [
  "tokio",
  "url",
  "util",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "which",
  "wtransport",
 ]

@@ -21,6 +21,9 @@ anyhow.workspace = true
 prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-time.workspace = true
+
 [build-dependencies]
 prost-build.workspace = true
 protox.workspace = true
