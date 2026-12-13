@@ -12,9 +12,9 @@
 #[cfg(not(target_family = "wasm"))]
 use std::pin::pin;
 
-use anyhow::Result;
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
+use anyhow::Result;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 #[cfg(not(target_family = "wasm"))]
 use futures::{

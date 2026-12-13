@@ -12,7 +12,7 @@ pub use remote_client::OpenWslPath;
 pub use remote_client::{
     CommandTemplate, ConnectionIdentifier, ConnectionState, Interactive, RemoteArch, RemoteClient,
     RemoteClientDelegate, RemoteClientEvent, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform, connect, has_active_connection,
+    RemotePlatform, ServerChannel, connect, has_active_connection,
 };
 pub use remote_identity::RemoteConnectionIdentity;
 // SSH, WSL and Docker run local processes, which the web client cannot.
@@ -30,5 +30,5 @@ pub use transport::wsl::wsl_path_to_windows_path;
 #[cfg(any(test, feature = "test-support"))]
 pub use transport::mock::{
     MOCK_STDIO_FRAME_HEX, MockConnection, MockConnectionOptions, MockConnectionRegistry,
-    MockDelegate,
+    MockDelegate, MockServer,
 };

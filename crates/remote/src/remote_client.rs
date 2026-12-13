@@ -48,13 +48,13 @@ use rpc::{
 use semver::Version;
 use std::{
     collections::VecDeque,
-    fmt,
+    fmt, mem,
     net::SocketAddr,
     ops::ControlFlow,
     path::PathBuf,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -1270,6 +1270,25 @@ impl RemoteClient {
         (opts.into(), server_client, connect_guard)
     }
 
+    /// Creates a mock server that serves successive clients, as a project server of
+    /// `zed-web-server serve` does, and the options of a first client's connection to it.
+    /// `MockServer::new_client` registers the connections of the next clients.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake_server_for_successive_clients(
+        client_cx: &mut gpui::TestAppContext,
+        server_cx: &mut gpui::TestAppContext,
+    ) -> (
+        RemoteConnectionOptions,
+        crate::transport::mock::MockServer,
+        ConnectGuard,
+    ) {
+        let (options, server, connect_guard) =
+            crate::transport::mock::MockConnection::new_serving_successive_clients(
+                client_cx, server_cx,
+            );
+        (options.into(), server, connect_guard)
+    }
+
     /// Registers a new mock server for existing connection options.
     ///
     /// Use this to simulate reconnection: after forcing a disconnect, register
@@ -1719,7 +1738,15 @@ pub(crate) struct ChannelClient {
     remote_started: Signal<()>,
     has_wsl_interop: bool,
     executor: BackgroundExecutor,
+    /// Counts the clients that the server end of a connection has served, see [`ServerChannel`].
+    client_generation: AtomicU64,
+    /// Set while no client is served: what is sent then would only pile up for a replay that
+    /// no client will ask for.
+    detached: AtomicBool,
+    new_client_callbacks: Mutex<Vec<NewClientCallback>>,
 }
+
+type NewClientCallback = Box<dyn Fn(&mut App) + Send + Sync>;
 
 impl ChannelClient {
     pub(crate) fn new(
@@ -1746,7 +1773,26 @@ impl ChannelClient {
             )),
             remote_started: Signal::new(cx),
             has_wsl_interop,
+            client_generation: AtomicU64::new(0),
+            detached: AtomicBool::new(false),
+            new_client_callbacks: Mutex::default(),
         })
+    }
+
+    /// Stops serving the current client: requests to it fail, and what is sent is dropped until
+    /// the next client.
+    fn forget_client(&self) {
+        self.detached.store(true, SeqCst);
+        self.client_generation.fetch_add(1, SeqCst);
+        // Dropping the senders fails each pending request.
+        self.response_channels.lock().clear();
+        for (_, responses) in self.stream_response_channels.lock().drain() {
+            let (barrier, _) = oneshot::channel();
+            responses
+                .unbounded_send((Err(anyhow!("the client is gone")), barrier))
+                .ok();
+        }
+        self.buffer.lock().clear();
     }
 
     fn wait_for_remote_started(&self) -> Shared<Task<Option<()>>> {
@@ -1875,10 +1921,14 @@ impl ChannelClient {
         } else if let Some(envelope) = build_typed_envelope(peer_id, Instant::now(), incoming) {
             let type_name = envelope.payload_type_name();
             let message_id = envelope.message_id();
+            let responder = AnyProtoClient::new(Arc::new(ClientResponder {
+                client_generation: this.client_generation.load(SeqCst),
+                channel: this.clone(),
+            }));
             if let Some(future) = ProtoMessageHandlerSet::handle_message(
                 &this.message_handlers,
                 envelope,
-                this.clone().into(),
+                responder,
                 cx.clone(),
             ) {
                 log::debug!("{}:remote message received. name:{type_name}", this.name);
@@ -2029,16 +2079,22 @@ impl ChannelClient {
     ) -> impl 'static + Future<Output = Result<proto::Envelope>> {
         envelope.id = self.next_message_id.fetch_add(1, SeqCst);
         let (tx, rx) = oneshot::channel();
-        let mut response_channels_lock = self.response_channels.lock();
-        response_channels_lock.insert(MessageId(envelope.id), tx);
-        drop(response_channels_lock);
-
-        let result = if use_buffer {
-            self.send_buffered(envelope)
+        // No client would ever answer.
+        let detached = self.detached.load(SeqCst);
+        let result = if detached {
+            Ok(())
         } else {
-            self.send_unbuffered(envelope)
+            self.response_channels
+                .lock()
+                .insert(MessageId(envelope.id), tx);
+            if use_buffer {
+                self.send_buffered(envelope)
+            } else {
+                self.send_unbuffered(envelope)
+            }
         };
         async move {
+            anyhow::ensure!(!detached, "no client is connected");
             if let Err(error) = &result {
                 log::error!("failed to send message: {error}");
                 anyhow::bail!("failed to send message: {error}");
@@ -2061,10 +2117,15 @@ impl ChannelClient {
         let message_id = MessageId(envelope.id);
         let (tx, rx) = mpsc::unbounded();
         let stream_response_channels = self.stream_response_channels.clone();
-        stream_response_channels.lock().insert(message_id, tx);
-
-        let result = self.send_buffered(envelope);
+        let detached = self.detached.load(SeqCst);
+        let result = if detached {
+            Ok(())
+        } else {
+            stream_response_channels.lock().insert(message_id, tx);
+            self.send_buffered(envelope)
+        };
         async move {
+            anyhow::ensure!(!detached, "no client is connected");
             if let Err(error) = &result {
                 log::error!("failed to send message: {error}");
                 anyhow::bail!("failed to send message: {error}");
@@ -2107,6 +2168,11 @@ impl ChannelClient {
     }
 
     fn send_buffered(&self, mut envelope: proto::Envelope) -> Result<()> {
+        // Dropped without an error: a sender that sees one, such as the observer of a worktree,
+        // stops for good, and the next client gets the whole state anyway.
+        if self.detached.load(SeqCst) {
+            return Ok(());
+        }
         envelope.ack_id = Some(self.max_received.load(SeqCst));
         self.buffer.lock().push_back(envelope.clone());
         // ignore errors on send (happen while we're reconnecting)
@@ -2116,6 +2182,9 @@ impl ChannelClient {
     }
 
     fn send_unbuffered(&self, mut envelope: proto::Envelope) -> Result<()> {
+        if self.detached.load(SeqCst) {
+            return Ok(());
+        }
         envelope.ack_id = Some(self.max_received.load(SeqCst));
         self.outgoing_tx.lock().unbounded_send(envelope).ok();
         Ok(())
@@ -2157,6 +2226,156 @@ impl ProtoClient for ChannelClient {
 
     fn has_wsl_interop(&self) -> bool {
         self.has_wsl_interop
+    }
+}
+
+/// Answers the requests of one client, and drops the answers that are ready only once another
+/// client is served: a request of the new client may carry the same id.
+struct ClientResponder {
+    channel: Arc<ChannelClient>,
+    client_generation: u64,
+}
+
+impl ClientResponder {
+    fn send_if_current(&self, envelope: Envelope, message_type: &'static str) -> Result<()> {
+        if self.channel.client_generation.load(SeqCst) != self.client_generation {
+            log::debug!(
+                "{}: dropped a {message_type} meant for a client that is gone",
+                self.channel.name
+            );
+            return Ok(());
+        }
+        self.channel.send_dynamic(envelope)
+    }
+}
+
+impl ProtoClient for ClientResponder {
+    fn request(
+        &self,
+        envelope: proto::Envelope,
+        request_type: &'static str,
+    ) -> BoxFuture<'static, Result<proto::Envelope>> {
+        ProtoClient::request(&*self.channel, envelope, request_type)
+    }
+
+    fn request_stream(
+        &self,
+        envelope: proto::Envelope,
+        request_type: &'static str,
+    ) -> BoxFuture<'static, Result<BoxStream<'static, Result<proto::Envelope>>>> {
+        ProtoClient::request_stream(&*self.channel, envelope, request_type)
+    }
+
+    fn send(&self, envelope: proto::Envelope, message_type: &'static str) -> Result<()> {
+        self.send_if_current(envelope, message_type)
+    }
+
+    fn send_response(&self, envelope: Envelope, message_type: &'static str) -> anyhow::Result<()> {
+        self.send_if_current(envelope, message_type)
+    }
+
+    fn message_handler_set(&self) -> &Mutex<ProtoMessageHandlerSet> {
+        &self.channel.message_handlers
+    }
+
+    fn is_via_collab(&self) -> bool {
+        false
+    }
+
+    fn has_wsl_interop(&self) -> bool {
+        self.channel.has_wsl_interop
+    }
+}
+
+/// The project server's end of a remote connection, for a project server that outlives its
+/// clients, as under `zed-web-server serve`: it serves one client at a time, and each new one
+/// from a clean slate. Nothing meant for a client reaches the next one, neither a replay nor an
+/// answer to a request made before.
+///
+/// Created like the channel of any project server, it behaves the same until
+/// [`Self::serve_new_client`] or [`Self::detach`].
+#[derive(Clone)]
+pub struct ServerChannel(pub(crate) Arc<ChannelClient>);
+
+impl ServerChannel {
+    pub fn new(
+        incoming_rx: mpsc::UnboundedReceiver<Envelope>,
+        outgoing_tx: mpsc::UnboundedSender<Envelope>,
+        cx: &App,
+        name: &'static str,
+        has_wsl_interop: bool,
+    ) -> Self {
+        Self(ChannelClient::new(
+            incoming_rx,
+            outgoing_tx,
+            cx,
+            name,
+            has_wsl_interop,
+        ))
+    }
+
+    pub fn proto_client(&self) -> AnyProtoClient {
+        self.0.clone().into()
+    }
+
+    /// Whether `envelope`, the first message of a connection, comes from a client that has just
+    /// started, rather than from one resuming its session. Both greet with `RemoteStarted`, but
+    /// only a new client's greeting is the first message it ever sent.
+    pub fn is_new_client_greeting(envelope: &Envelope) -> bool {
+        envelope.id == 0
+            && matches!(
+                envelope.payload,
+                Some(proto::envelope::Payload::RemoteStarted(_))
+            )
+    }
+
+    /// Runs `callback` whenever a new client is about to be served: before any of its messages,
+    /// and while nothing reaches any client.
+    pub fn on_new_client(&self, callback: impl Fn(&mut App) + Send + Sync + 'static) {
+        self.0.new_client_callbacks.lock().push(Box::new(callback));
+    }
+
+    /// Serves a new client, whose messages come on `incoming_rx`, instead of the previous one.
+    ///
+    /// Requests to the previous client fail, and its messages that were not acknowledged are
+    /// forgotten rather than replayed. The new client gets `RemoteStarted` first, as from a
+    /// project server that just started, and its own message ids count from zero again.
+    pub fn serve_new_client(
+        &self,
+        incoming_rx: mpsc::UnboundedReceiver<Envelope>,
+        outgoing_tx: mpsc::UnboundedSender<Envelope>,
+        cx: &mut App,
+    ) {
+        let channel = &self.0;
+        channel.forget_client();
+        // Taken out while they run, so that one of them may register another.
+        let callbacks = mem::take(&mut *channel.new_client_callbacks.lock());
+        for callback in &callbacks {
+            callback(cx);
+        }
+        {
+            let mut registered = channel.new_client_callbacks.lock();
+            let added = mem::replace(&mut *registered, callbacks);
+            registered.extend(added);
+        }
+
+        // What the callbacks sent was dropped, and so is whatever the previous connection did not
+        // write: the new client must start with `RemoteStarted`.
+        channel.buffer.lock().clear();
+        channel.max_received.store(0, SeqCst);
+        *channel.outgoing_tx.lock() = outgoing_tx;
+        channel.detached.store(false, SeqCst);
+        let handshake_id = channel.send_handshake();
+        let this = Arc::downgrade(channel);
+        *channel.task.lock() = cx.spawn(async move |cx| {
+            ChannelClient::read_messages(this, incoming_rx, handshake_id?, cx).await
+        });
+    }
+
+    /// The client left for good: until the next one, requests fail, and what is sent is dropped
+    /// instead of kept for a replay.
+    pub fn detach(&self) {
+        self.0.forget_client();
     }
 }
 
@@ -2386,6 +2605,168 @@ mod tests {
 
         assert_eq!(error.to_string(), "Client exited with exit_code 255");
         assert_eq!(cx.executor().now(), started_at);
+    }
+
+    fn drain(outgoing_rx: &mut mpsc::UnboundedReceiver<Envelope>) -> Vec<Envelope> {
+        let mut envelopes = Vec::new();
+        while let Some(Some(envelope)) = outgoing_rx.next().now_or_never() {
+            envelopes.push(envelope);
+        }
+        envelopes
+    }
+
+    fn is_remote_started(envelope: &Envelope) -> bool {
+        matches!(
+            envelope.payload,
+            Some(proto::envelope::Payload::RemoteStarted(_))
+        )
+    }
+
+    #[gpui::test]
+    async fn test_server_channel_serves_a_new_client_from_a_clean_slate(cx: &mut TestAppContext) {
+        let (first_incoming_tx, first_incoming_rx) = mpsc::unbounded::<Envelope>();
+        let (first_outgoing_tx, mut first_outgoing_rx) = mpsc::unbounded::<Envelope>();
+        let server = cx.update(|cx| {
+            ServerChannel::new(
+                first_incoming_rx,
+                first_outgoing_tx,
+                cx,
+                "test-server",
+                false,
+            )
+        });
+        let new_clients = Arc::new(AtomicU32::new(0));
+        server.on_new_client({
+            let new_clients = new_clients.clone();
+            move |_| {
+                new_clients.fetch_add(1, SeqCst);
+            }
+        });
+        // Answers once a second has passed, by which time another client may be served.
+        let handler = cx.new(|_| ());
+        server
+            .proto_client()
+            .add_request_handler::<proto::Test, _, _, _>(
+                handler.downgrade(),
+                |_, envelope, cx| async move {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    Ok(proto::Test {
+                        id: envelope.payload.id,
+                    })
+                },
+            );
+
+        first_incoming_tx
+            .unbounded_send(proto::RemoteStarted {}.into_envelope(0, None, None))
+            .unwrap();
+        first_incoming_tx
+            .unbounded_send(proto::Test { id: 1 }.into_envelope(5, None, None))
+            .unwrap();
+        cx.run_until_parked();
+        server.proto_client().send(proto::Test { id: 100 }).unwrap();
+        let pending_request = cx
+            .background_executor
+            .spawn(server.proto_client().request(proto::Ping {}));
+        cx.run_until_parked();
+        let first_client_got = drain(&mut first_outgoing_rx);
+        assert!(first_client_got.iter().any(is_remote_started));
+        assert!(first_client_got.iter().any(|envelope| matches!(
+            envelope.payload,
+            Some(proto::envelope::Payload::Test(proto::Test { id: 100 }))
+        )));
+
+        // The first client is gone, without acknowledging anything.
+        let (second_incoming_tx, second_incoming_rx) = mpsc::unbounded::<Envelope>();
+        let (second_outgoing_tx, mut second_outgoing_rx) = mpsc::unbounded::<Envelope>();
+        cx.update(|cx| server.serve_new_client(second_incoming_rx, second_outgoing_tx, cx));
+        assert_eq!(new_clients.load(SeqCst), 1);
+        assert!(
+            pending_request.await.is_err(),
+            "a request to the previous client fails"
+        );
+
+        assert!(ServerChannel::is_new_client_greeting(
+            &proto::RemoteStarted {}.into_envelope(0, None, None)
+        ));
+        second_incoming_tx
+            .unbounded_send(proto::RemoteStarted {}.into_envelope(0, None, None))
+            .unwrap();
+        // The new client's request 1, while the answer to the previous client's request 5 is
+        // still being computed.
+        second_incoming_tx
+            .unbounded_send(proto::Test { id: 2 }.into_envelope(1, None, None))
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+
+        let second_client_got = drain(&mut second_outgoing_rx);
+        assert!(
+            is_remote_started(&second_client_got[0]),
+            "the new client is greeted first: {second_client_got:?}"
+        );
+        assert!(
+            !second_client_got.iter().any(|envelope| matches!(
+                envelope.payload,
+                Some(proto::envelope::Payload::Test(proto::Test { id: 100 }))
+            )),
+            "nothing meant for the previous client is replayed"
+        );
+        assert!(
+            !second_client_got
+                .iter()
+                .any(|envelope| envelope.responding_to == Some(5)),
+            "the answer for the previous client is dropped"
+        );
+        let answers = second_client_got
+            .iter()
+            .filter(|envelope| {
+                envelope.responding_to == Some(1)
+                    && matches!(envelope.payload, Some(proto::envelope::Payload::Test(_)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            answers[0].payload,
+            Some(proto::envelope::Payload::Test(proto::Test { id: 2 }))
+        );
+        assert_eq!(
+            answers[0].ack_id,
+            Some(1),
+            "acknowledgments count the new client's messages"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_detached_server_channel_drops_messages(cx: &mut TestAppContext) {
+        let (_incoming_tx, incoming_rx) = mpsc::unbounded::<Envelope>();
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<Envelope>();
+        let server =
+            cx.update(|cx| ServerChannel::new(incoming_rx, outgoing_tx, cx, "test-server", false));
+        cx.run_until_parked();
+        drain(&mut outgoing_rx);
+
+        server.detach();
+        server.proto_client().send(proto::Test { id: 1 }).unwrap();
+        let error = server
+            .proto_client()
+            .request(proto::Ping {})
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("no client"), "{error:#}");
+        cx.run_until_parked();
+        assert_eq!(drain(&mut outgoing_rx), Vec::new());
+
+        let (_incoming_tx, incoming_rx) = mpsc::unbounded::<Envelope>();
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<Envelope>();
+        cx.update(|cx| server.serve_new_client(incoming_rx, outgoing_tx, cx));
+        server.proto_client().send(proto::Test { id: 2 }).unwrap();
+        let sent = drain(&mut outgoing_rx);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(is_remote_started(&sent[0]));
+        assert_eq!(
+            sent[1].payload,
+            Some(proto::envelope::Payload::Test(proto::Test { id: 2 }))
+        );
     }
 
     #[gpui::test]

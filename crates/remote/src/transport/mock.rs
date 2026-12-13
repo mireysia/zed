@@ -31,9 +31,10 @@
 
 use crate::{
     command::RemoteCommand,
+    proxy::ProxyLaunchError,
     remote_client::{
         ChannelClient, CommandTemplate, Interactive, RemoteClientDelegate, RemoteConnection,
-        RemoteConnectionOptions,
+        RemoteConnectionOptions, ServerChannel,
     },
 };
 use anyhow::{Context as _, Result};
@@ -83,6 +84,8 @@ pub struct MockRemoteConnection {
         >,
     >,
     pub(crate) proxy_exit_code: parking_lot::Mutex<Option<i32>>,
+    /// For a server that serves successive clients: the id of the connection it serves now.
+    current_client: Option<Arc<AtomicU64>>,
 }
 
 /// Wrapper to pass `AsyncApp` across thread boundaries in tests.
@@ -245,6 +248,7 @@ impl MockConnection {
             reported_options: parking_lot::Mutex::new(None),
             proxy_tx: Default::default(),
             proxy_exit_code: Default::default(),
+            current_client: None,
         });
 
         let (tx, rx) = oneshot::channel();
@@ -256,6 +260,77 @@ impl MockConnection {
         });
 
         (server_client.into(), tx)
+    }
+
+    /// Creates a mock connection to a server that serves successive clients, as a project server
+    /// of `zed-web-server serve` does. [`MockServer::new_client`] connects the next ones.
+    pub(crate) fn new_serving_successive_clients(
+        client_cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> (MockConnectionOptions, MockServer, ConnectGuard) {
+        let (outgoing_tx, _) = mpsc::unbounded::<Envelope>();
+        let (_, incoming_rx) = mpsc::unbounded::<Envelope>();
+        let channel = server_cx
+            .update(|cx| ServerChannel::new(incoming_rx, outgoing_tx, cx, "mock-server", false));
+        let server = MockServer {
+            channel,
+            current_client: Arc::new(AtomicU64::new(0)),
+        };
+        let (options, connect_guard) = server.register_client(client_cx, server_cx);
+        (options, server, connect_guard)
+    }
+}
+
+/// A mock server that serves successive clients, each on a connection of its own.
+pub struct MockServer {
+    channel: ServerChannel,
+    current_client: Arc<AtomicU64>,
+}
+
+impl MockServer {
+    pub fn channel(&self) -> ServerChannel {
+        self.channel.clone()
+    }
+
+    /// Registers the connection of another client of this server. Once it connects, the server
+    /// serves it instead of the previous one, which can no longer resume its session.
+    pub fn new_client(
+        &self,
+        client_cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> (RemoteConnectionOptions, ConnectGuard) {
+        let (options, connect_guard) = self.register_client(client_cx, server_cx);
+        (options.into(), connect_guard)
+    }
+
+    fn register_client(
+        &self,
+        client_cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> (MockConnectionOptions, ConnectGuard) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 32);
+        let options = MockConnectionOptions {
+            id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+        };
+        let connection = Arc::new(MockRemoteConnection {
+            options: options.clone(),
+            tcp_proxy: false,
+            server_channel: self.channel.0.clone(),
+            server_cx: SendableCx::new(server_cx),
+            message_interceptors: parking_lot::Mutex::new(None),
+            path_style: parking_lot::Mutex::new(PathStyle::local()),
+            reported_options: parking_lot::Mutex::new(None),
+            proxy_tx: Default::default(),
+            proxy_exit_code: Default::default(),
+            current_client: Some(self.current_client.clone()),
+        });
+        let (tx, rx) = oneshot::channel();
+        client_cx.update(|cx| {
+            cx.default_global::<MockConnectionRegistry>()
+                .pending
+                .insert(options.id, (rx, connection));
+        });
+        (options, tx)
     }
 }
 
@@ -382,7 +457,7 @@ impl RemoteConnection for MockRemoteConnection {
     fn start_proxy(
         &self,
         _unique_identifier: String,
-        _reconnect: bool,
+        reconnect: bool,
         mut client_incoming_tx: mpsc::UnboundedSender<Envelope>,
         mut client_outgoing_rx: mpsc::UnboundedReceiver<Envelope>,
         mut connection_activity_tx: Sender<()>,
@@ -405,11 +480,24 @@ impl RemoteConnection for MockRemoteConnection {
         let (mut server_incoming_tx, server_incoming_rx) = mpsc::unbounded::<Envelope>();
         let (server_outgoing_tx, mut server_outgoing_rx) = mpsc::unbounded::<Envelope>();
 
-        drop(self.server_channel.reconnect(
-            server_incoming_rx,
-            server_outgoing_tx,
-            &self.server_cx.get(cx),
-        ));
+        match &self.current_client {
+            Some(current_client) if !reconnect => {
+                current_client.store(self.options.id, Ordering::SeqCst);
+                let channel = ServerChannel(self.server_channel.clone());
+                self.server_cx.get(cx).update(|cx| {
+                    channel.serve_new_client(server_incoming_rx, server_outgoing_tx, cx)
+                });
+            }
+            // As `zed-web-server serve` answers a client resuming a session that another took.
+            Some(current_client) if current_client.load(Ordering::SeqCst) != self.options.id => {
+                return Task::ready(Ok(ProxyLaunchError::SessionTakenOver.to_exit_code()));
+            }
+            _ => drop(self.server_channel.reconnect(
+                server_incoming_rx,
+                server_outgoing_tx,
+                &self.server_cx.get(cx),
+            )),
+        }
 
         let message_interceptors = self.message_interceptors.lock().clone();
         cx.background_spawn(async move {
