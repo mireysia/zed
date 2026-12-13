@@ -36,6 +36,8 @@ const DEFAULT_DETACH_REASON: &str = "Detached from the process";
 
 /// A process to attach a terminal to.
 pub struct RemoteProcess {
+    /// The name the host knows the process by, with which a client that restarts finds it again.
+    pub id: Option<String>,
     /// The ID of the process, on the host that runs it.
     pub pid: u32,
     /// The program that was started, which tells the kind of shell.
@@ -69,8 +71,23 @@ pub enum RemoteProcessEvent {
     },
     Metadata(RemoteProcessMetadata),
     Exit(RemoteExitStatus),
+    /// Whether the process can be reached now. Unlike a detachment, more events follow.
+    Status(RemoteProcessStatus),
     /// The process can no longer be reached, for this reason. No event follows.
     Detached(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteProcessStatus {
+    /// The output comes, and the input reaches the process.
+    #[default]
+    Attached,
+    /// The connection to the host was lost. The terminal attaches again once it is back, with
+    /// the output it missed, and the input typed meanwhile then reaches the process.
+    Reconnecting,
+    /// Another client attached to the process. The terminal takes it back only when asked to,
+    /// and drops the input meanwhile.
+    AttachedElsewhere,
 }
 
 /// What changed about the process; absent fields are unchanged.
@@ -108,6 +125,10 @@ pub enum RemoteProcessRequest {
     Ack {
         parsed_offset: u64,
     },
+    /// Ends the process: the terminal is closed for good.
+    Close,
+    /// Attaches to the process again after it was attached elsewhere, taking it back.
+    Reattach,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,19 +184,32 @@ impl RemoteProcessSender {
 pub(crate) struct RemoteTerminal {
     sender: Option<RemoteProcessSender>,
     reader: Option<Task<()>>,
+    pub(crate) id: Option<String>,
     pub(crate) pid: u32,
     pub(crate) foreground: Option<RemoteForegroundProcess>,
     pub(crate) cwd: Option<String>,
+    pub(crate) status: RemoteProcessStatus,
+    /// Whether releasing the terminal leaves its process running, for a client that attaches
+    /// again later, rather than closing it.
+    pub(crate) keep_on_release: bool,
 }
 
 impl RemoteTerminal {
-    pub(crate) fn new(pid: u32, sender: RemoteProcessSender, reader: Task<()>) -> Self {
+    pub(crate) fn new(
+        id: Option<String>,
+        pid: u32,
+        sender: RemoteProcessSender,
+        reader: Task<()>,
+    ) -> Self {
         Self {
             sender: Some(sender),
             reader: Some(reader),
+            id,
             pid,
             foreground: None,
             cwd: None,
+            status: RemoteProcessStatus::Attached,
+            keep_on_release: false,
         }
     }
 
@@ -194,14 +228,14 @@ impl RemoteTerminal {
         self.sender = None;
     }
 
-    /// Hangs up the process and lets go of it: with the last sender gone, the caller ends the
-    /// transport once the hangup is through.
+    /// Closes the process, unless it is kept, and lets go of it: with the last sender gone,
+    /// the caller ends the transport once the close is through. A kept process runs on, until a
+    /// client attaches to it again or its host gives up on it.
     pub(crate) fn release(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            sender.send(RemoteProcessRequest::Signal {
-                signal: RemoteSignal::Hangup,
-                target: RemoteSignalTarget::Process,
-            });
+        if let Some(sender) = self.sender.take()
+            && !self.keep_on_release
+        {
+            sender.send(RemoteProcessRequest::Close);
         }
         self.reader = None;
     }
@@ -395,6 +429,11 @@ impl RemoteOutputReader {
                     .unbounded_send(PtyEvent::RemoteMetadata(metadata))
                     .ok();
             }
+            RemoteProcessEvent::Status(status) => {
+                self.events_tx
+                    .unbounded_send(PtyEvent::RemoteStatus(status))
+                    .ok();
+            }
             RemoteProcessEvent::Exit(status) => {
                 self.exited = true;
                 self.events_tx
@@ -529,6 +568,7 @@ mod tests {
     };
 
     const PID: u32 = 4242;
+    const PROCESS_ID: &str = "a6a4a0b2-5e44-4c1a-9a63-5d4f3d1b7a10";
 
     struct FakeProcess {
         events: UnboundedSender<RemoteProcessEvent>,
@@ -544,6 +584,7 @@ mod tests {
                 move |request| requests.lock().push(request)
             });
             let process = RemoteProcess {
+                id: Some(PROCESS_ID.to_string()),
                 pid: PID,
                 program: "/bin/bash".to_string(),
                 events: events_rx.boxed(),
@@ -921,11 +962,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             fake.take_commands(),
-            [RemoteProcessRequest::Signal {
-                signal: RemoteSignal::Hangup,
-                target: RemoteSignalTarget::Process,
-            }],
-            "closing a terminal hangs up its process"
+            [RemoteProcessRequest::Close],
+            "closing a terminal closes its process"
         );
         assert!(
             fake.events.is_closed(),
@@ -1014,6 +1052,85 @@ mod tests {
             fake.take_commands().is_empty(),
             "a process attached somewhere else is not hung up"
         );
+    }
+
+    #[gpui::test]
+    async fn reconnecting_terminals_keep_going(cx: &mut TestAppContext) {
+        let (terminal, fake) = remote_terminal(TerminalMode::interactive(), cx);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.remote_process_id(), Some(PROCESS_ID));
+            assert_eq!(
+                terminal.remote_process_status(),
+                Some(RemoteProcessStatus::Attached)
+            );
+        });
+        fake.output(0, b"prompt$ ");
+        fake.send(RemoteProcessEvent::Status(
+            RemoteProcessStatus::Reconnecting,
+        ));
+        cx.run_until_parked();
+        let before = content(&terminal, cx);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(
+                terminal.remote_process_status(),
+                Some(RemoteProcessStatus::Reconnecting)
+            );
+            assert!(terminal.has_active_pty_resources());
+        });
+        terminal.update(cx, |terminal, _| terminal.input(b"ls\r".to_vec()));
+        assert_eq!(
+            fake.take_commands(),
+            [RemoteProcessRequest::Input(b"ls\r".to_vec())],
+            "the input goes on, for the process to get once reattached"
+        );
+
+        fake.send(RemoteProcessEvent::Status(RemoteProcessStatus::Attached));
+        fake.output(8, b"ls\r\nfile\r\n");
+        cx.run_until_parked();
+        let after = content(&terminal, cx);
+        assert!(after.starts_with(before.trim_end()), "{before:?} {after:?}");
+        assert!(
+            after.contains("prompt$ ls\nfile"),
+            "nothing is written into the terminal meanwhile: {after:?}"
+        );
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(
+                terminal.remote_process_status(),
+                Some(RemoteProcessStatus::Attached)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn processes_attached_elsewhere_are_taken_back_on_request(cx: &mut TestAppContext) {
+        let (terminal, fake) = remote_terminal(TerminalMode::interactive(), cx);
+        fake.send(RemoteProcessEvent::Status(
+            RemoteProcessStatus::AttachedElsewhere,
+        ));
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, _| {
+            assert_eq!(
+                terminal.remote_process_status(),
+                Some(RemoteProcessStatus::AttachedElsewhere)
+            );
+            terminal.reattach_remote_process();
+        });
+        assert_eq!(fake.take_commands(), [RemoteProcessRequest::Reattach]);
+    }
+
+    #[gpui::test]
+    async fn kept_processes_are_not_closed(cx: &mut TestAppContext) {
+        let (terminal, fake) = remote_terminal(TerminalMode::interactive(), cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.set_keep_remote_process_on_release(true)
+        });
+        cx.update(|_| drop(terminal));
+        cx.run_until_parked();
+        assert!(
+            fake.take_commands().is_empty(),
+            "a kept process runs on, for a client to attach to again"
+        );
+        assert!(fake.events.is_closed());
     }
 
     #[gpui::test]

@@ -1257,25 +1257,156 @@ async fn slow_clients_get_refreshes_instead_of_the_whole_output() -> Result<()> 
     Ok(())
 }
 
-/// Zed's own terminal, in a window of the test app, attached to a terminal of the server
-/// through the same code as the editor: process stream, translation of its frames, and
-/// remote terminal.
-#[gpui::test]
-async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
-    use gpui::{AppContext as _, Entity, VisualTestContext, bounds, point, px, size};
+/// Zed in the tests: a remote client over WebTransport, and terminals in windows of the test
+/// app, attached to terminals of the server through the same code as the editor.
+mod zed {
+    use std::{path::PathBuf, sync::Arc};
+
+    use anyhow::Result;
+    use askpass::EncryptedPassword;
+    use futures::channel::oneshot;
+    use gpui::{
+        AppContext as _, AsyncApp, Entity, Task, TestAppContext, VisualTestContext, bounds, point,
+        px, size,
+    };
     use gpui_tokio::Tokio;
-    use project::terminals::attach_process_server_terminal;
-    use remote::process_stream;
+    use project::terminals::{ProcessServerTerminalRequest, open_process_server_terminal};
+    use release_channel::ReleaseChannel;
+    use remote::{
+        ConnectionIdentifier, RemoteClient, RemoteClientDelegate, RemoteConnectionOptions,
+        RemotePlatform,
+    };
+    use semver::Version;
     use terminal::{
         MouseInputMode, Terminal, TerminalBounds, TerminalBuilder, TerminalMode,
+        remote_process::RemoteProcessStatus,
         terminal_settings::{AlternateScroll, CursorShape},
     };
     use util::paths::PathStyle;
 
+    use super::{Duration, Instant, TIMEOUT, TestServer, test_server};
+
+    /// Answers the prompt for the access token, as the user would.
+    struct TokenDelegate;
+
+    impl RemoteClientDelegate for TokenDelegate {
+        fn ask_password(
+            &self,
+            _prompt: String,
+            tx: oneshot::Sender<EncryptedPassword>,
+            _cancellation: oneshot::Receiver<()>,
+            _cx: &mut AsyncApp,
+        ) {
+            let token = EncryptedPassword::try_from(test_server::TOKEN).expect("a token");
+            tx.send(token).ok();
+        }
+
+        fn get_download_url(
+            &self,
+            _platform: RemotePlatform,
+            _release_channel: ReleaseChannel,
+            _version: Option<Version>,
+            _cx: &mut AsyncApp,
+        ) -> Task<Result<Option<String>>> {
+            Task::ready(Ok(None))
+        }
+
+        fn download_server_binary_locally(
+            &self,
+            _platform: RemotePlatform,
+            _release_channel: ReleaseChannel,
+            _version: Option<Version>,
+            _cx: &mut AsyncApp,
+        ) -> Task<Result<PathBuf>> {
+            Task::ready(Err(anyhow::anyhow!("the server runs already")))
+        }
+
+        fn set_status(&self, _status: Option<&str>, _cx: &mut AsyncApp) {}
+    }
+
+    pub(super) fn init(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_tokio::init(cx);
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            release_channel::init(Version::new(0, 0, 0), cx);
+            let http_client = {
+                let _guard = Tokio::handle(cx).enter();
+                reqwest_client::ReqwestClient::new()
+            };
+            cx.set_http_client(Arc::new(http_client));
+        });
+    }
+
+    pub(super) async fn start_server(cx: &mut TestAppContext) -> TestServer {
+        cx.update(|cx| Tokio::spawn_result(cx, TestServer::start()))
+            .await
+            .expect("starting the server")
+    }
+
+    /// Connects Zed to `server`, as the workspace `workspace_id`.
+    pub(super) async fn connect(
+        server: &TestServer,
+        workspace_id: i64,
+        cx: &mut TestAppContext,
+    ) -> Entity<RemoteClient> {
+        let delegate: Arc<dyn RemoteClientDelegate> = Arc::new(TokenDelegate);
+        let options = RemoteConnectionOptions::WebTransport(server.options.clone());
+        let connection = remote::connect(options, delegate.clone(), &mut cx.to_async())
+            .await
+            .expect("connecting to the server");
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        cx.update(|cx| {
+            RemoteClient::new(
+                ConnectionIdentifier::Workspace(workspace_id),
+                connection,
+                cancel_rx,
+                delegate,
+                cx,
+            )
+        })
+        .await
+        .expect("starting the remote client")
+        .expect("not cancelled")
+    }
+
+    /// A terminal of the server, opened or found again, in a window.
+    pub(super) async fn open_terminal<'a>(
+        client: &Entity<RemoteClient>,
+        request: ProcessServerTerminalRequest,
+        mode: TerminalMode,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Terminal>, bool, &'a mut VisualTestContext) {
+        let opened = cx
+            .update(|cx| open_process_server_terminal(client, request, cx))
+            .await
+            .expect("opening a terminal");
+        let created = opened.created;
+        let window = cx.add_empty_window();
+        let builder = window.update(|_, cx| {
+            TerminalBuilder::new_remote(
+                opened.process,
+                mode,
+                CursorShape::default(),
+                AlternateScroll::On,
+                None,
+                Vec::new(),
+                Duration::ZERO,
+                0,
+                Vec::new(),
+                PathStyle::Unix,
+                cx,
+            )
+        });
+        let terminal = window.new(|cx| builder.subscribe(cx));
+        (terminal, created, window)
+    }
+
     /// Checks `condition` every millisecond, timed by Tokio: a timer of the test scheduler only
     /// fires when the scheduler wakes up, up to 100 ms late while it waits for other threads,
     /// and so does the task that reports new output.
-    async fn wait_until(
+    pub(super) async fn wait_until(
         terminal: &Entity<Terminal>,
         what: &str,
         condition: impl Fn(&Terminal) -> bool,
@@ -1303,70 +1434,79 @@ async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
         }
     }
 
-    fn input(terminal: &Entity<Terminal>, text: &str, cx: &mut VisualTestContext) {
+    pub(super) fn input(terminal: &Entity<Terminal>, text: &str, cx: &mut VisualTestContext) {
         let text = text.as_bytes().to_vec();
         terminal.update(cx, |terminal, _| terminal.input(text));
     }
 
-    cx.executor().allow_parking();
-    cx.update(|cx| {
-        gpui_tokio::init(cx);
-        let settings_store = settings::SettingsStore::test(cx);
-        cx.set_global(settings_store);
-    });
-    let terminal_id = new_terminal_id();
-    let (server, session, response, stream) = cx
-        .update(|cx| {
-            let terminal_id = terminal_id.clone();
-            Tokio::spawn_result(cx, async move {
-                let server = TestServer::start().await?;
-                let mut session = TerminalSession::start(&server, "it-zed").await?;
-                let response = session
-                    .open(interactive_shell(&terminal_id, 80, 24))
-                    .await?;
-                let (send, recv) =
-                    web_transport::open_process_stream(&session.session.connection).await?;
-                let (stream, io) = process_stream::connect(recv, send);
-                tokio::spawn(io);
-                anyhow::Ok((server, session, response, stream))
-            })
-        })
-        .await
-        .expect("opening a terminal on the server");
+    pub(super) fn resize(
+        terminal: &Entity<Terminal>,
+        columns: f32,
+        lines: f32,
+        cx: &mut VisualTestContext,
+    ) {
+        let terminal_bounds = TerminalBounds::new(
+            px(20.),
+            px(10.),
+            bounds(
+                point(px(0.), px(0.)),
+                size(px(10. * columns), px(20. * lines)),
+            ),
+        );
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(terminal_bounds);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+        });
+    }
 
+    pub(super) fn is_attached(terminal: &Terminal) -> bool {
+        terminal.remote_process_status() == Some(RemoteProcessStatus::Attached)
+    }
+
+    pub(super) async fn stop(server: TestServer, cx: &mut TestAppContext) {
+        cx.update(|cx| Tokio::spawn(cx, async move { drop(server) }))
+            .await
+            .expect("stopping the server");
+    }
+}
+
+/// Zed's own terminal, opened on the server through a remote client: commands, echo, size,
+/// foreground process, Ctrl-C and exit status.
+#[gpui::test]
+async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
+    use project::terminals::ProcessServerTerminalRequest;
+    use terminal::TerminalMode;
+
+    zed::init(cx);
+    let server = zed::start_server(cx).await;
+    let client = zed::connect(&server, 1, cx).await;
     let (completion_tx, completion_rx) = async_channel::bounded(1);
-    let window = cx.add_empty_window();
-    let builder = window.update(|_, cx| {
-        TerminalBuilder::new_remote(
-            attach_process_server_terminal(stream, terminal_id, &response),
-            TerminalMode::interactive_with_completion(completion_tx),
-            CursorShape::default(),
-            AlternateScroll::On,
-            None,
-            Vec::new(),
-            Duration::ZERO,
-            0,
-            Vec::new(),
-            PathStyle::Unix,
-            cx,
-        )
-    });
-    let terminal = window.new(|cx| builder.subscribe(cx));
-    terminal.read_with(window, |terminal, _| {
+    let (terminal, created, window) = zed::open_terminal(
+        &client,
+        ProcessServerTerminalRequest {
+            program: Some("/bin/sh".to_string()),
+            ..ProcessServerTerminalRequest::default()
+        },
+        TerminalMode::interactive_with_completion(completion_tx),
+        cx,
+    )
+    .await;
+    assert!(created);
+    let pid = terminal.read_with(window, |terminal, _| {
         assert!(terminal.is_pty());
-        assert_eq!(terminal.process_id(), Some(response.pid));
+        terminal.process_id().expect("a process id")
     });
 
-    input(&terminal, "echo zed-$((6 * 7))\r", window);
-    let command = wait_until(
+    zed::input(&terminal, "echo zed-$((6 * 7))\r", window);
+    let command = zed::wait_until(
         &terminal,
         "a command",
         |terminal| terminal.get_content().contains("zed-42"),
         window,
     )
     .await;
-    input(&terminal, "k", window);
-    let echo = wait_until(
+    zed::input(&terminal, "k", window);
+    let echo = zed::wait_until(
         &terminal,
         "the echo of a key",
         |terminal| terminal.get_content().trim_end().ends_with('k'),
@@ -1375,19 +1515,11 @@ async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
     .await;
     eprintln!("on loopback: command answered in {command:?}, key echoed in {echo:?}");
     // Erases the key from the line.
-    input(&terminal, "\x15", window);
+    zed::input(&terminal, "\x15", window);
 
-    let terminal_bounds = TerminalBounds::new(
-        px(20.),
-        px(10.),
-        bounds(point(px(0.), px(0.)), size(px(1000.), px(600.))),
-    );
-    terminal.update_in(window, |terminal, window, cx| {
-        terminal.set_size(terminal_bounds);
-        terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
-    });
-    input(&terminal, "stty size\r", window);
-    wait_until(
+    zed::resize(&terminal, 100., 30., window);
+    zed::input(&terminal, "stty size\r", window);
+    zed::wait_until(
         &terminal,
         "the new size",
         |terminal| terminal.get_content().contains("30 100"),
@@ -1395,17 +1527,17 @@ async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
     )
     .await;
 
-    input(&terminal, "sleep 100\r", window);
-    wait_until(
+    zed::input(&terminal, "sleep 100\r", window);
+    zed::wait_until(
         &terminal,
         "the foreground process",
         |terminal| terminal.foreground_process_command_name().as_deref() == Some("sleep"),
         window,
     )
     .await;
-    input(&terminal, "\x03", window);
-    input(&terminal, "echo interrupted-$((1 + 1))\r", window);
-    let interrupt = wait_until(
+    zed::input(&terminal, "\x03", window);
+    zed::input(&terminal, "echo interrupted-$((1 + 1))\r", window);
+    let interrupt = zed::wait_until(
         &terminal,
         "the prompt after Ctrl-C",
         |terminal| terminal.get_content().contains("interrupted-2"),
@@ -1414,7 +1546,7 @@ async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
     .await;
     eprintln!("on loopback: Ctrl-C on sleep answered in {interrupt:?}");
 
-    input(&terminal, "exit 3\r", window);
+    zed::input(&terminal, "exit 3\r", window);
     let status = completion_rx
         .recv()
         .await
@@ -1423,11 +1555,144 @@ async fn zed_terminals_run_on_the_server(cx: &mut gpui::TestAppContext) {
     assert_eq!(status.code(), Some(3));
     terminal.read_with(window, |terminal, _| {
         assert!(terminal.has_active_pty_resources());
+        assert_eq!(terminal.process_id(), Some(pid));
     });
 
     drop(terminal);
-    window
-        .update(|_, cx| Tokio::spawn(cx, async move { drop((server, session)) }))
-        .await
-        .expect("stopping the server");
+    drop(client);
+    zed::stop(server, cx).await;
+}
+
+/// A terminal of Zed attaches again after a lost connection, without losing or repeating the
+/// output produced meanwhile, and a Zed that restarts finds it again with its screen.
+#[gpui::test]
+async fn zed_terminals_survive_a_lost_connection_and_a_restart(cx: &mut gpui::TestAppContext) {
+    use project::terminals::ProcessServerTerminalRequest;
+    use terminal::TerminalMode;
+
+    zed::init(cx);
+    let server = zed::start_server(cx).await;
+    let client = zed::connect(&server, 2, cx).await;
+    let (terminal, _, window) = zed::open_terminal(
+        &client,
+        ProcessServerTerminalRequest {
+            program: Some("/bin/sh".to_string()),
+            persistent: true,
+            ..ProcessServerTerminalRequest::default()
+        },
+        TerminalMode::interactive(),
+        cx,
+    )
+    .await;
+    let (terminal_id, pid) = terminal.read_with(window, |terminal, _| {
+        (
+            terminal
+                .remote_process_id()
+                .expect("a terminal id")
+                .to_string(),
+            terminal.process_id().expect("a process id"),
+        )
+    });
+    zed::input(&terminal, "echo ready-$((1 + 1))\r", window);
+    zed::wait_until(
+        &terminal,
+        "the shell",
+        |terminal| terminal.get_content().contains("ready-2"),
+        window,
+    )
+    .await;
+
+    // Output produced before, during and after the reconnection.
+    zed::input(
+        &terminal,
+        "for i in 1 2 3 4 5 6 7 8; do echo tick-$((i * 11)); sleep 0.2; done\r",
+        window,
+    );
+    zed::wait_until(
+        &terminal,
+        "the first tick",
+        |terminal| terminal.get_content().contains("tick-11"),
+        window,
+    )
+    .await;
+    let statuses = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _observation = window.update(|_, cx| {
+        let statuses = statuses.clone();
+        cx.observe(&terminal, move |terminal, cx| {
+            let status = terminal.read(cx).remote_process_status();
+            let mut statuses = statuses.borrow_mut();
+            if statuses.last() != Some(&status) {
+                statuses.push(status);
+            }
+        })
+    });
+    client.update(window, |client, cx| client.force_heartbeat_timeout(0, cx));
+    let reconnected = zed::wait_until(
+        &terminal,
+        "the last tick",
+        |terminal| terminal.get_content().contains("tick-88") && zed::is_attached(terminal),
+        window,
+    )
+    .await;
+    eprintln!("on loopback: reattached and caught up in {reconnected:?}");
+    assert!(
+        statuses.borrow().contains(&Some(
+            terminal::remote_process::RemoteProcessStatus::Reconnecting
+        )),
+        "the connection was lost: {:?}",
+        statuses.borrow()
+    );
+    let content = terminal.read_with(window, |terminal, _| terminal.get_content());
+    for tick in 1..=8 {
+        assert_eq!(
+            content.matches(&format!("tick-{}\n", tick * 11)).count(),
+            1,
+            "tick {tick} exactly once: {content}"
+        );
+    }
+
+    // Zed restarts: the window goes, its terminal is kept, and a new client replaces the
+    // project server.
+    terminal.update(window, |terminal, _| {
+        terminal.set_keep_remote_process_on_release(true)
+    });
+    drop(terminal);
+    drop(client);
+    let client = zed::connect(&server, 2, cx).await;
+    let (terminal, created, window) = zed::open_terminal(
+        &client,
+        ProcessServerTerminalRequest {
+            terminal_id: Some(terminal_id.clone()),
+            program: Some("/bin/sh".to_string()),
+            persistent: true,
+            ..ProcessServerTerminalRequest::default()
+        },
+        TerminalMode::interactive(),
+        cx,
+    )
+    .await;
+    assert!(!created, "the terminal is found again");
+    zed::wait_until(
+        &terminal,
+        "the screen of the terminal",
+        |terminal| terminal.get_content().contains("tick-88"),
+        window,
+    )
+    .await;
+    terminal.read_with(window, |terminal, _| {
+        assert_eq!(terminal.process_id(), Some(pid));
+        assert_eq!(terminal.remote_process_id(), Some(terminal_id.as_str()));
+    });
+    zed::input(&terminal, "echo again-$((2 + 2))\r", window);
+    zed::wait_until(
+        &terminal,
+        "a command after the restart",
+        |terminal| terminal.get_content().contains("again-4"),
+        window,
+    )
+    .await;
+
+    drop(terminal);
+    drop(client);
+    zed::stop(server, cx).await;
 }

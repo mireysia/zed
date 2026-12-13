@@ -29,8 +29,8 @@ use collections::{HashMap, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use remote_process::{
-    RemoteOutputReader, RemoteProcess, RemoteProcessMetadata, RemoteProcessRequest, RemoteSignal,
-    RemoteSignalTarget, RemoteTerminal, RemoteTerminalSize,
+    RemoteOutputReader, RemoteProcess, RemoteProcessMetadata, RemoteProcessRequest,
+    RemoteProcessStatus, RemoteSignal, RemoteSignalTarget, RemoteTerminal, RemoteTerminalSize,
 };
 use serde::{Deserialize, Serialize};
 use settings::Settings;
@@ -765,6 +765,7 @@ enum PtyEvent {
     /// generation.
     AdoptTerm(Arc<AlacrittyTermLock>, u64),
     RemoteMetadata(RemoteProcessMetadata),
+    RemoteStatus(RemoteProcessStatus),
     /// The remote process can no longer be reached.
     RemoteDetached,
 }
@@ -1467,6 +1468,7 @@ impl TerminalBuilder {
         let terminal = Terminal {
             task,
             terminal_type: TerminalType::Remote(RemoteTerminal::new(
+                process.id,
                 process.pid,
                 process.sender,
                 reader,
@@ -1779,6 +1781,14 @@ impl Terminal {
                     && remote.apply_metadata(metadata)
                 {
                     cx.emit(Event::TitleChanged);
+                }
+            }
+            PtyEvent::RemoteStatus(status) => {
+                if let TerminalType::Remote(remote) = &mut self.terminal_type
+                    && remote.status != status
+                {
+                    remote.status = status;
+                    cx.notify();
                 }
             }
             PtyEvent::RemoteDetached => {
@@ -3409,6 +3419,39 @@ impl Terminal {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether the process of a remote terminal can be reached now, while the terminal is
+    /// attached to one.
+    pub fn remote_process_status(&self) -> Option<RemoteProcessStatus> {
+        match &self.terminal_type {
+            TerminalType::Remote(remote) if remote.is_active() => Some(remote.status),
+            _ => None,
+        }
+    }
+
+    /// The name the host of a remote terminal knows its process by.
+    pub fn remote_process_id(&self) -> Option<&str> {
+        match &self.terminal_type {
+            TerminalType::Remote(remote) => remote.id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Takes the process of a remote terminal back from the client it is attached to.
+    pub fn reattach_remote_process(&mut self) {
+        if let TerminalType::Remote(remote) = &self.terminal_type {
+            remote.send(RemoteProcessRequest::Reattach);
+        }
+    }
+
+    /// Whether releasing a remote terminal leaves its process running for a client that attaches
+    /// to it again later, as for a terminal restored after a restart. Otherwise releasing it
+    /// closes its process.
+    pub fn set_keep_remote_process_on_release(&mut self, keep: bool) {
+        if let TerminalType::Remote(remote) = &mut self.terminal_type {
+            remote.keep_on_release = keep;
         }
     }
 

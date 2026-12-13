@@ -25,12 +25,13 @@ use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, paths::PathStyle,
     rel_path::RelPath,
 };
-use uuid::Uuid;
 use worktree::WorktreeId;
 
 use crate::{Project, ProjectPath};
 
-pub use process_server::attach_process_server_terminal;
+pub use process_server::{
+    ProcessServerTerminal, ProcessServerTerminalRequest, open_process_server_terminal,
+};
 
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
@@ -220,7 +221,7 @@ impl Project {
                                 match remote_shell {
                                     RemoteShell::Command(shell, env) => (shell, env),
                                     RemoteShell::ProcessServer(command) => {
-                                        return anyhow::Ok(open_process_server_terminal(
+                                        return anyhow::Ok(build_process_server_terminal(
                                             command,
                                             terminal_mode,
                                             &settings,
@@ -475,8 +476,11 @@ impl Project {
                                 )? {
                                     RemoteShell::Command(shell, env) => (shell, env),
                                     RemoteShell::ProcessServer(command) => {
-                                        return anyhow::Ok(open_process_server_terminal(
-                                            command,
+                                        return anyhow::Ok(build_process_server_terminal(
+                                            ProcessServerCommand {
+                                                persistent: true,
+                                                ..command
+                                            },
                                             TerminalMode::interactive(),
                                             &settings,
                                             activation_script,
@@ -718,6 +722,10 @@ struct ProcessServerCommand {
     cwd: Option<String>,
     /// Where the server reads the terminal settings from.
     worktree_id: Option<WorktreeId>,
+    /// The terminal to find again, as after a restart.
+    terminal_id: Option<String>,
+    /// Whether the client looks for the terminal again after a restart, as for shells.
+    persistent: bool,
 }
 
 fn create_remote_shell(
@@ -740,6 +748,8 @@ fn create_remote_shell(
             env,
             cwd: working_directory.map(|path| path.display().to_string()),
             worktree_id,
+            terminal_id: None,
+            persistent: false,
         }));
     }
 
@@ -767,8 +777,8 @@ fn create_remote_shell(
     ))
 }
 
-/// Opens a terminal on the process server, then attaches to it through a process stream.
-fn open_process_server_terminal(
+/// Opens a terminal on the process server, or finds it again, then attaches to it.
+fn build_process_server_terminal(
     command: ProcessServerCommand,
     mode: TerminalMode,
     settings: &TerminalSettings,
@@ -776,36 +786,29 @@ fn open_process_server_terminal(
     path_style: PathStyle,
     cx: &mut Context<Project>,
 ) -> Task<Result<TerminalBuilder>> {
-    let terminal_id = Uuid::new_v4().to_string();
-    let remote_client = command.remote_client.read(cx);
-    let open = remote_client.proto_client().request(proto::TerminalOpen {
-        project_id: proto::REMOTE_SERVER_PROJECT_ID,
-        terminal_id: terminal_id.clone(),
-        kind: proto::TerminalKind::Shell.into(),
-        pty: true,
-        program: command.program,
-        args: command.args,
-        env: command.env.into_iter().collect(),
-        cwd: command.cwd,
-        worktree_id: command.worktree_id.map(WorktreeId::to_proto),
-        // The terminal learns its size once shown, and then resizes the remote one.
-        size: None,
-        client_id: String::new(),
-        persistent: false,
-    });
-    // Opened meanwhile, but attached only once the server has the terminal.
-    let stream = remote_client.open_process_stream(cx);
+    let opened = open_process_server_terminal(
+        &command.remote_client,
+        ProcessServerTerminalRequest {
+            terminal_id: command.terminal_id,
+            program: command.program,
+            args: command.args,
+            env: command.env,
+            cwd: command.cwd,
+            worktree_id: command.worktree_id.map(WorktreeId::to_proto),
+            persistent: command.persistent,
+        },
+        cx,
+    );
     let settings = settings.clone();
     let window_id = cx.entity_id().as_u64();
     cx.spawn(async move |_, cx| {
-        let response = open.await.context("opening a terminal on the server")?;
-        let stream = stream.await.context("attaching to the terminal")?;
-        log::debug!(
-            "opened terminal {terminal_id} on the server: {:?} with PID {}",
-            response.program,
-            response.pid
-        );
-        let process = attach_process_server_terminal(stream, terminal_id, &response);
+        let ProcessServerTerminal { created, process } = opened.await?;
+        // A terminal found again runs its shell already, activated or not.
+        let activation_script = if created {
+            activation_script
+        } else {
+            Vec::new()
+        };
         Ok(cx.update(|cx| {
             TerminalBuilder::new_remote(
                 process,
