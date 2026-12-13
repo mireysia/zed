@@ -35,13 +35,28 @@ unicode-segmentation.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+futures.workspace = true
 gpui_platform.workspace = true
 gpui_platform_web.workspace = true
+js-sys.workspace = true
+release_channel.workspace = true
+remote.workspace = true
+rpc.workspace = true
+semver.workspace = true
 # The browser has no checkout to read the assets from: they are embedded even in dev builds.
 # Declared for wasm only, so that the feature doesn't reach native builds of the workspace.
 util = { workspace = true, features = ["debug-embed"] }
 wasm-bindgen.workspace = true
-web-sys = { workspace = true, features = ["Location", "Window"] }
+web-sys = { workspace = true, features = [
+    "Crypto",
+    "Document",
+    "Element",
+    "Location",
+    "Performance",
+    "Storage",
+    "Window",
+    "console",
+] }
 
 [package.metadata.cargo-shear]
 ignored = ["util"]

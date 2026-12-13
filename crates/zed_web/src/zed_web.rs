@@ -1,10 +1,14 @@
 //! Zed's interface in a browser, on GPUI's web platform.
 //!
 //! `script/build-web` builds this crate for wasm32-unknown-unknown and bundles it for
-//! `remote-server serve --www`. Only the entry point is specific to wasm: the views compile on
-//! every target, so that `cargo check`, clippy and the tests cover them natively too.
+//! `remote-server serve --www`. Only the entry point and the session are specific to wasm: the
+//! views compile on every target, so that `cargo check`, clippy and the tests cover them
+//! natively too.
 
+mod connection;
 mod gallery;
+#[cfg(target_family = "wasm")]
+mod session;
 mod text_field;
 
 use std::rc::Rc;
@@ -28,11 +32,14 @@ unsafe extern "C" {
     fn __wasm_call_ctors();
 }
 
+/// Starts the web client. The page calls it once its pre-test passed, with what the session
+/// needs: see `session::StartOptions`.
 #[cfg(target_family = "wasm")]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn start() {
-    // SAFETY: called once, before any registry is read. The constructors only link `inventory`
-    // nodes and are idempotent.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue> {
+    let options = session::StartOptions::from_js(&options)?;
+    // SAFETY: called before any registry is read. The constructors only link `inventory` nodes
+    // and are idempotent.
     unsafe { __wasm_call_ctors() };
     gpui_platform::web_init();
     // Debug builds log at the debug level, and the console then gets a line from cosmic-text for
@@ -46,13 +53,15 @@ pub fn start() {
     );
     gpui::Application::with_platform(std::rc::Rc::new(platform))
         .with_assets(Assets)
-        .run(|cx| {
+        .run(move |cx| {
             if let Err(error) = init(cx) {
                 log::error!("failed to initialize Zed: {error:#}");
                 return;
             }
-            open_window(cx);
+            let connection = session::connect(options, cx);
+            open_window(Some(connection), cx);
         });
+    Ok(())
 }
 
 /// `?backend=webgl` or `?backend=webgpu` forces a graphics backend, to compare them.
@@ -141,9 +150,9 @@ fn load_fonts(cx: &App) -> anyhow::Result<()> {
     cx.text_system().add_fonts(fonts)
 }
 
-pub fn open_window(cx: &mut App) {
+pub fn open_window(connection: Option<Entity<connection::ServerConnection>>, cx: &mut App) {
     cx.open_window(WindowOptions::default(), |window, cx| {
-        cx.new(|cx| gallery::Gallery::new(window, cx))
+        cx.new(|cx| connection::WebClientWindow::new(connection, window, cx))
     })
     .detach_and_log_err(cx);
 }

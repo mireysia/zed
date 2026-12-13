@@ -26,6 +26,7 @@ export class PreflightError extends Error {
  * @param {object} options
  * @param {(message: string | undefined) => Promise<string>} options.requestToken asks the user
  *     for the access token, with the reason a previous one was refused.
+ * @returns the measures, and in `connection` what the web client needs to open its sessions.
  */
 export async function preflight({ requestToken }) {
     if (typeof WebTransport === "undefined") {
@@ -46,7 +47,7 @@ export async function preflight({ requestToken }) {
             `The server answered HTTP ${response.status} for its connection details.`,
         );
     }
-    const ticket = await requestTicket(info, requestToken);
+    const { ticket, token } = await requestTicket(info, requestToken);
 
     const sessionStarted = performance.now();
     const transport = await openSession(info, ticket);
@@ -58,6 +59,14 @@ export async function preflight({ requestToken }) {
             platform: `${ticket.os} ${ticket.arch}`,
             sessionMs,
             ...rtt,
+            connection: {
+                port: info.port,
+                certificateHash: info.certificate_hash ?? null,
+                // The token stays in this closure: the module gets a new ticket for each of its
+                // sessions, and never sees the token.
+                requestTicket: () => fetchTicket(token),
+                sessionCloseCode,
+            },
         };
     } finally {
         transport.close({ closeCode: 0, reason: "pre-test done" });
@@ -80,43 +89,55 @@ async function fetchJson(path, init = {}) {
     return { response, body: await response.json() };
 }
 
+/** The first ticket, and the token the server accepted for it, if it needs one. */
 async function requestTicket(info, requestToken) {
     let refusal;
     for (;;) {
-        const headers = {};
-        if (info.token_required) {
-            // Read from a form rather than from the URL: even in the fragment, which never
-            // reaches the server, the token would stay in the browser history.
-            headers.Authorization = `Bearer ${await requestToken(refusal)}`;
-        }
-        const { response, body } = await fetchJson("/zed/ticket", { method: "POST", headers });
+        // Read from a form rather than from the URL: even in the fragment, which never reaches
+        // the server, the token would stay in the browser history.
+        const token = info.token_required ? await requestToken(refusal) : undefined;
+        const { response, body } = await postTicket(token);
         if (body) {
-            return body;
+            return { ticket: body, token };
         }
-        switch (response.status) {
-            case 401:
-                if (info.token_required) {
-                    refusal = "The server refused this access token.";
-                    continue;
-                }
-                throw new PreflightError("ticket-refused", "The server refused the session ticket.");
-            case 403:
-                throw new PreflightError(
-                    "ticket-refused",
-                    `The server does not accept this page's origin, ${location.origin}: add it ` +
-                        "to its allowed origins (--allowed-origin).",
-                );
-            case 429:
-                throw new PreflightError(
-                    "ticket-refused",
-                    "Too many ticket requests: try again in a few seconds.",
-                );
-            default:
-                throw new PreflightError(
-                    "ticket-refused",
-                    `The server refused the session ticket: HTTP ${response.status}.`,
-                );
+        if (response.status === 401 && info.token_required) {
+            refusal = "The server refused this access token.";
+            continue;
         }
+        throw new PreflightError("ticket-refused", ticketRefusal(response.status));
+    }
+}
+
+/**
+ * A ticket for one more session of the web client. Throws an error written for the user, which
+ * the web client shows.
+ */
+async function fetchTicket(token) {
+    const { response, body } = await postTicket(token);
+    if (body) {
+        return body;
+    }
+    throw new Error(ticketRefusal(response.status));
+}
+
+function postTicket(token) {
+    const headers = token === undefined ? {} : { Authorization: `Bearer ${token}` };
+    return fetchJson("/zed/ticket", { method: "POST", headers });
+}
+
+function ticketRefusal(status) {
+    switch (status) {
+        case 401:
+            return "The server refused the session ticket.";
+        case 403:
+            return (
+                `The server does not accept this page's origin, ${location.origin}: add it to ` +
+                "its allowed origins (--allowed-origin)."
+            );
+        case 429:
+            return "Too many ticket requests: try again in a few seconds.";
+        default:
+            return `The server refused the session ticket: HTTP ${status}.`;
     }
 }
 
@@ -187,6 +208,21 @@ async function openSession(info, ticket) {
         "timeout",
         `The server received the session but did not open it within ${SESSION_TIMEOUT_MS / 1000} s.`,
     );
+}
+
+/**
+ * Why the server closed the session that `ticket` opened, as its session close code, or null.
+ * The server closes the whole QUIC connection, which browsers only report as lost: the web
+ * client asks, to tell a takeover by another client from a network failure.
+ */
+async function sessionCloseCode(ticket) {
+    try {
+        const { body } = await fetchJson("/zed/ticket/status", { method: "POST", body: ticket });
+        return body?.close_code ?? null;
+    } catch (error) {
+        console.warn("[zed] session status unavailable:", error);
+        return null;
+    }
 }
 
 /** What the server knows of the ticket, or undefined if it cannot tell. */

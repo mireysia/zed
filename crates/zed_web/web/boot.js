@@ -5,7 +5,9 @@
 // The outcome stays in #status after the start, for tests and for the curious: data-state
 // (checking, token, loading, started or failed), data-error, the round trip time and how it was
 // measured, and the milliseconds from navigation to the diagnostic and to the start, without the
-// time the token form waited for the user.
+// time the token form waited for the user. Once started, the web client adds its connection to
+// the server: data-connection (connecting, connected or failed), data-worktree, data-entries,
+// data-files, data-connection-error and data-connected-ms.
 import { PreflightError, preflight } from "./@PREFLIGHT@";
 
 const panel = document.getElementById("preflight");
@@ -99,10 +101,19 @@ async function start() {
 
     try {
         // Fetched only now: a browser that cannot connect would download the module for nothing.
-        const { default: init } = await import("./@SCRIPT@");
-        // Runs the module's start function, which hands over to GPUI: it creates its own canvas
-        // and reports graphics failures on the page itself.
-        await init({ module_or_path: new URL("./@WASM@", import.meta.url) });
+        const module = await import("./@SCRIPT@");
+        await module.default({ module_or_path: new URL("./@WASM@", import.meta.url) });
+        // Hands over to GPUI, which creates its own canvas and reports graphics failures on the
+        // page itself, and opens the session.
+        module.start({
+            requestTicket: result.connection.requestTicket,
+            sessionCloseCode: result.connection.sessionCloseCode,
+            certificateHash: result.connection.certificateHash,
+            port: result.connection.port,
+            datagrams: result.datagrams,
+            rttMs: result.rttMs,
+            tokenWaitMs,
+        });
     } catch (error) {
         console.error(error);
         fail("start-failed", `Zed could not start: ${error?.message ?? error}`);
