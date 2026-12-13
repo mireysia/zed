@@ -532,27 +532,79 @@ async fn a_dead_project_server_starts_again_for_a_new_client() -> Result<()> {
     Ok(())
 }
 
+/// Killed at once, as by a crash or the OOM killer, `serve` cannot stop its project server, which
+/// exits by itself once it sees its parent gone.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn serve_replaces_the_project_server_of_an_earlier_serve() -> Result<()> {
-    let server = TestServer::start().await?;
-    let _session = greet(&server, "it-earlier").await?;
+async fn the_project_server_of_a_killed_serve_exits() -> Result<()> {
+    let mut server = TestServer::start().await?;
+    let _session = greet(&server, "it-killed").await?;
     let pid = server
         .project_server_pid()
         .context("the project server started")?;
+    server.child.kill().await?;
+    wait_until(|| !is_running(pid), "the project server exits").await?;
+    Ok(())
+}
 
-    // Killed at once, as by a crash, `serve` leaves its project server running.
-    let server = server.crash_and_restart().await?;
+/// A project server that an earlier `serve` left running, of an earlier build or for the second
+/// it takes to notice that its `serve` is gone, is replaced rather than adopted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_replaces_a_project_server_left_behind() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+
+    let (home, workspace) = TestServer::home_and_workspace()?;
+    let canonical_workspace = std::fs::canonicalize(workspace.path())?;
+    let identifier = format!(
+        "web-{}",
+        hex::encode(&Sha256::digest(canonical_workspace.to_string_lossy().as_bytes())[..4])
+    );
+    let directory = TestServer::server_state_dir(home.path()).join(&identifier);
+    std::fs::create_dir_all(&directory)?;
+    let pid_file = directory.join("server.pid");
+    // Its parent is this test, which outlives `serve`: only `serve` can stop it.
+    let mut leftover = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-server"))
+        .arg("run")
+        .arg("--log-file")
+        .arg(home.path().join("leftover.log"))
+        .arg("--pid-file")
+        .arg(&pid_file)
+        .arg("--stdin-socket")
+        .arg(directory.join("stdin.sock"))
+        .arg("--stdout-socket")
+        .arg(directory.join("stdout.sock"))
+        .arg("--stderr-socket")
+        .arg(directory.join("stderr.sock"))
+        .arg("--identifier")
+        .arg(&identifier)
+        .arg("--workspace")
+        .arg(&canonical_workspace)
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let leftover_pid = leftover.id().context("the leftover's PID")?;
     wait_until(
-        || !is_running(pid),
-        "the new serve stops the project server of the earlier one",
+        || {
+            std::fs::read_to_string(&pid_file)
+                .is_ok_and(|contents| contents.trim() == leftover_pid.to_string())
+        },
+        "the leftover project server starts",
     )
     .await?;
-    let _session = greet(&server, "it-later").await?;
-    let new_pid = server
+
+    let server = TestServer::start_in(home, workspace).await?;
+    tokio::time::timeout(TIMEOUT, leftover.wait())
+        .await
+        .context("serve did not stop the leftover project server")??;
+    let _session = greet(&server, "it-after-leftover").await?;
+    let pid = server
         .project_server_pid()
-        .context("the new serve started a project server")?;
-    assert_ne!(new_pid, pid);
+        .context("serve started its own project server")?;
+    assert_ne!(pid, leftover_pid);
     Ok(())
 }
 

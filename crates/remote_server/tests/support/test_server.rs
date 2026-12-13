@@ -64,20 +64,24 @@ impl TestServer {
     }
 
     async fn try_start(env: &[(&str, &str)], args: &[&str]) -> Result<Self> {
+        let (home, workspace) = Self::home_and_workspace()?;
+        Self::spawn(home, workspace, env, args).await
+    }
+
+    /// A home directory for the project servers and a workspace with one file.
+    pub fn home_and_workspace() -> Result<(TempDir, TempDir)> {
         // The project server puts its sockets under the home directory, in
         // `Library/Application Support` on macOS, which limits socket paths to 104 bytes: the
         // default temporary directory there is too deep.
         let home = tempfile::tempdir_in("/tmp")?;
         let workspace = tempfile::tempdir()?;
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n")?;
-        Self::spawn(home, workspace, env, args).await
+        Ok((home, workspace))
     }
 
-    /// Kills this server as a crash would, which leaves its project server behind, then starts
-    /// another server on the same home directory and workspace.
-    pub async fn crash_and_restart(mut self) -> Result<Self> {
-        self.child.kill().await?;
-        Self::spawn(self.home, self.workspace, &[], &[]).await
+    /// Starts a server on an existing home directory and workspace.
+    pub async fn start_in(home: TempDir, workspace: TempDir) -> Result<Self> {
+        Self::spawn(home, workspace, &[], &[]).await
     }
 
     async fn spawn(
@@ -152,6 +156,15 @@ impl TestServer {
             home,
             workspace,
         })
+    }
+
+    /// Where the project servers keep their sockets and PID files, under `home`.
+    pub fn server_state_dir(home: &Path) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Zed/server_state")
+        } else {
+            home.join(".local/share/zed/server_state")
+        }
     }
 
     /// The PID file of the workspace's project server, once it started.

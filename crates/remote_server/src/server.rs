@@ -811,6 +811,28 @@ fn start_server(
     channel
 }
 
+/// A project server of `zed-web-server serve` lives as long as `serve`, which stops it on exit:
+/// it exits by itself once its parent is gone, which a `serve` killed at once, as by a crash or
+/// the OOM killer, could not stop. No idle timeout would end it otherwise.
+#[cfg(unix)]
+fn exit_with_parent(parent: u32, cx: &mut App) {
+    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(CHECK_INTERVAL).await;
+            if std::os::unix::process::parent_id() != parent {
+                log::warn!("serve (PID {parent}) is gone: exiting");
+                cx.update(|cx| {
+                    cx.shutdown();
+                    cx.quit();
+                });
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
 fn init_paths() -> anyhow::Result<()> {
     for path in [
         paths::config_dir(),
@@ -839,6 +861,9 @@ pub fn execute_run(
     workspace: Option<PathBuf>,
     prewarm: Option<String>,
 ) -> Result<()> {
+    // Read first: `serve` may be killed while this project server starts.
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
     init_paths()?;
 
     let startup_time = Instant::now();
@@ -997,6 +1022,8 @@ pub fn execute_run(
 
         handle_crash_files_requests(&project, &session);
         if let Some(workspace) = workspace {
+            #[cfg(unix)]
+            exit_with_parent(parent, cx);
             project.update(cx, |project, cx| {
                 project.serve_successive_clients(channel, workspace, cx);
                 if let Some(identifier) = &identifier {
