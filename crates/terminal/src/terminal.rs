@@ -29,7 +29,7 @@ use collections::{HashMap, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use remote_process::{
-    RemoteOutputReader, RemoteProcess, RemoteProcessMetadata, RemoteProcessRequest,
+    EchoTimer, RemoteOutputReader, RemoteProcess, RemoteProcessMetadata, RemoteProcessRequest,
     RemoteProcessStatus, RemoteSignal, RemoteSignalTarget, RemoteTerminal, RemoteTerminalSize,
 };
 use serde::{Deserialize, Serialize};
@@ -1452,12 +1452,14 @@ impl TerminalBuilder {
             0,
         );
         let background_executor = cx.background_executor().clone();
+        let echo_timer = EchoTimer::default();
         let reader = RemoteOutputReader::new(
             term.clone(),
             config.clone(),
             alternate_scroll,
             process.sender.clone(),
             events_tx.clone(),
+            echo_timer.clone(),
             &background_executor,
         )
         .spawn(process.events);
@@ -1472,6 +1474,7 @@ impl TerminalBuilder {
                 process.pid,
                 process.sender,
                 reader,
+                echo_timer,
             )),
             subprocess: None,
             completion_tx,
@@ -2448,6 +2451,7 @@ impl Terminal {
             }
             TerminalType::Remote(remote) => {
                 log_input(&input);
+                remote.echo_timer.input_sent();
                 remote.send(RemoteProcessRequest::Input(input.into_owned()));
             }
             TerminalType::Pty { .. } | TerminalType::DisplayOnly => {}

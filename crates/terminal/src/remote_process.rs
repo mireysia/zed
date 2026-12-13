@@ -180,6 +180,27 @@ impl RemoteProcessSender {
     }
 }
 
+/// Times how soon a remote terminal parses output after it sends input, for the log: the round
+/// trip of a keystroke to its echo, on top of which only the next frame comes.
+#[derive(Clone, Default)]
+pub(crate) struct EchoTimer(Arc<parking_lot::Mutex<Option<Instant>>>);
+
+impl EchoTimer {
+    /// Starts timing, unless input waits for its output already.
+    pub(crate) fn input_sent(&self) {
+        self.0.lock().get_or_insert_with(Instant::now);
+    }
+
+    fn output_parsed(&self) {
+        if let Some(sent_at) = self.0.lock().take() {
+            log::debug!(
+                "remote output parsed {:?} after the input",
+                sent_at.elapsed()
+            );
+        }
+    }
+}
+
 /// The process of a remote terminal, as far as the terminal knows it.
 pub(crate) struct RemoteTerminal {
     sender: Option<RemoteProcessSender>,
@@ -192,6 +213,7 @@ pub(crate) struct RemoteTerminal {
     /// Whether releasing the terminal leaves its process running, for a client that attaches
     /// again later, rather than closing it.
     pub(crate) keep_on_release: bool,
+    pub(crate) echo_timer: EchoTimer,
 }
 
 impl RemoteTerminal {
@@ -200,6 +222,7 @@ impl RemoteTerminal {
         pid: u32,
         sender: RemoteProcessSender,
         reader: Task<()>,
+        echo_timer: EchoTimer,
     ) -> Self {
         Self {
             sender: Some(sender),
@@ -210,6 +233,7 @@ impl RemoteTerminal {
             cwd: None,
             status: RemoteProcessStatus::Attached,
             keep_on_release: false,
+            echo_timer,
         }
     }
 
@@ -284,6 +308,7 @@ pub(crate) struct RemoteOutputReader {
     exited: bool,
     sender: RemoteProcessSender,
     events_tx: UnboundedSender<PtyEvent>,
+    echo_timer: EchoTimer,
     /// Its clock times the acknowledgments, so that tests control it.
     executor: BackgroundExecutor,
 }
@@ -295,6 +320,7 @@ impl RemoteOutputReader {
         alternate_scroll: AlternateScroll,
         sender: RemoteProcessSender,
         events_tx: UnboundedSender<PtyEvent>,
+        echo_timer: EchoTimer,
         executor: &BackgroundExecutor,
     ) -> Self {
         Self {
@@ -310,6 +336,7 @@ impl RemoteOutputReader {
             exited: false,
             sender,
             events_tx,
+            echo_timer,
             executor: executor.clone(),
         }
     }
@@ -382,6 +409,7 @@ impl RemoteOutputReader {
                     return false;
                 }
                 self.parse(&data);
+                self.echo_timer.output_parsed();
                 self.next_offset += data.len() as u64;
                 log::trace!(
                     "parsed {} bytes of remote output, up to offset {}",
