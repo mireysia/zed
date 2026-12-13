@@ -34,6 +34,12 @@ message TerminalOpen {
   // Where to read the terminal settings from.
   optional uint64 worktree_id = 9;
   TerminalSize size = 10;
+  // A UUID chosen by the client for each terminal it shows, and sent again with each attachment:
+  // the client that opened or attached a terminal last owns it.
+  string client_id = 11;
+  // Whether the client looks for the terminal again after it restarts, which keeps the terminal
+  // running longer once the client has left.
+  bool persistent = 12;
 }
 
 message TerminalOpenResponse {
@@ -66,10 +72,14 @@ message TerminalAttach {
   // History lines in a full snapshot, all of them when absent.
   optional uint32 history_lines = 3;
   TerminalSize size = 4;
+  // As in `TerminalOpen`. The input sequence numbers of a client follow on from one attachment to
+  // the next, so the server skips input that it received before.
+  string client_id = 5;
 }
 
 message TerminalInput {
   bytes data = 1;
+  // Increases with each input of a client, from 1. Input numbered 0 is never skipped.
   uint64 input_seq = 2;
 }
 
@@ -168,4 +178,47 @@ message TerminalClosed {
   }
 
   Reason reason = 1;
+}
+
+// Ends a terminal: hangs it up, then kills it if it survives. Only the client that owns it may
+// close it, so that a client never ends a terminal that another one took over.
+message TerminalClose {
+  uint64 project_id = 1;
+  string terminal_id = 2;
+  string client_id = 3;
+  // Closes the terminal whoever owns it.
+  bool force = 4;
+}
+
+message TerminalCloseResponse {
+  enum Outcome {
+    Closed = 0;
+    Unknown = 1;
+    OwnedElsewhere = 2;
+  }
+
+  Outcome outcome = 1;
+}
+
+// The terminals of the project server, attached or not.
+message TerminalList {
+  uint64 project_id = 1;
+}
+
+message TerminalListResponse {
+  repeated TerminalInfo terminals = 1;
+}
+
+message TerminalInfo {
+  string terminal_id = 1;
+  uint32 pid = 2;
+  string program = 3;
+  optional string title = 4;
+  // The working directory of the foreground process.
+  optional string cwd = 5;
+  bool attached = 6;
+  // How long the terminal has been without an attachment.
+  optional uint64 detached_secs = 7;
+  optional TerminalExit exit = 8;
+  bool persistent = 9;
 }

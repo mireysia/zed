@@ -14,8 +14,9 @@ use remote::{
     web_transport,
 };
 use rpc::proto::{
-    self, EnvelopedMessage as _, REMOTE_SERVER_PROJECT_ID, terminal_client_frame,
-    terminal_closed::Reason as CloseReason, terminal_server_frame, terminal_signal,
+    self, EnvelopedMessage as _, REMOTE_SERVER_PROJECT_ID, RequestMessage, terminal_client_frame,
+    terminal_close_response::Outcome as CloseOutcome, terminal_closed::Reason as CloseReason,
+    terminal_server_frame, terminal_signal,
 };
 use uuid::Uuid;
 
@@ -40,7 +41,7 @@ impl TerminalSession {
         })
     }
 
-    async fn open(&mut self, request: proto::TerminalOpen) -> Result<proto::TerminalOpenResponse> {
+    async fn request<T: RequestMessage>(&mut self, request: T) -> Result<T::Response> {
         let id = self.next_message_id;
         self.next_message_id += 1;
         self.session
@@ -51,16 +52,41 @@ impl TerminalSession {
             if envelope.responding_to != Some(id) {
                 continue;
             }
-            match envelope.payload {
-                Some(proto::envelope::Payload::TerminalOpenResponse(response)) => {
-                    return Ok(response);
-                }
-                Some(proto::envelope::Payload::Error(error)) => {
-                    anyhow::bail!("{}", error.message)
-                }
-                payload => anyhow::bail!("unexpected response {payload:?}"),
+            if let Some(proto::envelope::Payload::Error(error)) = &envelope.payload {
+                anyhow::bail!("{}", error.message)
             }
+            return T::Response::from_envelope(envelope).context("unexpected response");
         }
+    }
+
+    async fn open(&mut self, request: proto::TerminalOpen) -> Result<proto::TerminalOpenResponse> {
+        self.request(request).await
+    }
+
+    async fn close(
+        &mut self,
+        terminal_id: &str,
+        client_id: &str,
+        force: bool,
+    ) -> Result<CloseOutcome> {
+        let response = self
+            .request(proto::TerminalClose {
+                project_id: REMOTE_SERVER_PROJECT_ID,
+                terminal_id: terminal_id.to_string(),
+                client_id: client_id.to_string(),
+                force,
+            })
+            .await?;
+        Ok(response.outcome())
+    }
+
+    async fn list(&mut self) -> Result<Vec<proto::TerminalInfo>> {
+        Ok(self
+            .request(proto::TerminalList {
+                project_id: REMOTE_SERVER_PROJECT_ID,
+            })
+            .await?
+            .terminals)
     }
 
     /// Shuts the project server down, as a client that quits does, and waits for the end of the
@@ -76,6 +102,16 @@ impl TerminalSession {
     }
 
     async fn attach(&self, terminal_id: &str, resume_offset: Option<u64>) -> Result<Terminal> {
+        self.attach_as(terminal_id, resume_offset, "").await
+    }
+
+    /// Attaches as the client `client_id`, which then owns the terminal unless it is empty.
+    async fn attach_as(
+        &self,
+        terminal_id: &str,
+        resume_offset: Option<u64>,
+        client_id: &str,
+    ) -> Result<Terminal> {
         let (send, recv) = web_transport::open_process_stream(&self.session.connection).await?;
         let mut terminal = Terminal {
             send,
@@ -94,6 +130,7 @@ impl TerminalSession {
                     resume_offset,
                     history_lines: None,
                     size: None,
+                    client_id: client_id.to_string(),
                 },
             ))
             .await?;
@@ -169,9 +206,13 @@ impl Terminal {
     }
 
     async fn input(&mut self, text: &str) -> Result<()> {
+        self.input_numbered(text, 0).await
+    }
+
+    async fn input_numbered(&mut self, text: &str, input_seq: u64) -> Result<()> {
         self.send(terminal_client_frame::Frame::Input(proto::TerminalInput {
             data: text.as_bytes().to_vec(),
-            input_seq: 0,
+            input_seq,
         }))
         .await
     }
@@ -237,6 +278,29 @@ impl Terminal {
                 }
                 terminal_server_frame::Frame::Metadata(metadata) => self.metadata.push(metadata),
             }
+        }
+    }
+
+    /// Waits for the first frame, metadata, which the server sends once the attachment took
+    /// effect: a request on the control stream may otherwise reach the server before it.
+    async fn wait_until_attached(&mut self) -> Result<()> {
+        let frame = tokio::time::timeout(
+            TIMEOUT,
+            read_frame::<proto::TerminalServerFrame, _>(
+                &mut self.recv,
+                &mut self.buffer,
+                MAX_SERVER_FRAME_LEN,
+            ),
+        )
+        .await
+        .context("timed out waiting for the attachment")??
+        .context("the stream ended before the attachment")?;
+        match frame.frame {
+            Some(terminal_server_frame::Frame::Metadata(metadata)) => {
+                self.metadata.push(metadata);
+                Ok(())
+            }
+            frame => anyhow::bail!("expected metadata first, got {frame:?}"),
         }
     }
 
@@ -502,6 +566,279 @@ async fn terminals_outlive_their_project_server() -> Result<()> {
     let mut terminal = session.attach(&terminal_id, None).await?;
     terminal.input("echo after-$((2 + 2))\n").await?;
     terminal.read_until("after-4").await?;
+    Ok(())
+}
+
+/// The client that opened or attached a terminal last owns it, and only the owner closes it:
+/// a client never ends a terminal that another one took over.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_closes_a_terminal() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-close").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            client_id: "first".to_string(),
+            ..shell_command(&terminal_id, "sleep 60")
+        })
+        .await?;
+    let mut watcher = session.attach(&terminal_id, Some(0)).await?;
+    assert_eq!(
+        session.close(&terminal_id, "second", false).await?,
+        CloseOutcome::OwnedElsewhere
+    );
+    assert_eq!(
+        session.close(&terminal_id, "first", false).await?,
+        CloseOutcome::Closed
+    );
+    assert_eq!(watcher.wait_for_exit().await?.signal, Some(libc::SIGHUP));
+    assert_eq!(
+        session.close(&new_terminal_id(), "first", false).await?,
+        CloseOutcome::Unknown
+    );
+
+    let taken_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            client_id: "first".to_string(),
+            ..shell_command(&taken_id, "sleep 60")
+        })
+        .await?;
+    let mut taker = session.attach_as(&taken_id, Some(0), "second").await?;
+    taker.wait_until_attached().await?;
+    assert_eq!(
+        session.close(&taken_id, "first", false).await?,
+        CloseOutcome::OwnedElsewhere,
+        "the terminal was taken over"
+    );
+    assert_eq!(
+        session.close(&taken_id, "first", true).await?,
+        CloseOutcome::Closed,
+        "forced"
+    );
+    assert_eq!(taker.wait_for_exit().await?.signal, Some(libc::SIGHUP));
+
+    let ignoring_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            client_id: "first".to_string(),
+            ..shell_command(&ignoring_id, "trap '' HUP; echo ready; sleep 60")
+        })
+        .await?;
+    let mut ignoring = session.attach(&ignoring_id, Some(0)).await?;
+    ignoring.read_until("ready").await?;
+    session.close(&ignoring_id, "first", false).await?;
+    assert_eq!(
+        ignoring.wait_for_exit().await?.signal,
+        Some(libc::SIGKILL),
+        "killed when it ignores the hangup"
+    );
+
+    assert!(
+        session.list().await?.is_empty(),
+        "closed terminals are not listed"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_are_listed() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-list").await?;
+    let running_id = new_terminal_id();
+    let running = session
+        .open(proto::TerminalOpen {
+            client_id: "client".to_string(),
+            persistent: true,
+            ..shell_command(&running_id, "sleep 60")
+        })
+        .await?;
+    let exited_id = new_terminal_id();
+    let exited = session
+        .open(proto::TerminalOpen {
+            client_id: "client".to_string(),
+            ..shell_command(&exited_id, "exit 3")
+        })
+        .await?;
+    let mut attached = session.attach(&running_id, Some(0)).await?;
+    attached.wait_until_attached().await?;
+    let mut terminal = session.attach(&exited_id, Some(0)).await?;
+    assert_eq!(terminal.wait_for_exit().await?.code, Some(3));
+    drop(terminal);
+
+    let deadline = Instant::now() + TIMEOUT;
+    let terminals = loop {
+        let terminals = session.list().await?;
+        // The detachment from the exited terminal reaches the host on its own time.
+        if terminals
+            .iter()
+            .all(|terminal| terminal.terminal_id == running_id || terminal.detached_secs.is_some())
+            || Instant::now() > deadline
+        {
+            break terminals;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let describe = |terminal: &proto::TerminalInfo| {
+        (
+            terminal.terminal_id.clone(),
+            terminal.pid,
+            terminal.attached,
+            terminal.detached_secs.is_some(),
+            terminal.exit.and_then(|exit| exit.code),
+            terminal.persistent,
+        )
+    };
+    let mut expected = vec![
+        (running_id, running.pid, true, false, None, true),
+        (exited_id, exited.pid, false, true, Some(3), false),
+    ];
+    expected.sort_by_key(|(_, pid, ..)| *pid);
+    assert_eq!(terminals.iter().map(describe).collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+/// A client that quits says goodbye: the terminals it will look for again keep running, the
+/// others end sooner than after a network failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_left_by_their_client_end_sooner() -> Result<()> {
+    let server =
+        TestServer::start_with_env(&[("ZED_REMOTE_SERVER_TERMINAL_GOODBYE_SECS", "1")]).await?;
+    let identifier = "it-goodbye";
+    let mut session = TerminalSession::start(&server, identifier).await?;
+    let persistent_id = new_terminal_id();
+    let open_persistent = proto::TerminalOpen {
+        client_id: "client".to_string(),
+        persistent: true,
+        ..shell_command(&persistent_id, "sleep 60")
+    };
+    session.open(open_persistent.clone()).await?;
+    let left_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            client_id: "client".to_string(),
+            ..shell_command(&left_id, "sleep 60")
+        })
+        .await?;
+    session.shut_down().await?;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut session = TerminalSession::start(&server, identifier).await?;
+    let mut left = session.attach(&left_id, None).await?;
+    assert_eq!(left.wait_for_exit().await?.signal, Some(libc::SIGHUP));
+    assert!(
+        !session.open(open_persistent).await?.created,
+        "the persistent terminal still runs"
+    );
+    Ok(())
+}
+
+/// A client sends again the input it was not sure the program got, after a lost connection:
+/// the host skips what it received already from that client.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_sent_again_is_not_repeated() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut session = TerminalSession::start(&server, "it-input").await?;
+    let terminal_id = new_terminal_id();
+    session
+        .open(proto::TerminalOpen {
+            client_id: "client".to_string(),
+            ..shell_command(&terminal_id, "while read line; do echo \"got:$line\"; done")
+        })
+        .await?;
+    let mut first = session.attach_as(&terminal_id, Some(0), "client").await?;
+    first.input_numbered("one\n", 1).await?;
+    first.input_numbered("two\n", 2).await?;
+    first.read_until("got:two").await?;
+    let resume_offset = first.next_offset;
+    drop(first);
+
+    let mut second = session
+        .attach_as(&terminal_id, resume_offset, "client")
+        .await?;
+    second.input_numbered("one\n", 1).await?;
+    second.input_numbered("two\n", 2).await?;
+    second.input_numbered("three\n", 3).await?;
+    second.read_until("got:three").await?;
+    let output = second.output_text();
+    assert!(
+        !output.contains("got:one") && !output.contains("got:two"),
+        "input received already is skipped: {output:?}"
+    );
+    drop(second);
+
+    let mut other = session.attach_as(&terminal_id, None, "other").await?;
+    other.input_numbered("four\n", 1).await?;
+    other.read_until("got:four").await?;
+    drop(other);
+
+    // The first client takes the terminal back, with input it sent before.
+    let mut back = session.attach_as(&terminal_id, None, "client").await?;
+    back.input_numbered("three\n", 3).await?;
+    back.input_numbered("five\n", 4).await?;
+    back.read_until("got:five").await?;
+    let output = back.output_text();
+    assert_eq!(
+        output.matches("got:three").count(),
+        1,
+        "the snapshot shows it once, and it is not repeated: {output:?}"
+    );
+    Ok(())
+}
+
+/// A process host without terminals exits, and one whose sockets were removed ends its
+/// terminals and exits: nothing can reach it anymore.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_hosts_exit_when_unused() -> Result<()> {
+    let server = TestServer::start_with_env(&[
+        ("ZED_REMOTE_SERVER_PROCESS_HOST_IDLE_SECS", "1"),
+        ("ZED_REMOTE_SERVER_TERMINAL_EXITED_SECS", "0"),
+    ])
+    .await?;
+    let mut session = TerminalSession::start(&server, "it-idle-host").await?;
+    let terminal_id = new_terminal_id();
+    session.open(shell_command(&terminal_id, "exit 0")).await?;
+    let host_socket = find_file(server.home.path(), "host.sock").context("a host socket")?;
+    wait_for(TIMEOUT, || !host_socket.exists())
+        .await
+        .context("the idle process host did not exit")?;
+
+    let terminal_id = new_terminal_id();
+    session
+        .open(shell_command(&terminal_id, "sleep 60"))
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    let host_socket = find_file(server.home.path(), "host.sock").context("a host socket")?;
+    std::fs::remove_file(&host_socket)?;
+    assert_eq!(terminal.wait_for_closed().await?, CloseReason::Shutdown);
+    let process_socket = host_socket.with_file_name("process.sock");
+    wait_for(TIMEOUT, || !process_socket.exists())
+        .await
+        .context("the orphaned process host did not exit")?;
+    Ok(())
+}
+
+fn find_file(directory: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|file_name| file_name == name) {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = find_file(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+async fn wait_for(timeout: Duration, condition: impl Fn() -> bool) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        anyhow::ensure!(Instant::now() < deadline, "timed out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(())
 }
 

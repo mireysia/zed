@@ -393,6 +393,9 @@ fn is_server_not_running(error: &anyhow::Error) -> bool {
 
 async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
     let terminal_id = args.terminal_id.unwrap_or_else(Uuid::new_v4).to_string();
+    // Owns the terminal while attached: the client it took the terminal from can no longer
+    // close it.
+    let client_id = Uuid::new_v4().to_string();
     let mut command = args.command.into_iter();
     let size = local_terminal_size();
     let response = session
@@ -407,6 +410,8 @@ async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
             cwd: args.cwd,
             worktree_id: None,
             size: Some(size),
+            client_id: client_id.clone(),
+            persistent: false,
         })
         .await?;
     let proto::envelope::Payload::TerminalOpenResponse(response) = response else {
@@ -442,6 +447,7 @@ async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
                 resume_offset: Some(0),
                 history_lines: None,
                 size: Some(size),
+                client_id,
             },
         )),
     )

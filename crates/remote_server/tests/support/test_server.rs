@@ -25,7 +25,8 @@ pub struct TestServer {
     pub health_port: u16,
     // Killed on drop. Its pid is only read on Linux, where the tests inspect `/proc`.
     pub child: Child,
-    _home: TempDir,
+    /// The home directory of the project servers and their process hosts.
+    pub home: TempDir,
     _workspace: TempDir,
 }
 
@@ -129,7 +130,7 @@ impl TestServer {
             origin: options.origin(),
             options,
             health_port,
-            _home: home,
+            home,
             _workspace: workspace,
         })
     }

@@ -29,8 +29,9 @@ use terminal::mirror::{ForegroundProcess, ForegroundProcessInfo, MirrorSize, Ter
 use uuid::Uuid;
 
 use super::{
-    attachment::Attachment,
-    control::OpenedTerminal,
+    attachment::{Attachment, MAX_CWD_LEN, MAX_TITLE_LEN, sanitize},
+    control::{OpenedTerminal, TerminalInfo},
+    lifecycle::Lifecycle,
     pty::{self, PtySize},
 };
 
@@ -40,6 +41,9 @@ const READ_BUFFER_SIZE: usize = 64 * 1024;
 /// Input waiting for a program that does not read it. Beyond it, the oldest input is dropped:
 /// the last keystrokes are the ones that matter.
 const MAX_QUEUED_INPUT: usize = 256 * 1024;
+/// Clients whose last input sequence number a terminal remembers, for one that takes it back
+/// after another client held it.
+const REMEMBERED_INPUT_CLIENTS: usize = 8;
 /// How long the exit of a program waits for its last output, so that it comes after it.
 const FINAL_OUTPUT_GRACE: Duration = Duration::from_millis(200);
 
@@ -66,10 +70,10 @@ pub(super) struct ProcessState {
     /// is sent, since its PID may soon belong to another process.
     exiting: bool,
     pub(super) exit: Option<proto::TerminalExit>,
-    pub(super) exited_at: Option<Instant>,
     pub(super) attachment: Option<Arc<Attachment>>,
-    pub(super) detached_since: Option<Instant>,
-    pub(super) hangup_sent_at: Option<Instant>,
+    pub(super) lifecycle: Lifecycle,
+    /// The client that opened or attached the terminal last.
+    owner: String,
 }
 
 impl Process {
@@ -95,10 +99,9 @@ impl Process {
                 output_ended: false,
                 exiting: false,
                 exit: None,
-                exited_at: None,
                 attachment: None,
-                detached_since: Some(Instant::now()),
-                hangup_sent_at: None,
+                lifecycle: Lifecycle::new(Instant::now()),
+                owner: String::new(),
             }),
             output_ended: Condvar::new(),
             input: InputQueue::default(),
@@ -181,14 +184,35 @@ impl Process {
         self.foreground.load()
     }
 
+    /// Makes `client_id` the owner of the terminal, unless it is empty, as for clients that do
+    /// not tell. The input of the previous owner that the program did not read yet is dropped:
+    /// it lost the terminal.
+    pub(super) fn set_owner(&self, client_id: &str, persistent: bool) {
+        if client_id.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.lifecycle.persistent = persistent;
+        if state.owner != client_id {
+            state.owner = client_id.to_string();
+            self.input.restart();
+            self.input_ack.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn is_owned_by(&self, client_id: &str) -> bool {
+        self.state.lock().owner == client_id
+    }
+
     /// Makes `attachment` the attachment of the terminal, closing the previous one.
-    pub(super) fn attach(&self, attachment: Arc<Attachment>) {
+    pub(super) fn attach(&self, attachment: Arc<Attachment>, client_id: &str) {
+        let persistent = self.state.lock().lifecycle.persistent;
+        self.set_owner(client_id, persistent);
         let mut state = self.state.lock();
         if let Some(previous) = state.attachment.replace(attachment) {
             previous.close(proto::terminal_closed::Reason::TakenOver);
         }
-        state.detached_since = None;
-        state.hangup_sent_at = None;
+        state.lifecycle.attach();
     }
 
     pub(super) fn detach(&self, attachment: &Attachment) {
@@ -199,12 +223,52 @@ impl Process {
             .is_some_and(|current| current.id == attachment.id)
         {
             state.attachment = None;
-            state.detached_since = Some(Instant::now());
+            state.lifecycle.detach(Instant::now());
         }
     }
 
-    pub(super) fn write_input(&self, data: Vec<u8>, input_seq: u64) {
-        self.input.push(data, input_seq);
+    /// Ends the terminal for its client, which no longer wants it: hangs it up now, and the
+    /// host kills it if it survives.
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock();
+        if state.lifecycle.closed {
+            return;
+        }
+        state.lifecycle.close(Instant::now());
+        drop(state);
+        if let Err(error) = self.signal(Signal::SIGHUP, proto::terminal_signal::Target::Shell) {
+            log::info!("terminal {} not hung up: {error:#}", self.id);
+        }
+    }
+
+    /// What a client listing the terminals sees of this one.
+    pub(super) fn info(&self, now: Instant) -> TerminalInfo {
+        let foreground = self.foreground();
+        let state = self.state.lock();
+        TerminalInfo {
+            terminal_id: self.id.to_string(),
+            pid: self.pid,
+            program: self.program.clone(),
+            title: state
+                .mirror
+                .title()
+                .map(|title| sanitize(&title, MAX_TITLE_LEN)),
+            cwd: foreground
+                .map(|foreground| sanitize(&foreground.cwd.to_string_lossy(), MAX_CWD_LEN)),
+            attached: state.attachment.is_some(),
+            detached_secs: state
+                .lifecycle
+                .detached_since
+                .map(|detached_since| now.saturating_duration_since(detached_since).as_secs()),
+            exit: state.exit.map(Into::into),
+            persistent: state.lifecycle.persistent,
+        }
+    }
+
+    /// Queues input for the program, unless it was received already from `client_id`: a client
+    /// sends again the input it was not sure the program got.
+    pub(super) fn write_input(&self, data: Vec<u8>, input_seq: u64, client_id: &str) {
+        self.input.push(data, input_seq, client_id);
     }
 
     pub(super) fn resize(&self, size: PtySize) -> Result<()> {
@@ -349,7 +413,7 @@ impl Process {
         self.input.close();
         let mut state = self.state.lock();
         state.exit = Some(exit);
-        state.exited_at = Some(Instant::now());
+        state.lifecycle.exited_at = Some(Instant::now());
         if let Some(attachment) = &state.attachment {
             attachment.wake();
         }
@@ -421,14 +485,39 @@ struct InputQueueState {
     chunks: VecDeque<(Vec<u8>, u64)>,
     len: usize,
     dropped: u64,
+    /// The last `input_seq` received from each of the last clients. A client numbers its input
+    /// on its own, and may take the terminal back with input it already sent.
+    last_input_seqs: VecDeque<(String, u64)>,
     closed: bool,
 }
 
 impl InputQueue {
-    fn push(&self, data: Vec<u8>, input_seq: u64) {
+    fn push(&self, data: Vec<u8>, input_seq: u64, client_id: &str) {
         let mut state = self.state.lock();
         if state.closed {
             return;
+        }
+        if input_seq != 0 {
+            let index = match state
+                .last_input_seqs
+                .iter()
+                .position(|(client, _)| client == client_id)
+            {
+                Some(index) => index,
+                None => {
+                    if state.last_input_seqs.len() == REMEMBERED_INPUT_CLIENTS {
+                        state.last_input_seqs.pop_front();
+                    }
+                    state.last_input_seqs.push_back((client_id.to_string(), 0));
+                    state.last_input_seqs.len() - 1
+                }
+            };
+            let last_input_seq = &mut state.last_input_seqs[index].1;
+            if input_seq <= *last_input_seq {
+                log::trace!("skipped input {input_seq}, received already");
+                return;
+            }
+            *last_input_seq = input_seq;
         }
         while state.len + data.len() > MAX_QUEUED_INPUT {
             let Some((dropped, _)) = state.chunks.pop_front() else {
@@ -458,6 +547,13 @@ impl InputQueue {
             }
             self.ready.wait(&mut state);
         }
+    }
+
+    /// Forgets the input that the program did not read yet, which a previous owner sent.
+    fn restart(&self) {
+        let mut state = self.state.lock();
+        state.chunks.clear();
+        state.len = 0;
     }
 
     fn close(&self) {
@@ -502,7 +598,7 @@ mod tests {
         let queue = InputQueue::default();
         let chunk = vec![b'a'; MAX_QUEUED_INPUT / 4];
         for input_seq in 1..=6 {
-            queue.push(chunk.clone(), input_seq);
+            queue.push(chunk.clone(), input_seq, "client");
         }
         let state = queue.state.lock();
         assert_eq!(state.len, MAX_QUEUED_INPUT);
@@ -519,7 +615,53 @@ mod tests {
 
         queue.close();
         assert_eq!(queue.pop(), None);
-        queue.push(b"late".to_vec(), 7);
+        queue.push(b"late".to_vec(), 7, "client");
         assert_eq!(queue.pop(), None, "a closed queue takes no more input");
+    }
+
+    #[test]
+    fn input_received_already_is_skipped() {
+        let queue = InputQueue::default();
+        queue.push(b"a".to_vec(), 1, "first");
+        queue.push(b"b".to_vec(), 2, "first");
+        queue.push(b"a".to_vec(), 1, "first");
+        queue.push(b"b".to_vec(), 2, "first");
+        queue.push(b"c".to_vec(), 3, "first");
+        queue.push(b"unnumbered".to_vec(), 0, "first");
+        queue.push(b"unnumbered".to_vec(), 0, "first");
+        let received = std::iter::from_fn(|| {
+            let state = queue.state.lock();
+            let empty = state.chunks.is_empty();
+            drop(state);
+            (!empty).then(|| queue.pop()).flatten()
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(
+            received,
+            [
+                (b"a".to_vec(), 1),
+                (b"b".to_vec(), 2),
+                (b"c".to_vec(), 3),
+                (b"unnumbered".to_vec(), 0),
+                (b"unnumbered".to_vec(), 0),
+            ]
+        );
+
+        queue.push(b"queued".to_vec(), 4, "first");
+        queue.restart();
+        queue.push(b"second".to_vec(), 1, "second");
+        assert_eq!(
+            queue.pop(),
+            Some((b"second".to_vec(), 1)),
+            "the input of the previous owner is dropped, and each client numbers its own"
+        );
+        queue.restart();
+        queue.push(b"c".to_vec(), 3, "first");
+        queue.push(b"d".to_vec(), 5, "first");
+        assert_eq!(
+            queue.pop(),
+            Some((b"d".to_vec(), 5)),
+            "a client that takes the terminal back does not repeat its input"
+        );
     }
 }

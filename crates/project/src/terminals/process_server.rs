@@ -37,6 +37,7 @@ pub fn attach_process_server_terminal(
                 resume_offset: Some(0),
                 history_lines: None,
                 size: None,
+                client_id: String::new(),
             },
         )))
         .ok();
@@ -241,6 +242,7 @@ mod tests {
                     resume_offset: Some(0),
                     history_lines: None,
                     size: None,
+                    client_id: String::new(),
                 }
             )]
         );

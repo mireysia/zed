@@ -399,6 +399,10 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_get_terminal_shell);
         #[cfg(unix)]
         session.add_entity_request_handler(Self::handle_terminal_open);
+        #[cfg(unix)]
+        session.add_entity_request_handler(Self::handle_terminal_close);
+        #[cfg(unix)]
+        session.add_entity_request_handler(Self::handle_terminal_list);
         session.add_entity_message_handler(Self::handle_toggle_lsp_logs);
         session.add_entity_request_handler(Self::handle_open_image_by_path);
         session.add_entity_request_handler(Self::handle_trust_worktrees);
@@ -1431,11 +1435,19 @@ impl HeadlessProject {
     }
 
     async fn handle_shutdown_remote_server(
-        _this: Entity<Self>,
+        this: Entity<Self>,
         _envelope: TypedEnvelope<proto::ShutdownRemoteServer>,
-        cx: AsyncApp,
+        #[cfg_attr(not(unix), expect(unused_mut))] mut cx: AsyncApp,
     ) -> Result<proto::Ack> {
+        // The terminals outlive the project server in its process host, which must hear that
+        // the client left.
+        #[cfg(unix)]
+        let goodbye = this.update(&mut cx, |this, cx| this.process_server.say_goodbye(cx));
+        #[cfg(not(unix))]
+        drop(this);
         cx.spawn(async move |cx| {
+            #[cfg(unix)]
+            goodbye.await;
             cx.update(|cx| {
                 // TODO: This is a hack, because in a headless project, shutdown isn't executed
                 // when calling quit, but it should be.
@@ -1575,6 +1587,28 @@ impl HeadlessProject {
             )
         });
         opened.await.map_err(|error| anyhow!("{error:#}"))
+    }
+
+    #[cfg(unix)]
+    async fn handle_terminal_close(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::TerminalClose>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::TerminalCloseResponse> {
+        let closed = this.update(&mut cx, |this, cx| {
+            this.process_server.close(envelope.payload, cx)
+        });
+        closed.await
+    }
+
+    #[cfg(unix)]
+    async fn handle_terminal_list(
+        this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::TerminalList>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::TerminalListResponse> {
+        let listed = this.update(&mut cx, |this, cx| this.process_server.list(cx));
+        listed.await
     }
 
     async fn handle_get_terminal_shell(

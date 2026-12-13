@@ -26,15 +26,30 @@ pub(crate) struct Envelope<T> {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum HostRequest {
-    /// The terminal `terminal_id`, if it runs.
-    Find { terminal_id: String },
+    /// Finds the terminal `terminal_id`, which `client_id` then owns.
+    Open {
+        terminal_id: String,
+        client_id: String,
+        persistent: bool,
+    },
     /// Starts a terminal, unless one runs under its id already.
     Spawn(SpawnRequest),
+    /// Ends a terminal, if `client_id` owns it or `force` is set.
+    Close {
+        terminal_id: String,
+        client_id: String,
+        force: bool,
+    },
+    List,
+    /// The client left: the terminals it will not look for again end sooner.
+    Goodbye,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SpawnRequest {
     pub terminal_id: String,
+    pub client_id: String,
+    pub persistent: bool,
     pub command: RemoteCommand,
     /// The name the program sees itself as, `-bash` for a login shell.
     pub arg0: Option<String>,
@@ -46,7 +61,59 @@ pub(crate) struct SpawnRequest {
 pub(crate) enum HostResponse {
     Opened(OpenedTerminal),
     NotFound,
+    Closed(CloseOutcome),
+    Terminals(Vec<TerminalInfo>),
+    Done,
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum CloseOutcome {
+    Closed,
+    Unknown,
+    OwnedElsewhere,
+}
+
+impl From<CloseOutcome> for proto::TerminalCloseResponse {
+    fn from(outcome: CloseOutcome) -> Self {
+        let outcome = match outcome {
+            CloseOutcome::Closed => proto::terminal_close_response::Outcome::Closed,
+            CloseOutcome::Unknown => proto::terminal_close_response::Outcome::Unknown,
+            CloseOutcome::OwnedElsewhere => proto::terminal_close_response::Outcome::OwnedElsewhere,
+        };
+        Self {
+            outcome: outcome.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct TerminalInfo {
+    pub terminal_id: String,
+    pub pid: u32,
+    pub program: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub attached: bool,
+    pub detached_secs: Option<u64>,
+    pub exit: Option<TerminalExit>,
+    pub persistent: bool,
+}
+
+impl From<TerminalInfo> for proto::TerminalInfo {
+    fn from(info: TerminalInfo) -> Self {
+        Self {
+            terminal_id: info.terminal_id,
+            pid: info.pid,
+            program: info.program,
+            title: info.title,
+            cwd: info.cwd,
+            attached: info.attached,
+            detached_secs: info.detached_secs,
+            exit: info.exit.map(Into::into),
+            persistent: info.persistent,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

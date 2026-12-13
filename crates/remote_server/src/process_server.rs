@@ -28,11 +28,14 @@ use uuid::Uuid;
 
 use crate::process_host::{
     self,
-    control::{self, HostRequest, HostResponse, OpenedTerminal, SpawnRequest},
+    control::{self, CloseOutcome, HostRequest, HostResponse, OpenedTerminal, SpawnRequest},
 };
 
 /// How long a process host that was just started may take to listen.
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a project server that quits waits for its process host to hear that the client
+/// left.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
 const HOST_START_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 type OpenResult = Result<proto::TerminalOpenResponse, Arc<anyhow::Error>>;
@@ -106,35 +109,113 @@ impl ProcessServer {
         worktree_store: Entity<WorktreeStore>,
         cx: &mut AsyncApp,
     ) -> Result<OpenedTerminal> {
-        let host = self
-            .host
-            .get()
-            .context("this project server runs no terminals")?
-            .clone();
-        let find = HostRequest::Find {
+        let host = self.host()?;
+        let open = HostRequest::Open {
             terminal_id: id.to_string(),
+            client_id: request.client_id.clone(),
+            persistent: request.persistent,
         };
-        if let Some(opened) = host.send(find, cx).await?.into_opened()? {
-            return Ok(opened);
+        match host.send(open, Start::IfNeeded, cx).await? {
+            HostResponse::Opened(opened) => return Ok(opened),
+            HostResponse::NotFound => {}
+            response => return Err(response.into_error()),
         }
         let spawn =
             cx.update(|cx| spawn_request(id, request, &environment, &worktree_store, cx))?;
         let spawn = spawn.await;
-        host.send(HostRequest::Spawn(spawn), cx)
+        match host
+            .send(HostRequest::Spawn(spawn), Start::IfNeeded, cx)
             .await?
-            .into_opened()?
-            .context("the process host did not start the terminal")
+        {
+            HostResponse::Opened(opened) => Ok(opened),
+            response => Err(response.into_error()),
+        }
+    }
+
+    fn host(&self) -> Result<Arc<ProcessHostClient>> {
+        Ok(self
+            .host
+            .get()
+            .context("this project server runs no terminals")?
+            .clone())
+    }
+
+    /// Ends a terminal for the client that owns it.
+    pub(crate) fn close(
+        &self,
+        request: proto::TerminalClose,
+        cx: &mut App,
+    ) -> Task<Result<proto::TerminalCloseResponse>> {
+        let host = match self.host() {
+            Ok(host) => host,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        cx.spawn(async move |cx| {
+            let close = HostRequest::Close {
+                terminal_id: request.terminal_id,
+                client_id: request.client_id,
+                force: request.force,
+            };
+            match host.send(close, Start::Never, cx).await? {
+                HostResponse::Closed(outcome) => Ok(outcome.into()),
+                HostResponse::NotFound => Ok(CloseOutcome::Unknown.into()),
+                response => Err(response.into_error()),
+            }
+        })
+    }
+
+    pub(crate) fn list(&self, cx: &mut App) -> Task<Result<proto::TerminalListResponse>> {
+        let host = match self.host() {
+            Ok(host) => host,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        cx.spawn(
+            async move |cx| match host.send(HostRequest::List, Start::Never, cx).await? {
+                HostResponse::Terminals(terminals) => Ok(proto::TerminalListResponse {
+                    terminals: terminals.into_iter().map(Into::into).collect(),
+                }),
+                HostResponse::NotFound => Ok(proto::TerminalListResponse::default()),
+                response => Err(response.into_error()),
+            },
+        )
+    }
+
+    /// Tells the process host that the client left, so that the terminals it will not look for
+    /// again end sooner. Gives up quickly: the project server is quitting.
+    pub(crate) fn say_goodbye(&self, cx: &mut App) -> Task<()> {
+        let Ok(host) = self.host() else {
+            return Task::ready(());
+        };
+        let goodbye = cx.spawn(async move |cx| {
+            match host.send(HostRequest::Goodbye, Start::Never, cx).await {
+                Ok(HostResponse::Done | HostResponse::NotFound) => {}
+                Ok(response) => log::warn!("saying goodbye: {:#}", response.into_error()),
+                Err(error) => log::warn!("saying goodbye: {error:#}"),
+            }
+        });
+        let timeout = cx.background_executor().timer(GOODBYE_TIMEOUT);
+        cx.background_spawn(async move {
+            futures::future::select(goodbye, timeout).await;
+        })
     }
 }
 
 impl HostResponse {
-    fn into_opened(self) -> Result<Option<OpenedTerminal>> {
+    fn into_error(self) -> anyhow::Error {
         match self {
-            HostResponse::Opened(opened) => Ok(Some(opened)),
-            HostResponse::NotFound => Ok(None),
-            HostResponse::Failed(error) => Err(anyhow!(error)),
+            HostResponse::Failed(error) => anyhow!(error),
+            response => anyhow!("unexpected response of the process host: {response:?}"),
         }
     }
+}
+
+/// Whether a request starts the process host when none runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// For opening a terminal.
+    IfNeeded,
+    /// For the other requests: without a host, there is no terminal.
+    Never,
 }
 
 /// What the terminal of `request` runs, with which environment and where.
@@ -205,6 +286,8 @@ fn spawn_request(
         };
         SpawnRequest {
             terminal_id: id.to_string(),
+            client_id: request.client_id,
+            persistent: request.persistent,
             command,
             arg0: program.arg0,
             cwd,
@@ -222,18 +305,24 @@ struct ProcessHostClient {
 }
 
 impl ProcessHostClient {
+    /// Sends `request`. Without a process host, starts one or answers `NotFound`.
     async fn send(
         self: &Arc<Self>,
         request: HostRequest,
+        start: Start,
         cx: &mut AsyncApp,
     ) -> Result<HostResponse> {
         let this = self.clone();
-        Tokio::spawn_result(cx, async move { this.send_on_tokio(request).await }).await
+        Tokio::spawn_result(cx, async move { this.send_on_tokio(request, start).await }).await
     }
 
-    async fn send_on_tokio(&self, request: HostRequest) -> Result<HostResponse> {
+    async fn send_on_tokio(&self, request: HostRequest, start: Start) -> Result<HostResponse> {
         match control::send(&self.socket, &request).await {
-            Err(error) if is_not_listening(&error) => {}
+            Err(error) if is_not_listening(&error) => {
+                if start == Start::Never {
+                    return Ok(HostResponse::NotFound);
+                }
+            }
             response => return response,
         }
         let _starting = self.start_lock.lock().await;

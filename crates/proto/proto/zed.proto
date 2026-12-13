@@ -535,6 +535,10 @@ message Envelope {
     // conflicts.
     TerminalOpen terminal_open = 9000;
     TerminalOpenResponse terminal_open_response = 9001;
+    TerminalClose terminal_close = 9002;
+    TerminalCloseResponse terminal_close_response = 9003;
+    TerminalList terminal_list = 9004;
+    TerminalListResponse terminal_list_response = 9005;
   }
 
   reserved 87 to 88;

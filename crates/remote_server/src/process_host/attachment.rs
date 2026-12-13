@@ -36,8 +36,8 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the title, foreground process and directory are checked while output flows.
 const METADATA_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_TITLE_LEN: usize = 1024;
-const MAX_CWD_LEN: usize = 4096;
+pub(super) const MAX_TITLE_LEN: usize = 1024;
+pub(super) const MAX_CWD_LEN: usize = 4096;
 
 pub(crate) struct Attachment {
     pub(super) id: u64,
@@ -108,7 +108,7 @@ pub(super) async fn serve(server: Arc<ProcessHost>, stream: UnixStream) -> Resul
         return close(&mut writer, &mut write_buffer, CloseReason::UnknownTerminal).await;
     };
     let attachment = Arc::new(Attachment::new(server.next_attachment_id()));
-    process.attach(attachment.clone());
+    process.attach(attachment.clone(), &attach.client_id);
     log::info!("attached to terminal {}", process.id);
     if let Some(size) = &attach.size {
         server.resize(&process, size_from_proto(Some(size)));
@@ -128,6 +128,7 @@ pub(super) async fn serve(server: Arc<ProcessHost>, stream: UnixStream) -> Resul
             &server,
             &process,
             &attachment,
+            &attach.client_id,
         );
         tokio::select! {
             result = receiver => match result {
@@ -195,6 +196,7 @@ async fn receive_frames(
     server: &ProcessHost,
     process: &Process,
     attachment: &Attachment,
+    client_id: &str,
 ) -> Result<()> {
     while let Some(frame) =
         read_frame::<proto::TerminalClientFrame, _>(reader, buffer, MAX_CLIENT_FRAME_LEN).await?
@@ -206,7 +208,7 @@ async fn receive_frames(
                     "input of {} bytes exceeds the {MAX_INPUT_LEN} bytes limit",
                     input.data.len()
                 );
-                process.write_input(input.data, input.input_seq);
+                process.write_input(input.data, input.input_seq, client_id);
             }
             Some(terminal_client_frame::Frame::Resize(size)) => {
                 server.resize(process, size_from_proto(Some(&size)));
@@ -305,7 +307,7 @@ impl SentMetadata {
 }
 
 /// Removes control characters, which the program chose, and bounds the length.
-fn sanitize(text: &str, max_len: usize) -> String {
+pub(super) fn sanitize(text: &str, max_len: usize) -> String {
     let mut sanitized = String::new();
     for character in text.chars().filter(|character| !character.is_control()) {
         if sanitized.len() + character.len_utf8() > max_len {

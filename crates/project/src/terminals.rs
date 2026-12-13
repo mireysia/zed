@@ -790,6 +790,8 @@ fn open_process_server_terminal(
         worktree_id: command.worktree_id.map(WorktreeId::to_proto),
         // The terminal learns its size once shown, and then resizes the remote one.
         size: None,
+        client_id: String::new(),
+        persistent: false,
     });
     // Opened meanwhile, but attached only once the server has the terminal.
     let stream = remote_client.open_process_stream(cx);

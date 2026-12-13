@@ -9,6 +9,7 @@
 
 mod attachment;
 pub(crate) mod control;
+mod lifecycle;
 mod process;
 pub(crate) mod pty;
 
@@ -32,22 +33,26 @@ use parking_lot::Mutex;
 use rpc::proto;
 use uuid::Uuid;
 
-use control::{HostRequest, HostResponse, OpenedTerminal, SpawnRequest};
+use control::{CloseOutcome, HostRequest, HostResponse, OpenedTerminal, SpawnRequest};
+use lifecycle::{KILL_DELAY, Lifetimes, Reaping};
 use process::Process;
 use pty::PtySize;
 
 /// Running terminals, beyond which opening one fails.
 const MAX_RUNNING_TERMINALS: usize = 32;
-/// Read by the host to bound how long a terminal runs without an attachment.
+/// Read by the host to bound how long a terminal runs without an attachment. As long as VS Code
+/// keeps them: enough for a network failure, or for a client closed a while.
 const DETACHED_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_TERMINAL_DETACHED_SECS";
-const DEFAULT_DETACHED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// How long the final screen and exit status of a terminal can still be attached to.
-const EXITED_RETENTION: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_DETACHED_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+/// Read by the host to bound how long a terminal runs once its client left for good.
+const GOODBYE_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_TERMINAL_GOODBYE_SECS";
+const DEFAULT_GOODBYE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Read by the host to bound how long the screen of an exited terminal is kept.
+const EXITED_RETENTION_ENV_VAR: &str = "ZED_REMOTE_SERVER_TERMINAL_EXITED_SECS";
+const DEFAULT_EXITED_RETENTION: Duration = Duration::from_secs(5 * 60);
 /// Read by the host to bound how long it runs without any terminal.
 const IDLE_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_PROCESS_HOST_IDLE_SECS";
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Between the hangup of a terminal and its kill, for programs that ignore the hangup.
-const KILL_DELAY: Duration = Duration::from_secs(5);
 /// Between the hangup of every terminal and their kill, when nothing can reach the host
 /// anymore.
 const ORPHANED_KILL_DELAY: Duration = Duration::from_secs(1);
@@ -185,7 +190,7 @@ pub(crate) struct ProcessHost {
     /// Starts one terminal at a time, so that two requests for the same id start it once.
     spawn_lock: tokio::sync::Mutex<()>,
     next_attachment_id: AtomicU64,
-    detached_timeout: Duration,
+    lifetimes: Lifetimes,
     idle_timeout: Duration,
     /// Bounds the memory that all terminals can take for their clients, their logs and mirrors.
     memory_budget: usize,
@@ -209,7 +214,11 @@ impl ProcessHost {
             processes: Mutex::default(),
             spawn_lock: tokio::sync::Mutex::new(()),
             next_attachment_id: AtomicU64::new(1),
-            detached_timeout: duration_from_env(DETACHED_TIMEOUT_ENV_VAR, DEFAULT_DETACHED_TIMEOUT),
+            lifetimes: Lifetimes {
+                detached: duration_from_env(DETACHED_TIMEOUT_ENV_VAR, DEFAULT_DETACHED_TIMEOUT),
+                goodbye: duration_from_env(GOODBYE_TIMEOUT_ENV_VAR, DEFAULT_GOODBYE_TIMEOUT),
+                exited: duration_from_env(EXITED_RETENTION_ENV_VAR, DEFAULT_EXITED_RETENTION),
+            },
             idle_timeout: duration_from_env(IDLE_TIMEOUT_ENV_VAR, DEFAULT_IDLE_TIMEOUT),
             memory_budget: (memory_budget_mb as usize).saturating_mul(1024 * 1024),
         }
@@ -244,9 +253,7 @@ impl ProcessHost {
         let requests = tokio::spawn(self.clone().accept_requests(host_listener));
         let streams = tokio::spawn(self.clone().accept_streams(process_listener));
 
-        let period =
-            (self.detached_timeout / 4).clamp(Duration::from_millis(100), Duration::from_secs(10));
-        let mut interval = tokio::time::interval(period);
+        let mut interval = tokio::time::interval(self.lifetimes.check_interval());
         let mut idle_since = Some(Instant::now());
         loop {
             interval.tick().await;
@@ -309,21 +316,80 @@ impl ProcessHost {
                 request.version
             ))
         } else {
-            match request.body {
-                HostRequest::Find { terminal_id } => match parse_id(&terminal_id) {
-                    Ok(id) => match self.process(id) {
-                        Some(process) => HostResponse::Opened(process.opened(false)),
-                        None => HostResponse::NotFound,
-                    },
-                    Err(error) => HostResponse::Failed(format!("{error:#}")),
-                },
-                HostRequest::Spawn(request) => match self.spawn(request).await {
-                    Ok(opened) => HostResponse::Opened(opened),
-                    Err(error) => HostResponse::Failed(format!("{error:#}")),
-                },
-            }
+            self.handle(request.body)
+                .await
+                .unwrap_or_else(|error| HostResponse::Failed(format!("{error:#}")))
         };
         control::write_message(&mut stream, &response).await
+    }
+
+    async fn handle(&self, request: HostRequest) -> Result<HostResponse> {
+        Ok(match request {
+            HostRequest::Open {
+                terminal_id,
+                client_id,
+                persistent,
+            } => match self.process(parse_id(&terminal_id)?) {
+                Some(process) => {
+                    process.set_owner(&client_id, persistent);
+                    HostResponse::Opened(process.opened(false))
+                }
+                None => HostResponse::NotFound,
+            },
+            HostRequest::Spawn(request) => HostResponse::Opened(self.spawn(request).await?),
+            HostRequest::Close {
+                terminal_id,
+                client_id,
+                force,
+            } => HostResponse::Closed(self.close(parse_id(&terminal_id)?, &client_id, force)),
+            HostRequest::List => {
+                let now = Instant::now();
+                let mut terminals = self
+                    .processes
+                    .lock()
+                    .values()
+                    .filter(|process| !process.state.lock().lifecycle.closed)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                terminals.sort_by_key(|process| process.pid);
+                HostResponse::Terminals(terminals.iter().map(|process| process.info(now)).collect())
+            }
+            HostRequest::Goodbye => {
+                let now = Instant::now();
+                for process in self.processes.lock().values() {
+                    process.state.lock().lifecycle.say_goodbye(now);
+                }
+                log::info!("the client left");
+                HostResponse::Done
+            }
+        })
+    }
+
+    /// Ends the terminal `id` for `client_id`, which must own it unless `force` is set: a client
+    /// never ends a terminal that another one took over.
+    fn close(&self, id: Uuid, client_id: &str, force: bool) -> CloseOutcome {
+        let Some(process) = self.process(id) else {
+            return CloseOutcome::Unknown;
+        };
+        if !force && !process.is_owned_by(client_id) {
+            log::info!("terminal {id} not closed: another client owns it");
+            return CloseOutcome::OwnedElsewhere;
+        }
+        log::info!("terminal {id} closed by its client");
+        process.close();
+        tokio::spawn(async move {
+            tokio::time::sleep(KILL_DELAY).await;
+            let mut state = process.state.lock();
+            if state.lifecycle.exited_at.is_none() && !state.lifecycle.kill_sent {
+                state.lifecycle.kill_sent = true;
+                drop(state);
+                log::info!("terminal {} survived its hangup: killing it", process.id);
+                process
+                    .signal(Signal::SIGKILL, proto::terminal_signal::Target::Shell)
+                    .ok();
+            }
+        });
+        CloseOutcome::Closed
     }
 
     /// Starts the terminal of `request`, unless it runs already.
@@ -364,6 +430,7 @@ impl ProcessHost {
             process.program,
             process.pid
         );
+        process.set_owner(&request.client_id, request.persistent);
         self.processes.lock().insert(id, process.clone());
         Ok(process.opened(true))
     }
@@ -461,33 +528,25 @@ impl ProcessHost {
     fn reap(&self, now: Instant) {
         self.processes.lock().retain(|id, process| {
             let mut state = process.state.lock();
-            if let Some(exited_at) = state.exited_at {
-                if now.duration_since(exited_at) < EXITED_RETENTION {
-                    return true;
+            let signal = match state.lifecycle.reaping(now, &self.lifetimes) {
+                Reaping::Keep => return true,
+                Reaping::Free => {
+                    drop(state);
+                    log::info!("terminal {id} freed");
+                    process.release();
+                    return false;
                 }
-                drop(state);
-                log::info!("terminal {id} freed");
-                process.release();
-                return false;
-            }
-            let Some(detached_since) = state.detached_since else {
-                return true;
-            };
-            if now.duration_since(detached_since) < self.detached_timeout {
-                return true;
-            }
-            let signal = match state.hangup_sent_at {
-                None => {
-                    state.hangup_sent_at = Some(now);
+                Reaping::HangUp => {
+                    state.lifecycle.hangup_sent_at = Some(now);
                     Signal::SIGHUP
                 }
-                Some(hangup_sent_at) if now.duration_since(hangup_sent_at) >= KILL_DELAY => {
+                Reaping::Kill => {
+                    state.lifecycle.kill_sent = true;
                     Signal::SIGKILL
                 }
-                Some(_) => return true,
             };
             drop(state);
-            log::info!("terminal {id} detached for too long: sending {signal}");
+            log::info!("terminal {id} left for too long: sending {signal}");
             if let Err(error) = process.signal(signal, proto::terminal_signal::Target::Shell) {
                 log::warn!("terminal {id}: {error:#}");
             }
