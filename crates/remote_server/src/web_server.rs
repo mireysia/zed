@@ -173,7 +173,18 @@ pub struct ServeArgs {
         default_value_t = DEFAULT_TERMINAL_MEMORY_MB
     )]
     terminal_memory_mb: u64,
-    /// Address of the internal health routes (plain HTTP).
+    /// Starts the project server at launch, and the language servers of the workspace before any
+    /// client: `all`, or the languages to start, such as `rust,python`. The language servers run
+    /// the build scripts and macros of the workspace. `0` or nothing turns it off, the default.
+    #[arg(
+        long,
+        env = "ZED_WEB_PREWARM",
+        num_args = 0..=1,
+        default_missing_value = "all"
+    )]
+    prewarm: Option<String>,
+    /// Address of the internal health routes (plain HTTP): `/healthz`, whether `serve` runs, and
+    /// `/readyz`, whether its language servers are ready.
     #[arg(long, env = "ZED_WEB_HEALTH_LISTEN", default_value = "0.0.0.0:8080")]
     health_listen: SocketAddr,
     /// Environment variables passed to the project server and its processes, besides HOME,
@@ -373,8 +384,17 @@ async fn serve(args: ServeArgs) -> Result<()> {
         &shell,
         args.terminal_memory_mb,
     )?;
-    let project_server = ProjectServer::new(workspace.clone(), proxy_environment.clone());
+    let mut project_server = ProjectServer::new(
+        workspace.clone(),
+        proxy_environment.clone(),
+        prewarm_languages(args.prewarm.as_deref()),
+    );
     project_server.replace_leftovers().await?;
+    if project_server.prewarms()
+        && let Err(error) = project_server.start().await
+    {
+        log::error!("starting the project server to prewarm it: {error:#}");
+    }
 
     let (identity, tcp_tls) = if let Some(names) = &self_signed_names {
         let identity = Identity::self_signed_builder()
@@ -667,6 +687,16 @@ fn proxy_environment(
         OsString::from(terminal_memory_mb.to_string()),
     );
     Ok(environment)
+}
+
+/// The languages to prewarm, from the value of `--prewarm`: off when absent or false.
+fn prewarm_languages(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "off" | "no" => None,
+        "1" | "true" | "on" | "yes" => Some("all".to_string()),
+        _ => Some(value.to_string()),
+    }
 }
 
 /// The single `Origin` header of a request, if any.
@@ -1249,7 +1279,7 @@ async fn serve_http(
                 let state = state.clone();
                 async move {
                     Ok::<_, Infallible>(if health {
-                        handle_health_request(&request)
+                        handle_health_request(&state, &request)
                     } else {
                         handle_http_request(&state, request).await
                     })
@@ -1280,11 +1310,50 @@ async fn serve_http(
     }
 }
 
-fn handle_health_request(request: &Request<Incoming>) -> HttpResponse {
+fn handle_health_request(state: &ServerState, request: &Request<Incoming>) -> HttpResponse {
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/healthz") => plain_response(StatusCode::OK, "ok\n"),
+        (&Method::GET, "/readyz") => readiness_response(state),
         _ => plain_response(StatusCode::NOT_FOUND, "not found\n"),
     }
+}
+
+/// Whether the project server and its language servers are ready, as JSON: 200 when they are,
+/// 503 otherwise. Says nothing that the port must hide: no path, token, nor progress message,
+/// which may name parts of the workspace.
+fn readiness_response(state: &ServerState) -> HttpResponse {
+    use crate::project_server_status::{self, ProjectServerStatus};
+
+    // Starting the project server holds the lock for a while: it is not ready meanwhile.
+    let (ready, body) = match state.project_server.try_lock() {
+        Ok(mut project_server) => {
+            let status = std::fs::read(project_server_status::status_file_path(
+                &state.project_server_identifier,
+            ))
+            .ok()
+            .and_then(|contents| serde_json::from_slice::<ProjectServerStatus>(&contents).ok());
+            project_server_status::readiness(
+                project_server.pid(),
+                project_server.generation(),
+                project_server.prewarms(),
+                status.as_ref(),
+                project_server_status::unix_time_ms(std::time::SystemTime::now()),
+            )
+        }
+        Err(_) => (
+            false,
+            serde_json::json!({ "ready": false, "project_server": { "starting": true } }),
+        ),
+    };
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    *response.status_mut() = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    set_header(&mut response, header::CONTENT_TYPE, "application/json");
+    set_header(&mut response, header::CACHE_CONTROL, "no-store");
+    response
 }
 
 async fn handle_http_request(state: &ServerState, request: Request<Incoming>) -> HttpResponse {
@@ -1682,6 +1751,7 @@ mod tests {
             project_server: tokio::sync::Mutex::new(ProjectServer::new(
                 PathBuf::from("/workspace/repo"),
                 BTreeMap::default(),
+                None,
             )),
             project_server_identifier: "web-00000000".to_string(),
             closed_sessions: Mutex::default(),

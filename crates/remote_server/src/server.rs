@@ -4,13 +4,14 @@ mod headless_project;
 mod process_host;
 #[cfg(unix)]
 mod process_server;
+mod project_server_status;
 mod tcp;
 mod web_server;
 
 #[cfg(test)]
 mod remote_editing_tests;
 
-pub use headless_project::{HeadlessAppState, HeadlessProject};
+pub use headless_project::{HeadlessAppState, HeadlessProject, PrewarmLanguages};
 #[cfg(unix)]
 pub use web_server::DebugClientArgs;
 pub use web_server::ServeArgs;
@@ -94,6 +95,10 @@ pub enum Commands {
         /// client takes over the running project, whose worktree stays open.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Opens the workspace and starts its language servers before any client: `all`, or the
+        /// languages to start, such as `rust,python`.
+        #[arg(long, requires = "workspace")]
+        prewarm: Option<String>,
     },
     Proxy {
         #[arg(long)]
@@ -137,6 +142,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             stderr_socket,
             identifier,
             workspace,
+            prewarm,
         } => execute_run(
             log_file,
             pid_file,
@@ -145,6 +151,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             stderr_socket,
             identifier,
             workspace,
+            prewarm,
         ),
         Commands::Proxy {
             identifier,
@@ -830,6 +837,7 @@ pub fn execute_run(
     stderr_socket: PathBuf,
     identifier: Option<String>,
     workspace: Option<PathBuf>,
+    prewarm: Option<String>,
 ) -> Result<()> {
     init_paths()?;
 
@@ -990,7 +998,14 @@ pub fn execute_run(
         handle_crash_files_requests(&project, &session);
         if let Some(workspace) = workspace {
             project.update(cx, |project, cx| {
-                project.serve_successive_clients(channel, workspace, cx)
+                project.serve_successive_clients(channel, workspace, cx);
+                if let Some(identifier) = &identifier {
+                    project
+                        .write_status_file(project_server_status::status_file_path(identifier), cx);
+                }
+                if let Some(prewarm) = prewarm {
+                    project.prewarm(PrewarmLanguages::parse(&prewarm), cx);
+                }
             });
         }
         #[cfg(unix)]

@@ -40,6 +40,8 @@ pub(super) struct ProjectServer {
     identifier: String,
     workspace: PathBuf,
     environment: BTreeMap<OsString, OsString>,
+    /// The languages that the project server starts the language servers of, before any client.
+    prewarm: Option<String>,
     process: Option<Child>,
     /// Counts the starts of the project server.
     generation: u64,
@@ -54,11 +56,16 @@ pub(super) enum Admission {
 }
 
 impl ProjectServer {
-    pub(super) fn new(workspace: PathBuf, environment: BTreeMap<OsString, OsString>) -> Self {
+    pub(super) fn new(
+        workspace: PathBuf,
+        environment: BTreeMap<OsString, OsString>,
+        prewarm: Option<String>,
+    ) -> Self {
         Self {
             identifier: project_server_identifier(&workspace),
             workspace,
             environment,
+            prewarm,
             process: None,
             generation: 0,
             owner: None,
@@ -67,6 +74,22 @@ impl ProjectServer {
 
     pub(super) fn identifier(&self) -> &str {
         &self.identifier
+    }
+
+    pub(super) fn prewarms(&self) -> bool {
+        self.prewarm.is_some()
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn pid(&mut self) -> Option<u32> {
+        if self.is_running() {
+            self.process.as_ref().and_then(Child::id)
+        } else {
+            None
+        }
     }
 
     /// Decides whether `client` may open a session, starting the project server for a new
@@ -148,7 +171,11 @@ impl ProjectServer {
             .arg("--identifier")
             .arg(&self.identifier)
             .arg("--workspace")
-            .arg(&self.workspace)
+            .arg(&self.workspace);
+        if let Some(prewarm) = &self.prewarm {
+            command.arg("--prewarm").arg(prewarm);
+        }
+        command
             // The environment of the sessions' proxies, which a project server started by a
             // proxy would get.
             .env_clear()

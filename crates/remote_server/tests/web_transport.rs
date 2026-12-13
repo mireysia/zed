@@ -601,3 +601,87 @@ async fn proxies_without_reconnect_still_replace_the_project_server() -> Result<
     }
     Ok(())
 }
+
+/// With `--prewarm`, the project server starts with `serve` and opens the workspace before any
+/// client: the first one finds it running, the worktree scanned.
+#[tokio::test(flavor = "multi_thread")]
+async fn prewarmed_project_server_is_ready_before_any_client() -> Result<()> {
+    // No language matches, so that the test downloads no language server.
+    let server = TestServer::start_with(&[], &["--prewarm", "no-such-language"]).await?;
+    let readiness_url = format!("http://127.0.0.1:{}/readyz", server.health_port);
+    let mut readiness = serde_json::Value::Null;
+    wait_until_async(
+        async || {
+            readiness = serde_json::from_str(&reqwest_get(&readiness_url).await?)?;
+            Ok(readiness["ready"] == true)
+        },
+        "the prewarmed project server is ready",
+    )
+    .await?;
+    let pid = server
+        .project_server_pid()
+        .context("the project server started before any client")?;
+    assert_eq!(readiness["project_server"]["pid"], pid);
+    assert_eq!(readiness["prewarm"]["state"], "done");
+
+    let mut session = greet(&server, "it-prewarm").await?;
+    session
+        .send(
+            proto::AddWorktree {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                path: server.workspace.path().to_string_lossy().into_owned(),
+                visible: true,
+            }
+            .into_envelope(1, None, None),
+        )
+        .await?;
+    let mut entries = std::collections::HashSet::new();
+    let mut answered = false;
+    loop {
+        let envelope = session.receive().await?;
+        match envelope.payload {
+            Some(proto::envelope::Payload::AddWorktreeResponse(_))
+                if envelope.responding_to == Some(1) =>
+            {
+                answered = true;
+            }
+            Some(proto::envelope::Payload::UpdateWorktree(update)) => {
+                entries.extend(update.updated_entries.iter().map(|entry| entry.id));
+                if update.is_last_update {
+                    break;
+                }
+            }
+            Some(proto::envelope::Payload::Error(error)) => {
+                anyhow::bail!("server error: {}", error.message)
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        answered,
+        "the worktree is added before its snapshot is sent"
+    );
+    assert_eq!(entries.len(), 2, "the workspace and its main.rs");
+    assert_eq!(server.project_server_pid(), Some(pid));
+    Ok(())
+}
+
+async fn wait_until_async(
+    mut condition: impl AsyncFnMut() -> Result<bool>,
+    what: &str,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match condition().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) if started.elapsed() > TIMEOUT => return Err(error),
+            Err(_) => {}
+        }
+        anyhow::ensure!(
+            started.elapsed() < TIMEOUT,
+            "timed out waiting until {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}

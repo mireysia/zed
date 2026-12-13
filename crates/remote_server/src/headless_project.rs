@@ -1,4 +1,7 @@
+mod prewarm;
 mod successive_clients;
+
+pub use prewarm::PrewarmLanguages;
 
 use crate::global_skills::GlobalSkills;
 use anyhow::{Context as _, Result, anyhow};
@@ -89,6 +92,8 @@ pub struct HeadlessProject {
     _search_buffer_sender: Task<()>,
     _resource_settings_subscriptions: [gpui::Subscription; 2],
     successive_clients: Option<successive_clients::SuccessiveClients>,
+    prewarm: Option<prewarm::Prewarm>,
+    status_writer: Option<Task<()>>,
 }
 
 #[derive(settings::RegisterSetting)]
@@ -522,6 +527,8 @@ impl HeadlessProject {
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
             successive_clients: None,
+            prewarm: None,
+            status_writer: None,
         }
     }
 

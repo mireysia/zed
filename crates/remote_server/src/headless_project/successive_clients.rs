@@ -61,6 +61,10 @@ impl HeadlessProject {
         self.forget_client(cx);
     }
 
+    pub(crate) fn served_workspace(&self) -> Option<PathBuf> {
+        Some(self.successive_clients.as_ref()?.workspace.clone())
+    }
+
     /// Whether `worktree` is the one of the served workspace, which no client removes.
     pub(crate) fn is_workspace_worktree(&self, worktree: &Worktree) -> bool {
         self.successive_clients
@@ -190,6 +194,26 @@ impl HeadlessProject {
         }
         if let Some(successive_clients) = &mut self.successive_clients {
             successive_clients.kept_buffers = kept_buffers;
+        }
+    }
+
+    /// Keeps `buffer` open in its language servers for as long as the project server runs.
+    pub(crate) fn pin_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        registration: OpenLspBufferHandle,
+        cx: &Context<Self>,
+    ) {
+        let buffer_id = buffer.read(cx).remote_id();
+        if let Some(successive_clients) = &mut self.successive_clients {
+            successive_clients.kept_buffers.insert(
+                buffer_id,
+                KeptBuffer {
+                    buffer,
+                    _registration: registration,
+                    pinned: true,
+                },
+            );
         }
     }
 
