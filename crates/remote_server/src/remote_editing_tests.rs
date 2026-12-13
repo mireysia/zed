@@ -4069,6 +4069,298 @@ async fn test_adding_a_worktree_again_reuses_it(
 }
 
 #[gpui::test]
+async fn test_a_new_client_takes_over_a_warm_project_server(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project": {
+                "README.md": "# project",
+                "lib.rs": "fn one() -> usize { 1 }",
+            },
+            "other": {
+                "notes.txt": "notes",
+            },
+        }),
+    )
+    .await;
+    let (project_a, headless, server) =
+        init_successive_clients_test(&fs, path!("/code/project"), cx, server_cx).await;
+    let capabilities = lsp::ServerCapabilities {
+        completion_provider: Some(lsp::CompletionOptions::default()),
+        ..lsp::ServerCapabilities::default()
+    };
+    register_fake_rust_analyzer(&project_a, &capabilities, cx);
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName(SharedString::from("rust-analyzer")),
+            capabilities.clone(),
+            Some(Box::new(|fake_server| {
+                fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+                    |_, _| async move {
+                        Ok(Some(CompletionResponse::Array(vec![lsp::CompletionItem {
+                            label: "boop".to_string(),
+                            ..lsp::CompletionItem::default()
+                        }])))
+                    },
+                );
+            })),
+        )
+    });
+
+    let worktree_id = project_a
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (_buffer_a, _handle_a) = project_a
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .unwrap();
+    fake_servers
+        .next()
+        .await
+        .expect("the language server starts");
+    let readme_a = project_a
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("README.md")), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    readme_a.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "unsaved\n")], None, cx)
+    });
+    cx.run_until_parked();
+
+    // The first client leaves a prompt unanswered.
+    let prompts = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|cx| {
+        let prompts = prompts.clone();
+        cx.subscribe(&project_a, move |_, event, _| {
+            if let project::Event::LanguageServerPrompt(prompt) = event {
+                prompts.borrow_mut().push(prompt.clone());
+            }
+        })
+    });
+    let session = headless.read_with(server_cx, |headless, _| headless.session.clone());
+    let pending_prompt =
+        server_cx
+            .background_executor
+            .spawn(session.request(proto::LanguageServerPromptRequest {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                actions: vec!["OK".to_string()],
+                level: Some(proto::language_server_prompt_request::Level::Info(
+                    proto::language_server_prompt_request::Info {},
+                )),
+                lsp_name: "rust-analyzer".to_string(),
+                message: "pending".to_string(),
+            }));
+    cx.run_until_parked();
+    server_cx.run_until_parked();
+    assert_eq!(prompts.borrow().len(), 1);
+
+    // Another client connects, as after a page reload: the first one is taken over.
+    cx_b.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    let (options_b, _) = server.new_client(cx_b, server_cx);
+    let client_b = RemoteClient::connect_mock(options_b, cx_b).await;
+    let project_b = build_project(client_b, cx_b);
+    register_fake_rust_analyzer(&project_b, &capabilities, cx_b);
+    assert!(
+        pending_prompt.await.is_err(),
+        "a request to the first client fails"
+    );
+
+    // Settings change before the new client opens anything: the language server keeps running.
+    server_cx.update_global(|store: &mut SettingsStore, cx| {
+        store.set_user_settings(r#"{ "tab_size": 2 }"#, cx).unwrap();
+    });
+    server_cx.run_until_parked();
+
+    let worktree_b = project_b
+        .update(cx_b, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0;
+    cx_b.run_until_parked();
+    server_cx.run_until_parked();
+    cx_b.run_until_parked();
+    assert_eq!(
+        worktree_b.read_with(cx_b, |worktree, _| worktree.id()),
+        worktree_id
+    );
+    assert_eq!(
+        worktree_b.read_with(cx_b, |worktree, _| worktree
+            .entries(true, 0)
+            .map(|entry| entry.path.as_unix_str().to_string())
+            .collect::<Vec<_>>()),
+        ["", "README.md", "lib.rs"]
+    );
+    assert_eq!(
+        headless.read_with(server_cx, |headless, cx| headless
+            .worktree_store
+            .read(cx)
+            .worktrees()
+            .count()),
+        1
+    );
+    let lsp_store_b = project_b.read_with(cx_b, |project, _| project.lsp_store());
+    assert_eq!(
+        lsp_store_b.read_with(cx_b, |lsp_store, _| lsp_store
+            .language_server_statuses()
+            .map(|(_, status)| status.name.to_string())
+            .collect::<Vec<_>>()),
+        ["rust-analyzer"],
+        "the new client hears of the running language server"
+    );
+
+    let readme_b = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("README.md")), cx)
+        })
+        .await
+        .unwrap();
+    cx_b.run_until_parked();
+    assert_eq!(
+        readme_b.read_with(cx_b, |buffer, _| (buffer.text(), buffer.is_dirty())),
+        ("unsaved\n# project".to_string(), true),
+        "the changes that the first client did not save are kept"
+    );
+    // The new client edits on top of them, as another replica of the same history.
+    readme_b.update(cx_b, |buffer, cx| buffer.edit([(0..0, "more ")], None, cx));
+    cx_b.run_until_parked();
+    server_cx.run_until_parked();
+    let server_readme = headless.read_with(server_cx, |headless, cx| {
+        let buffer_id = readme_b.read_with(cx_b, |buffer, _| buffer.remote_id());
+        headless.buffer_store.read(cx).get(buffer_id).unwrap()
+    });
+    assert_eq!(
+        server_readme.read_with(server_cx, |buffer, _| buffer.text()),
+        "more unsaved\n# project"
+    );
+
+    let (buffer_b, _handle_b) = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .unwrap();
+    cx_b.run_until_parked();
+    assert_eq!(
+        buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
+        "fn one() -> usize { 1 }",
+        "a buffer opens with what the disk has"
+    );
+    assert!(
+        fake_servers.next().now_or_never().is_none(),
+        "the language server did not start again"
+    );
+
+    let completions = project_b
+        .update(cx_b, |project, cx| {
+            project.completions(
+                &buffer_b,
+                Point::new(0, 3),
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::INVOKED,
+                    trigger_character: None,
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        completions
+            .into_iter()
+            .flat_map(|response| response.completions)
+            .map(|completion| completion.label.text)
+            .collect::<Vec<_>>(),
+        ["boop"]
+    );
+
+    // The new client counts worktree ids from its own start, where the first worktree is.
+    let other_worktree_id = project_b
+        .update(cx_b, |project, cx| {
+            project.find_or_create_worktree(path!("/code/other"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0
+        .read_with(cx_b, |worktree, _| worktree.id());
+    assert_ne!(other_worktree_id, worktree_id);
+    assert_eq!(
+        headless.read_with(server_cx, |headless, cx| headless
+            .worktree_store
+            .read(cx)
+            .worktrees()
+            .count()),
+        2
+    );
+}
+
+#[gpui::test]
+async fn test_a_project_server_of_successive_clients_outlives_their_goodbye(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code/project"), json!({ "README.md": "# project" }))
+        .await;
+    let (project_a, headless, server) =
+        init_successive_clients_test(&fs, path!("/code/project"), cx, server_cx).await;
+    let worktree_id = project_a
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+
+    // Releasing the project says goodbye to the server, as quitting Zed does.
+    cx.update(|_| drop(project_a));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    server_cx.run_until_parked();
+
+    cx_b.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    let (options_b, _) = server.new_client(cx_b, server_cx);
+    let project_b = build_project(RemoteClient::connect_mock(options_b, cx_b).await, cx_b);
+    let worktree_b = project_b
+        .update(cx_b, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0;
+    cx_b.run_until_parked();
+    assert_eq!(
+        worktree_b.read_with(cx_b, |worktree, _| worktree.id()),
+        worktree_id
+    );
+    assert_eq!(
+        worktree_b.read_with(cx_b, |worktree, _| worktree.entries(true, 0).count()),
+        2
+    );
+    drop(headless);
+}
+
+#[gpui::test]
 async fn test_removing_missing_worktree_does_not_send_project_update(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
@@ -8224,6 +8516,62 @@ async fn init_test_with_connection_config(
         })
         .detach();
     (project, headless)
+}
+
+/// Like [`init_test`], with a project server that serves successive clients and keeps the
+/// worktree of `workspace`, as under `zed-web-server serve`. The server connects the next
+/// clients.
+async fn init_successive_clients_test(
+    server_fs: &Arc<FakeFs>,
+    workspace: &str,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) -> (Entity<Project>, Entity<HeadlessProject>, remote::MockServer) {
+    cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+
+    let (options, server, _) = RemoteClient::fake_server_for_successive_clients(cx, server_cx);
+    let session = server.channel().proto_client();
+    let languages = Arc::new(LanguageRegistry::new(cx.executor()));
+    server_cx.update(HeadlessProject::init);
+    let headless = server_cx.new(|cx| {
+        let mut headless = HeadlessProject::new(
+            crate::HeadlessAppState {
+                session: session.clone(),
+                fs: server_fs.clone(),
+                http_client: Arc::new(BlockedHttpClient),
+                managed_resources: HeadlessProject::create_managed_resources(session, cx),
+                languages,
+                extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        );
+        headless.serve_successive_clients(server.channel(), PathBuf::from(workspace), cx);
+        headless
+    });
+
+    let client = RemoteClient::connect_mock(options, cx).await;
+    (build_project(client, cx), headless, server)
+}
+
+fn register_fake_rust_analyzer(
+    project: &Entity<Project>,
+    capabilities: &lsp::ServerCapabilities,
+    cx: &mut TestAppContext,
+) {
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: capabilities.clone(),
+                ..FakeLspAdapter::default()
+            },
+        );
+    });
 }
 
 #[ctor::ctor(unsafe)]

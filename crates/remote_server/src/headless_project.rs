@@ -1,3 +1,5 @@
+mod successive_clients;
+
 use crate::global_skills::GlobalSkills;
 use anyhow::{Context as _, Result, anyhow};
 use client::ProjectId;
@@ -86,6 +88,7 @@ pub struct HeadlessProject {
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
     _resource_settings_subscriptions: [gpui::Subscription; 2],
+    successive_clients: Option<successive_clients::SuccessiveClients>,
 }
 
 #[derive(settings::RegisterSetting)]
@@ -518,6 +521,7 @@ impl HeadlessProject {
             _global_skills: global_skills,
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
+            successive_clients: None,
         }
     }
 
@@ -726,6 +730,8 @@ impl HeadlessProject {
             }
         };
 
+        let sends_state = this.update(&mut cx, |this, cx| this.start_adding_worktree(cx));
+
         // A second worktree of the same directory would scan and watch it twice, and start its
         // language servers twice.
         let existing_worktree = this.read_with(&cx, |this, cx| {
@@ -748,20 +754,18 @@ impl HeadlessProject {
                     this.worktree_store.update(cx, |worktree_store, cx| {
                         worktree_store.send_project_updates(cx);
                     });
+                    if sends_state {
+                        this.send_state_to_new_client(cx);
+                    }
                 });
             })
             .detach();
             return Ok(response);
         }
 
-        let next_worktree_id = this
-            .update(&mut cx, |this, cx| {
-                this.worktree_store
-                    .update(cx, |worktree_store, _| worktree_store.next_worktree_id())
-            })
-            .await?;
-        let worktree = this
-            .read_with(&cx.clone(), |this, _| {
+        let worktree = async {
+            let next_worktree_id = Self::allocate_worktree_id(&this, &mut cx).await?;
+            this.read_with(&cx.clone(), |this, _| {
                 Worktree::local(
                     Arc::from(canonicalized.as_path()),
                     message.payload.visible,
@@ -772,7 +776,18 @@ impl HeadlessProject {
                     &mut cx,
                 )
             })
-            .await?;
+            .await
+        }
+        .await;
+        let worktree = match worktree {
+            Ok(worktree) => worktree,
+            Err(error) => {
+                if sends_state {
+                    this.update(&mut cx, |this, _| this.adding_worktree_failed());
+                }
+                return Err(error);
+            }
+        };
 
         let response = this.read_with(&cx, |_, cx| {
             Self::add_worktree_response(worktree.read(cx), &canonicalized)
@@ -795,11 +810,44 @@ impl HeadlessProject {
                 this.worktree_store.update(cx, |worktree_store, cx| {
                     worktree_store.add(&worktree, cx);
                 });
+                if sends_state {
+                    this.send_state_to_new_client(cx);
+                }
             });
         })
         .detach();
 
         Ok(response)
+    }
+
+    /// Asks the client for the id of a new worktree.
+    async fn allocate_worktree_id(this: &Entity<Self>, cx: &mut AsyncApp) -> Result<WorktreeId> {
+        // A project server that serves successive clients keeps worktrees whose ids a previous
+        // client allocated, while each client counts from its own start: it asks again until the
+        // id is free.
+        let attempts = this.read_with(cx, |this, cx| {
+            this.worktree_store.read(cx).worktrees().count()
+        }) + 1;
+        for _ in 0..attempts {
+            let worktree_id = this
+                .update(cx, |this, cx| {
+                    this.worktree_store
+                        .update(cx, |worktree_store, _| worktree_store.next_worktree_id())
+                })
+                .await?;
+            let taken = this.read_with(cx, |this, cx| {
+                this.worktree_store
+                    .read(cx)
+                    .worktree_for_id(worktree_id, cx)
+                    .is_some()
+            });
+            if !taken {
+                return Ok(worktree_id);
+            }
+        }
+        Err(anyhow!(
+            "the client allocated {attempts} worktree ids that are all taken"
+        ))
     }
 
     fn add_worktree_response(
@@ -823,6 +871,16 @@ impl HeadlessProject {
     ) -> Result<proto::Ack> {
         let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
         this.update(&mut cx, |this, cx| {
+            // The next client will want it, with its language servers running.
+            let is_workspace = this
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(worktree_id, cx)
+                .is_some_and(|worktree| this.is_workspace_worktree(worktree.read(cx)));
+            if is_workspace {
+                log::info!("keeping the worktree of the served workspace that a client released");
+                return;
+            }
             this.worktree_store.update(cx, |worktree_store, cx| {
                 worktree_store.remove_worktree(worktree_id, cx);
             });
@@ -1478,11 +1536,13 @@ impl HeadlessProject {
         // the client left.
         #[cfg(unix)]
         let goodbye = this.update(&mut cx, |this, cx| this.process_server.say_goodbye(cx));
-        #[cfg(not(unix))]
-        drop(this);
         cx.spawn(async move |cx| {
             #[cfg(unix)]
             goodbye.await;
+            // Under `zed-web-server serve`, the next client finds the project server running.
+            if this.update(cx, |this, cx| this.client_left(cx)) {
+                return;
+            }
             cx.update(|cx| {
                 // TODO: This is a hack, because in a headless project, shutdown isn't executed
                 // when calling quit, but it should be.

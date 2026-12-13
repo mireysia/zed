@@ -37,7 +37,7 @@ use release_channel::{AppCommitSha, AppVersion, RELEASE_CHANNEL, ReleaseChannel}
 #[cfg(unix)]
 use remote::command::RemoteCommand;
 use remote::{
-    RemoteClient,
+    ServerChannel,
     json_log::LogRecord,
     protocol::{read_message, write_message},
     proxy::ProxyLaunchError,
@@ -90,6 +90,10 @@ pub enum Commands {
         /// terminals.
         #[arg(long)]
         identifier: Option<String>,
+        /// Serves this workspace to successive clients, as `zed-web-server serve` does: a new
+        /// client takes over the running project, whose worktree stays open.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     Proxy {
         #[arg(long)]
@@ -132,6 +136,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             stdout_socket,
             stderr_socket,
             identifier,
+            workspace,
         } => execute_run(
             log_file,
             pid_file,
@@ -139,6 +144,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             stdout_socket,
             stderr_socket,
             identifier,
+            workspace,
         ),
         Commands::Proxy {
             identifier,
@@ -610,12 +616,16 @@ impl ServerListeners {
     }
 }
 
+/// Serves the connections of clients, one at a time. When `serves_successive_clients`, a
+/// connection whose first message is the greeting of a client that just started serves that new
+/// client, instead of resuming the session of the previous one.
 fn start_server(
     listeners: ServerListeners,
     log_rx: Receiver<Vec<u8>>,
     cx: &mut App,
     is_wsl_interop: bool,
-) -> AnyProtoClient {
+    serves_successive_clients: bool,
+) -> ServerChannel {
     // This is the server idle timeout. If no connection comes in this timeout, the server will shut down.
     // `zed-web-server serve` can change it, or disable it with 0, through the environment.
     let idle_timeout = match std::env::var(web_server::IDLE_TIMEOUT_ENV_VAR)
@@ -627,9 +637,10 @@ fn start_server(
         None => Some(std::time::Duration::from_secs(10 * 60)),
     };
 
-    let (incoming_tx, incoming_rx) = mpsc::unbounded::<Envelope>();
+    let (mut incoming_tx, incoming_rx) = mpsc::unbounded::<Envelope>();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<Envelope>();
     let (app_quit_tx, mut app_quit_rx) = mpsc::unbounded::<()>();
+    let channel = ServerChannel::new(incoming_rx, outgoing_tx, cx, "server", is_wsl_interop);
 
     cx.on_app_quit(move |_| {
         let mut app_quit_tx = app_quit_tx.clone();
@@ -640,7 +651,9 @@ fn start_server(
     })
     .detach();
 
-    cx.spawn(async move |cx| {
+    cx.spawn({
+        let channel = channel.clone();
+        async move |cx| {
         loop {
             let streams = futures::future::join3(
                 listeners.stdin.accept(),
@@ -702,6 +715,36 @@ fn start_server(
             let mut input_buffer = Vec::new();
             let mut output_buffer = Vec::new();
 
+            if serves_successive_clients {
+                // Read before anything is written: what was meant for the previous client must
+                // not reach a new one.
+                let first_message = select_biased! {
+                    _ = app_quit_rx.next().fuse() => return anyhow::Ok(()),
+                    message = read_message(&mut stdin_stream, &mut input_buffer).fuse() => message,
+                };
+                let first_message = match first_message {
+                    Ok(message) => message,
+                    Err(error) => {
+                        log::warn!("a connection closed before its first message: {error:?}");
+                        continue;
+                    }
+                };
+                if ServerChannel::is_new_client_greeting(&first_message) {
+                    log::info!("serving a new client");
+                    let (new_incoming_tx, new_incoming_rx) = mpsc::unbounded::<Envelope>();
+                    let (new_outgoing_tx, new_outgoing_rx) = mpsc::unbounded::<Envelope>();
+                    cx.update(|cx| channel.serve_new_client(new_incoming_rx, new_outgoing_tx, cx));
+                    incoming_tx = new_incoming_tx;
+                    outgoing_rx = new_outgoing_rx;
+                } else {
+                    log::info!("resuming the session of the client");
+                }
+                if let Err(error) = incoming_tx.unbounded_send(first_message) {
+                    log::error!("failed to send message to application: {error:?}. exiting.");
+                    break;
+                }
+            }
+
             let stdin_task = cx.background_spawn({
                 let incoming_tx = incoming_tx.clone();
                 async move {
@@ -754,10 +797,11 @@ fn start_server(
             }
         }
         anyhow::Ok(())
+        }
     })
     .detach();
 
-    RemoteClient::proto_client_from_channels(incoming_rx, outgoing_tx, cx, "server", is_wsl_interop)
+    channel
 }
 
 fn init_paths() -> anyhow::Result<()> {
@@ -785,6 +829,7 @@ pub fn execute_run(
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
     identifier: Option<String>,
+    workspace: Option<PathBuf>,
 ) -> Result<()> {
     init_paths()?;
 
@@ -881,7 +926,8 @@ pub fn execute_run(
         };
 
         log::info!("gpui app started, initializing server");
-        let session = start_server(listeners, log_rx, cx, is_wsl_interop);
+        let channel = start_server(listeners, log_rx, cx, is_wsl_interop, workspace.is_some());
+        let session = channel.proto_client();
         init_telemetry_forwarding(session.clone(), cx);
         trusted_worktrees::init(HashMap::default(), cx);
 
@@ -942,6 +988,11 @@ pub fn execute_run(
         });
 
         handle_crash_files_requests(&project, &session);
+        if let Some(workspace) = workspace {
+            project.update(cx, |project, cx| {
+                project.serve_successive_clients(channel, workspace, cx)
+            });
+        }
         #[cfg(unix)]
         if let Some(identifier) = identifier {
             project.read(cx).process_server.use_process_host(identifier);
@@ -1604,7 +1655,8 @@ mod tests {
             let (log_tx, log_rx) = async_channel::unbounded();
 
             let handler = cx.new(|_| ());
-            let server = cx.update(|cx| start_server(listeners, log_rx, cx, false));
+            let server =
+                cx.update(|cx| start_server(listeners, log_rx, cx, false, false).proto_client());
             server.add_request_handler::<proto::Ping, _, _, _>(
                 handler.downgrade(),
                 |_, _, _| async { Ok(proto::Ack {}) },
@@ -1667,7 +1719,8 @@ mod tests {
             let (_log_tx, log_rx) = async_channel::unbounded();
             let (ping_tx, mut ping_rx) = mpsc::unbounded();
             let handler = cx.new(|_| ());
-            let server = cx.update(|cx| start_server(listeners, log_rx, cx, false));
+            let server =
+                cx.update(|cx| start_server(listeners, log_rx, cx, false, false).proto_client());
             server.add_request_handler::<proto::Ping, _, _, _>(
                 handler.downgrade(),
                 move |_, _, _| {

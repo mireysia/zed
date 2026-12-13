@@ -5774,7 +5774,7 @@ impl LspStore {
         self.buffer_reload_tasks.insert(buffer_id, task);
     }
 
-    pub(crate) fn register_buffer_with_language_servers(
+    pub fn register_buffer_with_language_servers(
         &mut self,
         buffer: &Entity<Buffer>,
         only_register_servers: HashSet<LanguageServerSelector>,
@@ -10561,6 +10561,16 @@ impl LspStore {
 
     pub fn disconnected_from_host(&mut self) {
         self.downstream_client.take();
+    }
+
+    /// Drops the LSP requests of downstream clients that still run. Their answers carry the ids
+    /// that the client gave its requests, which another client may give its own: a project server
+    /// that serves a new client must not send them.
+    pub fn drop_downstream_lsp_requests(&mut self) {
+        for lsp_data in self.lsp_data.values_mut() {
+            lsp_data.lsp_requests.clear();
+            lsp_data.chunk_lsp_requests.clear();
+        }
     }
 
     pub fn disconnected_from_ssh_remote(&mut self) {
