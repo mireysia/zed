@@ -191,8 +191,18 @@ case "${1:-help}" in
             exit 1
         fi
         start_workspace
+        # The reference for the web client's count of the worktree's entries: the same scan, as
+        # the debug client counts it. It takes over the session of any other client.
+        entries=$("${compose[@]}" run --rm -T wt-client handshake 2>&1 \
+            | sed -n 's/.*scanned: \([0-9][0-9]*\) entries.*/\1/p')
+        if [[ -z "$entries" ]]; then
+            echo "wt-client handshake did not scan the workspace: ./dev.sh handshake tells why" >&2
+            exit 1
+        fi
+        echo "wt-client handshake: ${entries} entries in the worktree"
         # The tests read the token from the zed-token secret: it never reaches the output.
-        "${compose[@]}" --profile e2e run --rm --build e2e "${@:2}"
+        "${compose[@]}" --profile e2e run --rm --build -e ZED_WEB_E2E_ENTRIES="$entries" e2e \
+            "${@:2}"
         ;;
     info) info ;;
     logs) "${compose[@]}" logs -f ws-demo ;;

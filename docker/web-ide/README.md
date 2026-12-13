@@ -140,10 +140,10 @@ E9, below. The debugger is not expected before E12: Zed shows an explicit error.
 Runs `crates/remote_server/tests/web_transport.rs` (real WebTransport exchanges on loopback:
 tickets, probe, resumption, take-over, oversized message, stream types),
 `crates/remote_server/tests/process_server.rs` (terminals, see E8 and E9), and the unit tests of
-the `web_server`, `process_server`, `web_transport` and `process_stream` modules, of the terminal
-mirror and of the remote terminal of Zed. It ends with
-`cargo check --target wasm32-unknown-unknown --package zed_web`: what the web client compiles for
-wasm must not regress.
+the `web_server`, `process_server`, `web_transport` and `process_stream` modules, of the stream
+framing (`remote_codec`), of the terminal mirror and of the remote terminal of Zed. It ends with
+`cargo check --target wasm32-unknown-unknown`, for `zed_web`, then for `remote` and
+`remote_codec` on their own: what the web client compiles for wasm must not regress.
 
 ### E7 — Resumption and take-over
 
@@ -304,6 +304,54 @@ neither WebTransport nor WebGPU would work there, and Chromium may send QUIC for
 `::1`, where the server, bound to `0.0.0.0`, does not listen. There is no GPU in the container:
 the tests open `?backend=webgl`, which SwiftShader renders. The token comes from the `zed-token`
 secret and is only typed into the page; the tests record no trace, screenshot or video.
+
+### E15 — The web client's session
+
+Build the web client and start the workspace as for E14, then open `http://localhost:4433/` and
+type the token. After the pre-test, the web client opens a project session through
+`RemoteClient`, as Zed desktop does, adds `/workspace/repo` as a worktree and counts its entries.
+The status bar under the gallery says `connected — worktree repo, N files`, or why the
+connection failed: ticket refused, session refused, connection lost, or another client took
+over.
+
+The text is drawn in the canvas: `#status` carries the same state, for tests and for the
+curious.
+
+- `data-connection`: `connecting`, `connected` once the session is up and the worktree scanned,
+  or `failed`;
+- `data-worktree`, `data-entries` (files and directories, the root included) and `data-files`;
+- `data-connection-error` (`ticket-refused`, `session-failed` or `disconnected`) and
+  `data-connection-message`;
+- `data-connected-ms`, from navigation to `connected`, without the time spent typing the token.
+
+The console gets a line `[zed] connected — worktree repo, N files (M entries) in T ms`.
+
+The browser keeps a random session identifier in its `localStorage`
+(`dev-browser-<8 hex digits>` in the server logs): every page load replaces the browser's
+project server (`reconnect: false`) instead of leaving one more behind.
+
+By hand:
+
+- `docker compose exec ws-demo touch /workspace/repo/new.rs`: `data-entries` and the status bar
+  count one more entry;
+- a second tab takes the server over: the first one says that another client took over and does
+  not reconnect. The server closes a session by closing its QUIC connection, whose code browsers
+  do not expose: the page asks why with `POST /zed/ticket/status`, which now returns the
+  `close_code` of the sessions it closed in the last minute;
+- Zed desktop and the browser take the server from each other the same way: each one stops when
+  the other takes over;
+- `./dev.sh cut 10`: the client reconnects (`Reconnecting to …`, then `connected` again);
+- `./dev.sh degrade`: write down `data-connected-ms`, then `./dev.sh restore`;
+- Firefox and Safari.
+
+`./dev.sh e2e` runs two more tests. It first runs `wt-client handshake`, and passes the number of
+entries it counted to the tests (`ZED_WEB_E2E_ENTRIES`): the reference is the same scan, on the
+same server.
+
+- connection: after the pre-test, `data-connection` becomes `connected`, `data-worktree` `repo`,
+  and `data-entries` the number `wt-client` counted;
+- take-over: a second page takes the server over; the first one stops with the take-over reason,
+  and the second one is still connected 5 s later.
 
 ## Build caches
 

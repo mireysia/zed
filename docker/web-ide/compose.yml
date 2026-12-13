@@ -96,8 +96,10 @@ services:
       ws-demo:
         condition: service_healthy
 
-  # Integration tests of the server, on Linux, and the check that the web client still compiles
-  # for wasm: `docker compose run --rm tests`.
+  # Integration tests of the server, on Linux, and the check that the web client and the crates
+  # it connects with still compile for wasm: `docker compose run --rm tests`. `remote` is checked
+  # on its own too: features unify across the packages of one command, which could hide what it
+  # needs.
   tests:
     build:
       context: ../..
@@ -119,9 +121,11 @@ services:
         && cargo test --package remote_server --features debug-embed --lib -- web_server
         process_server
         && cargo test --package remote --lib -- web_transport process_stream
+        && cargo test --package remote_codec
         && cargo test --package terminal --features mirror --lib -- mirror snapshot
         remote_process
         && cargo check --target wasm32-unknown-unknown --package zed_web
+        && cargo check --target wasm32-unknown-unknown --package remote --package remote_codec
     volumes:
       - ../..:/src:ro
       - cargo-registry:/usr/local/cargo/registry

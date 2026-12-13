@@ -3,10 +3,8 @@
 // trip time before loading Zed, and says that UDP is blocked when it is, without loading Zed.
 const { test, expect } = require("@playwright/test");
 const { execFileSync } = require("node:child_process");
-const { readFileSync } = require("node:fs");
+const { report, submitToken } = require("./helpers");
 
-// Only ever typed into the page's password field: never printed.
-const token = readFileSync("/run/secrets/zed-token", "utf8").trim();
 // On loopback only, so that the Mac's clients of the bench keep working during the test.
 const UDP_RULE = ["INPUT", "-i", "lo", "-p", "udp", "--dport", "4433", "-j"];
 
@@ -36,21 +34,6 @@ function watchModuleRequests(page) {
         }
     });
     return requests;
-}
-
-async function submitToken(page) {
-    await page.goto("/?backend=webgl");
-    const status = page.locator("#status");
-    await expect(status).toHaveAttribute("data-state", "token");
-    await page.locator("#token").fill(token);
-    await page.locator("#token-form button").click();
-    return status;
-}
-
-async function report(status) {
-    const dataset = await status.evaluate((element) => ({ ...element.dataset }));
-    console.log(`  #status ${JSON.stringify(dataset)}`);
-    console.log(`  ${(await status.textContent())?.replaceAll("\n", "\n  ")}`);
 }
 
 test("reports the session and the round trip time, then starts Zed", async ({ page }) => {
