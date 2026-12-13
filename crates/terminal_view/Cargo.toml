@@ -30,8 +30,10 @@ itertools.workspace = true
 language.workspace = true
 log.workspace = true
 menu.workspace = true
+picker.workspace = true
 project.workspace = true
 regex.workspace = true
+rpc.workspace = true
 schemars.workspace = true
 task.workspace = true
 

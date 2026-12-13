@@ -1,4 +1,5 @@
 mod persistence;
+mod server_terminals;
 pub mod terminal_element;
 pub mod terminal_panel;
 mod terminal_path_like_target;
@@ -97,6 +98,7 @@ pub struct RenameTerminal;
 
 pub fn init(cx: &mut App) {
     terminal_panel::init(cx);
+    server_terminals::init(cx);
 
     register_serializable_item::<TerminalView>(cx);
 

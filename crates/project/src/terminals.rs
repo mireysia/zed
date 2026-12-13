@@ -606,6 +606,55 @@ impl Project {
             .is_some_and(|remote_client| remote_client.read(cx).has_process_server())
     }
 
+    /// The terminals that the process server of the project runs, shown or not. Empty without a
+    /// process server.
+    pub fn list_server_terminals(&self, cx: &App) -> Task<Result<Vec<proto::TerminalInfo>>> {
+        let Some(remote_client) = self
+            .remote_client
+            .as_ref()
+            .filter(|remote_client| remote_client.read(cx).has_process_server())
+        else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let listed = remote_client
+            .read(cx)
+            .proto_client()
+            .request(proto::TerminalList {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            });
+        cx.background_spawn(async move { Ok(listed.await?.terminals) })
+    }
+
+    /// Ends a terminal of the process server, even one that another client owns.
+    pub fn end_server_terminal(&self, terminal_id: String, cx: &App) -> Task<Result<()>> {
+        let Some(remote_client) = self.remote_client.as_ref() else {
+            return Task::ready(Err(anyhow::anyhow!("the project is not remote")));
+        };
+        let closed = remote_client
+            .read(cx)
+            .proto_client()
+            .request(proto::TerminalClose {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                terminal_id,
+                client_id: String::new(),
+                force: true,
+            });
+        cx.background_spawn(async move {
+            closed.await?;
+            Ok(())
+        })
+    }
+
+    /// The ids under which the process server runs the terminals that this project shows.
+    pub fn server_terminal_ids(&self, cx: &App) -> collections::HashSet<String> {
+        self.terminals
+            .local_handles
+            .iter()
+            .filter_map(|terminal| terminal.upgrade())
+            .filter_map(|terminal| terminal.read(cx).remote_process_id().map(ToOwned::to_owned))
+            .collect()
+    }
+
     pub fn terminal_settings<'a>(
         &'a self,
         path: &'a Option<PathBuf>,
