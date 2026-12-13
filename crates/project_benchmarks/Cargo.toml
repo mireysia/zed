@@ -17,18 +17,28 @@ anyhow.workspace = true
 askpass.workspace = true
 clap.workspace = true
 client.workspace = true
+collections.workspace = true
+env_logger.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+gpui_tokio.workspace = true
 http_client.workspace = true
 language.workspace = true
+languages = { workspace = true, features = ["load-grammars"] }
+log.workspace = true
+lsp.workspace = true
 managed_resources.workspace = true
 project.workspace = true
 release_channel.workspace = true
 remote = { workspace = true, features = ["build-remote-server-binary"] }
+reqwest_client.workspace = true
 rpassword = "7.4"
 semver.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 settings.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true
