@@ -265,7 +265,9 @@ cd docker/web-ide && ./dev.sh up
 
 When `target/web/release/index.html` exists, `dev.sh` adds `compose.web.yml`: `ws-demo` serves
 the web client instead of its diagnostic page. `ZED_WEB_BUNDLE` points to another bundle (an
-absolute path, or relative to `docker/web-ide`). The bundle is mounted from the Mac: building it
+absolute path, or relative to `docker/web-ide`). It only has to be given to the command that
+starts `ws-demo`: the next ones keep the bundle that the running `ws-demo` of this checkout
+serves. Without it, they would recreate `ws-demo` with its diagnostic page, `degrade` included. The bundle is mounted from the Mac: building it
 in the image, with `wasm-bindgen-cli`, `binaryen` and `brotli` in `builder`, is left for E26.
 
 Open `http://localhost:4433/` and type the token (`cat zed-token`). Before loading Zed, the page

@@ -4,9 +4,29 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 port=4433
+
+# The web client that the running ws-demo serves, if it was started from this checkout.
+running_bundle() {
+    local container working_dir
+    container=$(docker compose -f compose.yml ps -q ws-demo 2>/dev/null) || return 0
+    [[ -n "$container" ]] || return 0
+    working_dir=$(docker inspect --format \
+        '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$container" \
+        2>/dev/null) || return 0
+    [[ "$working_dir" == "$PWD" ]] || return 0
+    docker inspect --format \
+        '{{range .Mounts}}{{if eq .Destination "/opt/zed-web/www"}}{{.Source}}{{end}}{{end}}' \
+        "$container" 2>/dev/null || true
+}
+
 # ws-demo serves the web client when it is built (see compose.web.yml), its diagnostic page
-# otherwise. Every command uses the same files: one without the bundle would recreate ws-demo.
-bundle=${ZED_WEB_BUNDLE:-../../target/web/release}
+# otherwise. Every command must use the same files: one without the bundle would recreate ws-demo
+# without it, even `degrade`, whose netem shares the network of ws-demo. So the bundle is
+# ZED_WEB_BUNDLE when set, else the one the running ws-demo of this checkout serves, so that
+# ZED_WEB_BUNDLE only has to be given to the command that starts it, else
+# target/web/release at the root of the repository.
+bundle=${ZED_WEB_BUNDLE:-$(running_bundle)}
+bundle=${bundle:-../../target/web/release}
 compose=(docker compose -f compose.yml)
 if [[ -f "$bundle/index.html" ]]; then
     ZED_WEB_BUNDLE=$(cd "$bundle" && pwd)
