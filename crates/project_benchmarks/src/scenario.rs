@@ -77,6 +77,11 @@ pub struct ScenarioArgs {
     /// Overrides the number of samples of each warm request.
     #[clap(long)]
     samples: Option<usize>,
+    /// The language server may be done with its work before the connection, as on a prewarmed
+    /// project server, or one that a previous client left running: it is then ready once it
+    /// stays quiet, without having reported any work.
+    #[clap(long)]
+    warm_server: bool,
 }
 
 #[derive(Deserialize)]
@@ -231,7 +236,7 @@ pub async fn run(
 
     let session = open_project(&args.connection, dependencies, cx).await?;
     run.record_since_connection("connect");
-    let outcome = measure(&scenario, samples, &session, &mut run, cx).await;
+    let outcome = measure(&scenario, samples, args.warm_server, &session, &mut run, cx).await;
     shut_down(&session, cx).await;
 
     let results = Results {
@@ -274,6 +279,7 @@ pub async fn run(
 async fn measure(
     scenario: &Scenario,
     samples: usize,
+    warm_server: bool,
     session: &Session,
     run: &mut Run,
     cx: &mut AsyncApp,
@@ -298,6 +304,7 @@ async fn measure(
         project,
         &scenario.language_server,
         &scenario.diagnostics_progress_token,
+        warm_server,
         run.started,
         cx,
     );
@@ -810,11 +817,14 @@ impl ProgressMonitor {
         project: &Entity<Project>,
         server_name: &str,
         diagnostics_token: &str,
+        warm_server: bool,
         started: Instant,
         cx: &mut AsyncApp,
     ) -> Self {
         let state = Rc::new(RefCell::new(ProgressState {
             diagnostics_token: diagnostics_token.to_string(),
+            // A cold language server is idle until it starts working, which is not ready.
+            work_seen: warm_server,
             ..ProgressState::default()
         }));
         let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
