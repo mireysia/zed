@@ -1080,24 +1080,14 @@ async fn relay_process_stream(
 
     #[cfg(unix)]
     {
-        let mut socket = match tokio::net::UnixStream::connect(&process_socket).await {
+        let socket = match tokio::net::UnixStream::connect(&process_socket).await {
             Ok(socket) => socket,
             Err(error) => {
                 log::warn!("refused a process stream: connecting to {process_socket:?}: {error}");
                 return refuse_stream(send, recv, StreamResetReason::ProcessServerUnavailable);
             }
         };
-        let mut stream = wtransport::stream::BiStream::join((send, recv));
-        if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
-            &mut stream,
-            &mut socket,
-            PROCESS_STREAM_BUFFER_SIZE,
-            PROCESS_STREAM_BUFFER_SIZE,
-        )
-        .await
-        {
-            log::debug!("process stream relay ended: {error}");
-        }
+        relay_process_bytes(recv, send, socket).await;
     }
     #[cfg(not(unix))]
     {
@@ -1105,6 +1095,46 @@ async fn relay_process_stream(
             "refused a process stream: terminals need a Unix server, not {process_socket:?}"
         );
         refuse_stream(send, recv, StreamResetReason::ProcessServerUnavailable);
+    }
+}
+
+/// Copies a process stream to the process socket of the project server and back, until the
+/// project server ends its side.
+///
+/// The two directions fail apart. When the project server ends an attachment, it writes why and
+/// closes the socket, maybe before reading what the client sent meanwhile, such as an
+/// acknowledgment: relaying that to the closed socket fails, and the reason must still reach the
+/// client, followed by the end of the stream.
+#[cfg(unix)]
+async fn relay_process_bytes(
+    client_reader: impl tokio::io::AsyncRead + Unpin,
+    mut client_writer: impl tokio::io::AsyncWrite + Unpin,
+    socket: tokio::net::UnixStream,
+) {
+    let (socket_reader, mut socket_writer) = socket.into_split();
+    let to_project_server = async {
+        let mut client_reader = BufReader::with_capacity(PROCESS_STREAM_BUFFER_SIZE, client_reader);
+        if let Err(error) = tokio::io::copy_buf(&mut client_reader, &mut socket_writer).await {
+            log::debug!("relaying a process stream to the project server: {error}");
+        }
+        // The project server then ends its side, which ends the relay.
+        if let Err(error) = socket_writer.shutdown().await {
+            log::debug!("ending a process stream to the project server: {error}");
+        }
+        std::future::pending::<()>().await
+    };
+    let to_client = async {
+        let mut socket_reader = BufReader::with_capacity(PROCESS_STREAM_BUFFER_SIZE, socket_reader);
+        if let Err(error) = tokio::io::copy_buf(&mut socket_reader, &mut client_writer).await {
+            log::debug!("relaying a process stream to the client: {error}");
+        }
+        if let Err(error) = client_writer.shutdown().await {
+            log::debug!("finishing a process stream: {error}");
+        }
+    };
+    tokio::select! {
+        () = to_project_server => {}
+        () = to_client => {}
     }
 }
 
@@ -1443,6 +1473,72 @@ fn sanitize_request_path(path: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod process_stream_relay {
+        use std::time::Duration;
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::super::relay_process_bytes;
+
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        #[tokio::test]
+        async fn the_last_bytes_of_the_project_server_reach_the_client() {
+            let (mut client, relay_side) = tokio::io::duplex(1024);
+            let (relay_reader, relay_writer) = tokio::io::split(relay_side);
+            let (mut project_server, relay_socket) =
+                tokio::net::UnixStream::pair().expect("a socket pair");
+            // The client is still writing when the project server says why it ends the
+            // attachment, and goes away without reading on.
+            client.write_all(b"ack").await.expect("writing");
+            project_server.write_all(b"closed").await.expect("writing");
+            drop(project_server);
+
+            tokio::time::timeout(
+                TIMEOUT,
+                relay_process_bytes(relay_reader, relay_writer, relay_socket),
+            )
+            .await
+            .expect("the relay ends with the project server");
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.expect("reading");
+            assert_eq!(received, b"closed");
+        }
+
+        #[tokio::test]
+        async fn the_end_of_the_client_reaches_the_project_server() {
+            let (mut client, relay_side) = tokio::io::duplex(1024);
+            let (relay_reader, relay_writer) = tokio::io::split(relay_side);
+            let (mut project_server, relay_socket) =
+                tokio::net::UnixStream::pair().expect("a socket pair");
+            let relay = tokio::spawn(relay_process_bytes(
+                relay_reader,
+                relay_writer,
+                relay_socket,
+            ));
+
+            client.write_all(b"input").await.expect("writing");
+            client.shutdown().await.expect("finishing");
+            let mut received = Vec::new();
+            tokio::time::timeout(TIMEOUT, project_server.read_to_end(&mut received))
+                .await
+                .expect("the project server sees the end of the client")
+                .expect("reading");
+            assert_eq!(received, b"input");
+
+            project_server.write_all(b"bye").await.expect("writing");
+            drop(project_server);
+            tokio::time::timeout(TIMEOUT, relay)
+                .await
+                .expect("the relay ends with the project server")
+                .expect("the relay does not panic");
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.expect("reading");
+            assert_eq!(received, b"bye");
+        }
+    }
+
     use super::*;
 
     #[test]
