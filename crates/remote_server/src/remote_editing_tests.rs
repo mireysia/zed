@@ -3976,6 +3976,99 @@ async fn test_adding_then_removing_then_adding_worktrees(
 }
 
 #[gpui::test]
+async fn test_adding_a_worktree_again_reuses_it(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                "README.md": "# project 1",
+                "src": {
+                    "lib.rs": "fn one() -> usize { 1 }"
+                }
+            },
+        }),
+    )
+    .await;
+
+    let sent_entries = Arc::new(AtomicUsize::new(0));
+    let (project, headless) = init_test_with_connection_config(&fs, cx, server_cx, {
+        let sent_entries = sent_entries.clone();
+        move |options, cx| {
+            remote::MockConnection::intercept_messages(
+                options,
+                cx,
+                |_| {},
+                move |envelope| {
+                    if let Some(proto::envelope::Payload::UpdateWorktree(update)) =
+                        &envelope.payload
+                    {
+                        sent_entries.fetch_add(update.updated_entries.len(), Ordering::SeqCst);
+                    }
+                },
+            )
+        }
+    })
+    .await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let entry_count = worktree.read_with(cx, |worktree, _| worktree.entries(true, 0).count());
+    assert_eq!(entry_count, 4);
+
+    // The client finds the worktree in its own project, and never asks twice: another client
+    // of the same server would.
+    sent_entries.store(0, Ordering::SeqCst);
+    let proto_client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let response = proto_client
+        .request(proto::AddWorktree {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            path: path!("/code/project1").to_string(),
+            visible: true,
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(response.worktree_id, worktree_id.to_proto());
+    let server_worktree_store =
+        headless.read_with(server_cx, |headless, _| headless.worktree_store.clone());
+    assert_eq!(
+        server_worktree_store.read_with(server_cx, |store, _| store.worktrees().count()),
+        1
+    );
+    assert_eq!(
+        sent_entries.load(Ordering::SeqCst),
+        entry_count,
+        "the worktree is sent again in full"
+    );
+    worktree.read_with(cx, |worktree, _| {
+        assert_eq!(worktree.entries(true, 0).count(), entry_count)
+    });
+
+    // Another visibility keeps its own worktree.
+    let response = proto_client
+        .request(proto::AddWorktree {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            path: path!("/code/project1").to_string(),
+            visible: false,
+        })
+        .await
+        .unwrap();
+    assert_ne!(response.worktree_id, worktree_id.to_proto());
+}
+
+#[gpui::test]
 async fn test_removing_missing_worktree_does_not_send_project_update(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

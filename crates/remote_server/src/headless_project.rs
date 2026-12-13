@@ -725,6 +725,35 @@ impl HeadlessProject {
                 }
             }
         };
+
+        // A second worktree of the same directory would scan and watch it twice, and start its
+        // language servers twice.
+        let existing_worktree = this.read_with(&cx, |this, cx| {
+            this.worktree_store.read(cx).worktrees().find(|worktree| {
+                let worktree = worktree.read(cx);
+                worktree.is_local()
+                    && worktree.is_visible() == message.payload.visible
+                    && *worktree.abs_path() == *canonicalized
+            })
+        });
+        if let Some(worktree) = existing_worktree {
+            let response = this.read_with(&cx, |_, cx| {
+                Self::add_worktree_response(worktree.read(cx), &canonicalized)
+            });
+            // After the response, as for a new worktree. The snapshot starts over, in full: the
+            // client may not have this worktree yet, if another client added it.
+            cx.spawn(async move |cx| {
+                this.update(cx, |this, cx| {
+                    worktree.update(cx, |worktree, _| worktree.stop_observing_updates());
+                    this.worktree_store.update(cx, |worktree_store, cx| {
+                        worktree_store.send_project_updates(cx);
+                    });
+                });
+            })
+            .detach();
+            return Ok(response);
+        }
+
         let next_worktree_id = this
             .update(&mut cx, |this, cx| {
                 this.worktree_store
@@ -746,15 +775,7 @@ impl HeadlessProject {
             .await?;
 
         let response = this.read_with(&cx, |_, cx| {
-            let worktree = worktree.read(cx);
-            proto::AddWorktreeResponse {
-                worktree_id: worktree.id().to_proto(),
-                canonicalized_path: canonicalized.to_string_lossy().into_owned(),
-                root_repo_common_dir: worktree
-                    .root_repo_common_dir()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                root_repo_is_linked_worktree: worktree.root_repo_is_linked_worktree(),
-            }
+            Self::add_worktree_response(worktree.read(cx), &canonicalized)
         });
 
         // We spawn this asynchronously, so that we can send the response back
@@ -779,6 +800,20 @@ impl HeadlessProject {
         .detach();
 
         Ok(response)
+    }
+
+    fn add_worktree_response(
+        worktree: &Worktree,
+        canonicalized: &Path,
+    ) -> proto::AddWorktreeResponse {
+        proto::AddWorktreeResponse {
+            worktree_id: worktree.id().to_proto(),
+            canonicalized_path: canonicalized.to_string_lossy().into_owned(),
+            root_repo_common_dir: worktree
+                .root_repo_common_dir()
+                .map(|path| path.to_string_lossy().into_owned()),
+            root_repo_is_linked_worktree: worktree.root_repo_is_linked_worktree(),
+        }
     }
 
     pub async fn handle_remove_worktree(
