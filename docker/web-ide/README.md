@@ -479,7 +479,12 @@ noise. Results and baseline depend on the machine: git ignores them.
 Options of `run`: `--state first-start` empties `target/` before each pass (rust-analyzer then
 builds every build script and procedural macro of buck2, and checks the workspace: about 10 GB of
 memory at the peak, 16 GB for Docker Desktop are safer), without comparing with the baseline;
-`--samples n`; `--no-restart`.
+`--state prewarmed` (P1) restarts `ws-perf` with `ZED_WEB_PREWARM=rust`, waits for `/readyz`, and
+writes how long that took and the memory at rest next to each pass
+(`pass-<n>-ready.txt`, `pass-<n>-memory-ready.txt`); `--state warm` (P1) restarts nothing and
+measures a new client of the project server that the previous pass left, done with its work, as
+after a restart of Zed or a reload of the page; `--samples n`; `--no-restart`, which since P1 also
+finds the project server warm.
 
 #### Network profiles
 

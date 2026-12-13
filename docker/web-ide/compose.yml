@@ -179,7 +179,9 @@ services:
       ZED_WEB_AUTH: token-file:-
       ZED_WEB_SELF_SIGNED: "1"
       ZED_WEB_SELF_SIGNED_NAMES: ws-perf
-      ZED_WEB_IDLE_TIMEOUT: "0"
+      # Set by `./dev.sh perf run --state prewarmed`, for its passes only: the other states
+      # measure a project server that starts cold.
+      ZED_WEB_PREWARM: ${ZED_WEB_PERF_PREWARM:-}
       ZED_WEB_PASS_ENV: RUSTUP_HOME,CARGO_HOME
     secrets:
       - source: zed-token-sha256

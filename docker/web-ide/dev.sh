@@ -270,12 +270,41 @@ perf_wait_healthy() {
     return 1
 }
 
+# The languages that ws-perf prewarms, from the environment that it runs with.
+perf_prewarm_setting() {
+    docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$(perf_container_id)" \
+        | sed -n 's/^ZED_WEB_PREWARM=//p'
+}
+
 # A restarted container: no project server nor rust-analyzer left, the target directory kept.
+# With languages in $1, the project server starts with serve and prewarms them: the container is
+# then created again, since its environment changes, and again when it goes back to no prewarm.
 # netem-perf shares its network namespace, which a restart replaces.
 perf_restart() {
-    "${perf_compose[@]}" restart ws-perf >/dev/null
+    local prewarm=${1:-}
+    if [[ "$(perf_prewarm_setting)" == "$prewarm" ]]; then
+        "${perf_compose[@]}" restart ws-perf >/dev/null
+    else
+        ZED_WEB_PERF_PREWARM=$prewarm "${perf_compose[@]}" up -d --no-deps --force-recreate \
+            ws-perf >/dev/null
+    fi
     perf_wait_healthy
     "${perf_compose[@]}" up -d --no-deps --force-recreate netem-perf >/dev/null
+}
+
+# Waits until the project server of ws-perf is ready (/readyz), and prints how long it took since
+# $1, a value of $SECONDS.
+perf_wait_ready() {
+    local since=$1 readiness
+    for _ in $(seq 900); do
+        if readiness=$(curl -fsS http://127.0.0.1:8081/readyz 2>/dev/null); then
+            echo "ready $((SECONDS - since)) s after the restart: ${readiness}"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "ws-perf is not ready after 900 s: $(curl -sS http://127.0.0.1:8081/readyz)" >&2
+    return 1
 }
 
 perf_up() {
@@ -308,7 +337,7 @@ INFO
 }
 
 perf_run() {
-    local profile=local runs=3 state=restarted samples="" restart=1
+    local profile=local runs=3 state=restarted samples="" restart=1 prewarm=""
     while (($#)); do
         case "$1" in
             --profile) profile=$2; shift 2 ;;
@@ -321,7 +350,12 @@ perf_run() {
     done
     case "$state" in
         restarted | first-start) ;;
-        *) echo "--state is restarted or first-start" >&2; return 1 ;;
+        # The language servers start with serve, and the pass starts once they are ready.
+        prewarmed) prewarm=rust ;;
+        # A new client of the project server that the previous pass left: a restart of Zed or a
+        # reload of the page, on a project server that is done with its work.
+        warm) prewarm=$(perf_prewarm_setting) restart=0 ;;
+        *) echo "--state is restarted, first-start, prewarmed or warm" >&2; return 1 ;;
     esac
     [[ -n "$(perf_container_id)" ]] || { echo "ws-perf is not running: ./dev.sh perf up" >&2; return 1; }
     perf_net "$profile" >/dev/null
@@ -338,6 +372,13 @@ perf_run() {
         --meta "host=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)"
     )
 
+    # A prewarmed project server, or the one that the previous pass left, may be done with its
+    # work before the client connects.
+    local warm=()
+    if [[ "$state" == prewarmed || "$state" == warm ]] || ((!restart)); then
+        warm=(--warm-server)
+    fi
+
     local pass status=0
     trap 'perf_net local >/dev/null' EXIT
     for pass in $(seq "$runs"); do
@@ -346,14 +387,20 @@ perf_run() {
             "${perf_compose[@]}" exec -T -u dev ws-perf \
                 find /workspace/buck2/target -mindepth 1 -delete
         fi
+        local restarted_at=$SECONDS
         if ((restart)); then
-            perf_restart
+            perf_restart "$prewarm"
+        fi
+        if [[ "$state" == prewarmed ]]; then
+            perf_wait_ready "$restarted_at" | tee "${directory}/pass-${pass}-ready.txt"
+            [[ ${PIPESTATUS[0]} == 0 ]] || { status=1; break; }
+            perf_memory > "${directory}/pass-${pass}-memory-ready.txt"
         fi
         perf_net "$profile"
         # The token goes through the environment only: never on a command line, which ps shows.
         if ! ZED_WEB_TOKEN=$(cat zed-token) "$tool" scenario "$perf_scenario" \
             --web-transport "https://127.0.0.1:${perf_port}" \
-            --profile "$profile" --server-state "$state" \
+            --profile "$profile" --server-state "$state" ${warm[@]+"${warm[@]}"} \
             --output "${directory}/pass-${pass}.json" \
             --memory-command "'$PWD/dev.sh' perf memory" \
             ${samples:+--samples "$samples"} \
