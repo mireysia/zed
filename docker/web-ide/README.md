@@ -209,7 +209,7 @@ emulation. Check that:
 
 `term` takes over the active session, like `handshake`: Zed disconnects. Its terminals live in
 the project server of the `debug-client` session, apart from those of Zed; a terminal left
-detached for 15 minutes is hung up.
+detached for 3 hours is hung up (E10).
 
 Other forms:
 
@@ -245,12 +245,57 @@ opens its shells in `ws-demo`, through the process server: Zed does the emulatio
 - a key echoes within about a round trip and a frame: in the log of Zed, from `Writing to PTY` to
   the next `parsed … bytes of remote output`. Again under `./dev.sh degrade` (300 ms of round
   trip), then `./dev.sh restore`;
-- closing the tab hangs up its shell (`docker compose exec ws-demo ps -u dev`);
-- after `./dev.sh cut 10`, open terminals end with `[Disconnected from the server]` and keep their
-  output. They are not attached again before E10, but a new terminal works once Zed has
-  reconnected.
+- closing the tab hangs up its shell (`docker compose exec ws-demo ps -u dev`).
 
 Tasks run in the process server too, as shells: E11 gives them a kind of their own.
+
+### E10 — Terminals that outlive the connection
+
+The terminals of a project server run in its process host, `zed-web-server process-host`, which
+the project server starts on the first terminal. The host outlives the project server: Zed
+quitting (`ShutdownRemoteServer`) or reconnecting from scratch replaces the project server, not
+the terminals. It logs to `/home/dev/.local/share/zed/logs/process-host-<identifier>.log`, next to
+`server-<identifier>.log`, and exits a minute after its last terminal.
+
+Start Zed as in E5. Check that:
+
+- a build survives a network failure: run `cargo build` in a terminal, `./dev.sh cut 10`, and
+  wait. A banner says that the terminal is reconnecting, and keys typed meanwhile go once it is
+  back. Once Zed has reconnected, the screen is restored and the build finishes, with no line
+  lost or repeated;
+- terminals survive Zed: note `echo $$` in a terminal, quit Zed (Cmd-Q) and start it again. The
+  terminal comes back with its screen and history, and `echo $$` prints the same PID;
+- `seq -f '%.0f' 1 10000000` then Ctrl-C gives the prompt back within a round trip or so;
+- `cat` of a large file in one terminal does not slow down typing in another;
+- a second client takes a terminal over: `echo $ZED_TERM_ID` in a terminal of Zed prints its id,
+  and the log of `serve` the identifier of Zed's session (`./dev.sh logs`, `opened from … for
+  "dev-workspace-3"`). Then:
+
+  ```sh
+  docker compose run --rm -it wt-client term --identifier dev-workspace-3 --terminal-id <id>
+  ```
+
+  `serve` has one session at a time: Zed shows that its session was taken over, and its
+  terminal that it is reconnecting. Type in `wt-client`, detach with Ctrl-], then reconnect Zed:
+  the terminal comes back with what `wt-client` typed;
+- closing a tab ends its shell, also after `./dev.sh cut 10` while the tab was reconnecting
+  (`docker compose exec ws-demo ps -u dev`);
+- `terminal_panel: open server terminal` lists the terminals of the server that no tab shows,
+  to open one or end it.
+
+The delays, in seconds, come from the environment of `serve` (`ZED_WEB_PASS_ENV`):
+
+| Variable | Default | What |
+| --- | --- | --- |
+| `ZED_REMOTE_SERVER_TERMINAL_DETACHED_SECS` | 10800 | A terminal without attachment, as after a network failure or while Zed is closed, is then hung up. |
+| `ZED_REMOTE_SERVER_TERMINAL_GOODBYE_SECS` | 300 | The same once Zed quit, for terminals that it does not restore, such as tasks. |
+| `ZED_REMOTE_SERVER_TERMINAL_EXITED_SECS` | 300 | The screen of an exited terminal stays this long. |
+| `ZED_REMOTE_SERVER_PROCESS_HOST_IDLE_SECS` | 60 | The host exits after this long without a terminal. |
+
+`./dev.sh test` runs the end-to-end tests of E10 too: a terminal outliving its project server, the
+owner alone closing a terminal, the listing, the shorter delay once the client left, input sent
+again without repeats, idle and orphaned hosts, and Zed losing its connection while output flows,
+then restarting.
 
 ### E14 — WebTransport pre-test in the page, browser tests
 
