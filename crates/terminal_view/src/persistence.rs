@@ -541,3 +541,59 @@ impl TerminalDb {
         }
     }
 }
+
+/// The ids under which a process server runs the terminals of remote workspaces, to find them
+/// again after a restart. Kept apart from `terminals`, whose migrations belong to upstream.
+pub struct RemoteTerminalDb(ThreadSafeConnection);
+
+impl Domain for RemoteTerminalDb {
+    const NAME: &str = stringify!(RemoteTerminalDb);
+
+    const MIGRATIONS: &[&str] = &[sql!(
+        CREATE TABLE remote_terminals (
+            workspace_id INTEGER,
+            item_id INTEGER,
+            terminal_id TEXT NOT NULL,
+            PRIMARY KEY(workspace_id, item_id),
+            FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+            ON DELETE CASCADE
+        ) STRICT;
+    )];
+}
+
+db::static_connection!(RemoteTerminalDb, [WorkspaceDb]);
+
+impl RemoteTerminalDb {
+    query! {
+        pub async fn save_terminal_id(
+            item_id: ItemId,
+            workspace_id: WorkspaceId,
+            terminal_id: String
+        ) -> Result<()> {
+            INSERT INTO remote_terminals (item_id, workspace_id, terminal_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT (workspace_id, item_id) DO UPDATE SET
+                terminal_id = excluded.terminal_id
+        }
+    }
+
+    query! {
+        pub fn get_terminal_id(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<String>> {
+            SELECT terminal_id
+            FROM remote_terminals
+            WHERE item_id = ? AND workspace_id = ?
+        }
+    }
+
+    query! {
+        pub async fn update_workspace_id(
+            new_id: WorkspaceId,
+            old_id: WorkspaceId,
+            item_id: ItemId
+        ) -> Result<()> {
+            UPDATE remote_terminals
+            SET workspace_id = ?
+            WHERE workspace_id = ? AND item_id = ?
+        }
+    }
+}

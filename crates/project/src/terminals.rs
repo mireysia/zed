@@ -315,7 +315,19 @@ impl Project {
         cwd: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
-        self.create_terminal_shell_internal(cwd, false, cx)
+        self.create_terminal_shell_internal(cwd, false, None, cx)
+    }
+
+    /// Finds again the shell that the process server of the project runs under
+    /// `remote_terminal_id`, as after a restart, with its screen. Opens a new shell if the server
+    /// no longer has it, or if the project has no process server.
+    pub fn reopen_terminal_shell(
+        &mut self,
+        cwd: Option<PathBuf>,
+        remote_terminal_id: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        self.create_terminal_shell_internal(cwd, false, Some(remote_terminal_id), cx)
     }
 
     /// Creates a local terminal even if the project is remote.
@@ -332,7 +344,7 @@ impl Project {
             // Local project: use project directory like normal terminals
             self.active_project_directory(cx).map(|p| p.to_path_buf())
         };
-        self.create_terminal_shell_internal(working_directory, true, cx)
+        self.create_terminal_shell_internal(working_directory, true, None, cx)
     }
 
     /// Internal method for creating terminal shells.
@@ -342,6 +354,7 @@ impl Project {
         &mut self,
         cwd: Option<PathBuf>,
         force_local: bool,
+        remote_terminal_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let path = cwd.map(|p| Arc::from(&*p));
@@ -478,6 +491,7 @@ impl Project {
                                     RemoteShell::ProcessServer(command) => {
                                         return anyhow::Ok(build_process_server_terminal(
                                             ProcessServerCommand {
+                                                terminal_id: remote_terminal_id,
                                                 persistent: true,
                                                 ..command
                                             },

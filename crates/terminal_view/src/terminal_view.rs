@@ -15,7 +15,7 @@ use gpui::{
     MouseDownEvent, Pixels, Point as GpuiPoint, Rems, Render, ScrollEvent, Styled, Subscription,
     Task, TaskExt, WeakEntity, actions, anchored, deferred, div,
 };
-use persistence::TerminalDb;
+use persistence::{RemoteTerminalDb, TerminalDb};
 use project::{Project, ProjectEntryId, search::SearchQuery};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -36,6 +36,7 @@ use terminal::{
     PasteText, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp, ScrollToBottom,
     ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus, Terminal, TerminalBounds,
     ToggleViMode,
+    remote_process::RemoteProcessStatus,
     terminal_settings::{CursorShape, TerminalSettings},
 };
 use terminal_element::TerminalElement;
@@ -43,7 +44,7 @@ use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
 use terminal_scrollbar::TerminalScrollHandle;
 use ui::{
-    ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
+    Banner, ContextMenu, Divider, ScrollAxes, Scrollbars, Severity, Tooltip, WithScrollbar,
     prelude::*,
     scrollbars::{self, ScrollbarVisibility},
 };
@@ -253,6 +254,9 @@ impl TerminalView {
             cx.observe_global::<SettingsStore>(Self::settings_changed),
         ];
 
+        // The id of a remote process is all there is to save of a remote terminal, which has no
+        // local working directory to report.
+        let needs_serialize = terminal.read(cx).remote_process_id().is_some();
         Self {
             terminal,
             workspace: workspace_handle,
@@ -273,7 +277,7 @@ impl TerminalView {
             workspace_id,
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             scroll_handle,
-            needs_serialize: false,
+            needs_serialize,
             custom_title: None,
             ime_state: None,
             self_handle: cx.entity().downgrade(),
@@ -1501,6 +1505,52 @@ impl Render for TerminalView {
                 )
                 .with_priority(1)
             }))
+            .children(self.render_remote_process_status(cx))
+    }
+}
+
+impl TerminalView {
+    /// Tells when the process of a remote terminal cannot be reached for now. Drawn over the
+    /// terminal, whose size would otherwise change, and the size of its process with it.
+    fn render_remote_process_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let status = self.terminal.read(cx).remote_process_status()?;
+        let (severity, message, take_back) = match status {
+            RemoteProcessStatus::Attached => return None,
+            RemoteProcessStatus::Reconnecting => (
+                Severity::Info,
+                "Reconnecting to the server. What you type is sent once reconnected.",
+                false,
+            ),
+            RemoteProcessStatus::AttachedElsewhere => (
+                Severity::Warning,
+                "Another client took over this terminal.",
+                true,
+            ),
+        };
+        Some(
+            div()
+                .id("remote-process-status")
+                .absolute()
+                .top_2()
+                .right_4()
+                .max_w(rems(36.))
+                .child(
+                    Banner::new()
+                        .severity(severity)
+                        .child(Label::new(message).size(LabelSize::Small))
+                        .when(take_back, |banner| {
+                            banner.action_slot(
+                                Button::new("take-back-terminal", "Take Back")
+                                    .label_size(LabelSize::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.terminal.update(cx, |terminal, _| {
+                                            terminal.reattach_remote_process()
+                                        });
+                                    })),
+                            )
+                        }),
+                ),
+        )
     }
 }
 
@@ -1898,14 +1948,31 @@ impl Item for TerminalView {
                     "Updating workspace id for the terminal, old: {old_id:?}, new: {new_id:?}",
                 );
                 let db = TerminalDb::global(cx);
+                let remote_db = RemoteTerminalDb::global(cx);
                 let entity_id = cx.entity_id().as_u64();
                 cx.background_spawn(async move {
-                    db.update_workspace_id(new_id, old_id, entity_id).await
+                    db.update_workspace_id(new_id, old_id, entity_id).await?;
+                    remote_db
+                        .update_workspace_id(new_id, old_id, entity_id)
+                        .await
                 })
-                .detach();
+                .detach_and_log_err(cx);
             }
             self.workspace_id = workspace.database_id();
+            // Restored after a restart: quitting or closing the window only detaches its remote
+            // process. Moving the terminal removes it from its pane first, and adds it here
+            // again.
+            self.terminal.update(cx, |terminal, _| {
+                terminal.set_keep_remote_process_on_release(true)
+            });
         }
+    }
+
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        // Closed, unless added to another pane next: the remote process ends with it.
+        self.terminal.update(cx, |terminal, _| {
+            terminal.set_keep_remote_process_on_release(false)
+        });
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
@@ -1925,7 +1992,20 @@ impl SerializableItem for TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<()>> {
         let db = TerminalDb::global(cx);
-        delete_unloaded_items(alive_items, workspace_id, "terminals", &db, cx)
+        let remote_db = RemoteTerminalDb::global(cx);
+        let deleted =
+            delete_unloaded_items(alive_items.clone(), workspace_id, "terminals", &db, cx);
+        let remote_deleted = delete_unloaded_items(
+            alive_items,
+            workspace_id,
+            "remote_terminals",
+            &remote_db,
+            cx,
+        );
+        cx.background_spawn(async move {
+            deleted.await?;
+            remote_deleted.await
+        })
     }
 
     fn serialize(
@@ -1946,10 +2026,12 @@ impl SerializableItem for TerminalView {
 
         let workspace_id = self.workspace_id?;
         let cwd = terminal.working_directory();
+        let remote_terminal_id = terminal.remote_process_id().map(ToOwned::to_owned);
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;
 
         let db = TerminalDb::global(cx);
+        let remote_db = RemoteTerminalDb::global(cx);
         Some(cx.background_spawn(async move {
             if let Some(cwd) = cwd {
                 db.save_working_directory(item_id, workspace_id, cwd)
@@ -1957,6 +2039,11 @@ impl SerializableItem for TerminalView {
             }
             db.save_custom_title(item_id, workspace_id, custom_title)
                 .await?;
+            if let Some(remote_terminal_id) = remote_terminal_id {
+                remote_db
+                    .save_terminal_id(item_id, workspace_id, remote_terminal_id)
+                    .await?;
+            }
             Ok(())
         }))
     }
@@ -1974,7 +2061,7 @@ impl SerializableItem for TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let (cwd, custom_title) = cx
+            let (cwd, custom_title, remote_terminal_id) = cx
                 .update(|_window, cx| {
                     let db = TerminalDb::global(cx);
                     let from_db = db
@@ -1996,13 +2083,22 @@ impl SerializableItem for TerminalView {
                         .log_err()
                         .flatten()
                         .filter(|title| !title.trim().is_empty());
-                    (cwd, custom_title)
+                    let remote_terminal_id = RemoteTerminalDb::global(cx)
+                        .get_terminal_id(item_id, workspace_id)
+                        .log_err()
+                        .flatten();
+                    (cwd, custom_title, remote_terminal_id)
                 })
                 .ok()
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, None));
 
             let terminal = project
-                .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
+                .update(cx, |project, cx| match remote_terminal_id {
+                    Some(remote_terminal_id) => {
+                        project.reopen_terminal_shell(cwd, remote_terminal_id, cx)
+                    }
+                    None => project.create_terminal_shell(cwd, cx),
+                })
                 .await?;
             cx.update(|window, cx| {
                 cx.new(|cx| {
@@ -3812,5 +3908,176 @@ mod tests {
                 text
             );
         });
+    }
+
+    /// A remote terminal in the active pane, whose process records the requests it gets.
+    fn add_remote_terminal(
+        project: &Entity<Project>,
+        window_handle: gpui::WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Pane>,
+        Entity<TerminalView>,
+        std::sync::Arc<std::sync::Mutex<Vec<terminal::remote_process::RemoteProcessRequest>>>,
+    ) {
+        use terminal::remote_process::{RemoteProcess, RemoteProcessSender};
+
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let project = project.clone();
+        let (pane, terminal_view) = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let active_pane = workspace.read(cx).active_pane().clone();
+                let process = RemoteProcess {
+                    id: Some("a6a4a0b2-5e44-4c1a-9a63-5d4f3d1b7a10".to_string()),
+                    pid: 31,
+                    program: "/bin/bash".to_string(),
+                    events: futures::StreamExt::boxed(futures::stream::pending()),
+                    sender: RemoteProcessSender::new({
+                        let requests = requests.clone();
+                        move |request| requests.lock().unwrap().push(request)
+                    }),
+                };
+                let terminal = cx.new(|cx| {
+                    terminal::TerminalBuilder::new_remote(
+                        process,
+                        terminal::TerminalMode::interactive(),
+                        CursorShape::default(),
+                        terminal::terminal_settings::AlternateScroll::On,
+                        None,
+                        Vec::new(),
+                        std::time::Duration::ZERO,
+                        0,
+                        Vec::new(),
+                        PathStyle::local(),
+                        cx,
+                    )
+                    .subscribe(cx)
+                });
+                let terminal_view = cx.new(|cx| {
+                    TerminalView::new(
+                        terminal,
+                        workspace.downgrade(),
+                        None,
+                        project.downgrade(),
+                        window,
+                        cx,
+                    )
+                });
+                active_pane.update(cx, |pane, cx| {
+                    pane.add_item(
+                        Box::new(terminal_view.clone()),
+                        true,
+                        false,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                (active_pane, terminal_view)
+            })
+            .unwrap();
+        (pane, terminal_view, requests)
+    }
+
+    fn closes(
+        requests: &std::sync::Mutex<Vec<terminal::remote_process::RemoteProcessRequest>>,
+    ) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    terminal::remote_process::RemoteProcessRequest::Close
+                )
+            })
+            .count()
+    }
+
+    /// Closing a tab ends its remote process; moving the tab does not.
+    #[gpui::test]
+    async fn remote_processes_end_with_their_tab_only(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+
+        let (pane, closed_view, closed_requests) = add_remote_terminal(&project, window_handle, cx);
+        let closed_id = closed_view.entity_id();
+        assert!(
+            closed_view.read_with(cx, |view, _| view.needs_serialize),
+            "the id of the remote process is saved"
+        );
+        let other_pane = window_handle
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(pane.clone(), workspace::SplitDirection::Right, window, cx)
+                })
+            })
+            .unwrap();
+        window_handle
+            .update(cx, |_, window, cx| {
+                workspace::move_item(&pane, &other_pane, closed_id, 0, true, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(closes(&closed_requests), 0, "moved, not closed");
+
+        drop(closed_view);
+        let close = window_handle
+            .update(cx, |_, window, cx| {
+                other_pane.update(cx, |pane, cx| {
+                    pane.close_item_by_id(closed_id, workspace::SaveIntent::Skip, window, cx)
+                })
+            })
+            .unwrap();
+        close.await.unwrap();
+        cx.run_until_parked();
+        assert_eq!(closes(&closed_requests), 1, "the tab was closed");
+    }
+
+    /// Closing the window, as quitting does, releases its terminals without removing them from
+    /// their panes: their remote processes run on, for Zed to find them again.
+    #[gpui::test]
+    async fn remote_processes_outlive_their_window(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (pane, view, requests) = add_remote_terminal(&project, window_handle, cx);
+        let terminal = view.read_with(cx, |view, _| view.terminal().downgrade());
+        drop((pane, view, workspace));
+        window_handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(terminal.upgrade().is_none(), "the terminal was released");
+        assert_eq!(closes(&requests), 0, "its process was only detached");
+    }
+
+    #[gpui::test]
+    async fn remote_terminal_ids_are_saved() {
+        let name = "remote_terminal_ids_are_saved";
+        // The table refers to the workspaces, whose migrations come first.
+        let workspace_db = workspace::WorkspaceDb::open_test_db(name).await;
+        let workspace_id = workspace_db.next_id().await.unwrap();
+        let other_workspace_id = workspace_db.next_id().await.unwrap();
+        let db = persistence::RemoteTerminalDb::open_test_db(name).await;
+        db.save_terminal_id(7, workspace_id, "first".to_string())
+            .await
+            .unwrap();
+        db.save_terminal_id(7, workspace_id, "second".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_terminal_id(7, workspace_id).unwrap().as_deref(),
+            Some("second")
+        );
+        db.update_workspace_id(other_workspace_id, workspace_id, 7)
+            .await
+            .unwrap();
+        assert_eq!(db.get_terminal_id(7, workspace_id).unwrap(), None);
+        assert_eq!(
+            db.get_terminal_id(7, other_workspace_id)
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
     }
 }
