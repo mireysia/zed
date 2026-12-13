@@ -48,7 +48,7 @@ ZED_WEB_SERVER=prebuilt docker/web-ide/dev.sh up
 
 | Service | Role |
 | --- | --- |
-| `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health on `127.0.0.1:8080`. Allowed origins: `http://localhost:4433`, `http://127.0.0.1:4433`, `http://[::1]:4433` and `http://ws-demo:4433` |
+| `ws-demo` | The workspace: `zed-web-server serve` on port 4433 (UDP for WebTransport, TCP for the page and `/zed/ticket`), health (`/healthz`) and readiness (`/readyz`) on `127.0.0.1:8080`. Allowed origins: `http://localhost:4433`, `http://127.0.0.1:4433`, `http://[::1]:4433` and `http://ws-demo:4433` |
 | `wt-client` | Command line WebTransport client (`zed-web-server debug-client`) |
 | `netem` | Shares the network of `ws-demo` and applies `tc netem` to it (cut, loss, latency) |
 | `tests` | Integration tests of the server, on Linux, and the wasm check of the web client |
@@ -253,9 +253,9 @@ Tasks run in the process server too, as shells: E11 gives them a kind of their o
 ### E10 — Terminals that outlive the connection
 
 The terminals of a project server run in its process host, `zed-web-server process-host`, which
-the project server starts on the first terminal. The host outlives the project server: Zed
-quitting (`ShutdownRemoteServer`) or reconnecting from scratch replaces the project server, not
-the terminals. It logs to `/home/dev/.local/share/zed/logs/process-host-<identifier>.log`, next to
+the project server starts on the first terminal. The host outlives the project server, which
+`serve` starts again if it dies, and which, before P1, every new client replaced. Since P1, Zed
+quitting (`ShutdownRemoteServer`) or connecting from scratch keeps both. It logs to `/home/dev/.local/share/zed/logs/process-host-<identifier>.log`, next to
 `server-<identifier>.log`, and exits a minute after its last terminal.
 
 Start Zed as in E5. Check that:
@@ -270,10 +270,10 @@ Start Zed as in E5. Check that:
 - `cat` of a large file in one terminal does not slow down typing in another;
 - a second client takes a terminal over: `echo $ZED_TERM_ID` in a terminal of Zed prints its id,
   and the log of `serve` the identifier of Zed's session (`./dev.sh logs`, `opened from … for
-  "dev-workspace-3"`). Then:
+  "dev-workspace-3-1a2b3c4d"`, with the nonce of Zed's process). Then:
 
   ```sh
-  docker compose run --rm -it wt-client term --identifier dev-workspace-3 --terminal-id <id>
+  docker compose run --rm -it wt-client term --identifier dev-workspace-3-1a2b3c4d --terminal-id <id>
   ```
 
   `serve` has one session at a time: Zed shows that its session was taken over, and its
@@ -374,9 +374,10 @@ curious.
 
 The console gets a line `[zed] connected — worktree repo, N files (M entries) in T ms`.
 
-The browser keeps a random session identifier in its `localStorage`
-(`dev-browser-<8 hex digits>` in the server logs): every page load replaces the browser's
-project server (`reconnect: false`) instead of leaving one more behind.
+The browser keeps a random session identifier in its `localStorage`, followed by a nonce of the
+page in the server logs (`dev-browser-<8 hex digits>-<8 hex digits>`). It names the client only:
+every page load joins the workspace's project server as a new client (`reconnect: false`), see
+P1.
 
 By hand:
 
@@ -509,6 +510,49 @@ completion menu at the positions of the scenario, and the state of rust-analyzer
 The `docker exec` transport of Zed (E0) is not measured: it uploads a Linux build of Zed's server,
 which a dev build of Zed on the Mac does not have. It would run the same proxy and project server
 as WebTransport anyway.
+
+### P1 — Warm project server
+
+The workspace has one project server, `web-<8 hex digits>` (a hash of its path), which `serve`
+owns: it starts it for the first client, or at launch with `ZED_WEB_PREWARM`, starts it again for
+a new client if it died, and stops it when it stops. A new client (a restarted Zed, a reloaded
+page, another browser) joins it as it is: worktree scanned, language servers running, unsaved
+changes of the previous client kept. Only one session is active at a time, as in E7: the new
+client takes over the previous one, which can no longer resume its session.
+
+`curl -s localhost:8080/readyz` tells whether it is ready (200, or 503 before), in JSON: the PID of
+the project server, the prewarm, and each language server with its state (`busy`, `quiet` for
+less than 2 s, `ready`) and the titles of its work in progress. Ready means no language server
+reports work, besides `cargo check`, for 2 s. `/healthz` stays the liveness of `serve`, which
+`./dev.sh up` waits for.
+
+Prewarm, off by default, so that rust-analyzer does not run during the tests of other jobs:
+
+```sh
+ZED_WEB_PREWARM=rust ./dev.sh up        # or `all`, or a list such as `rust,python`
+watch -n1 'curl -s localhost:8080/readyz'
+```
+
+The project server then opens the workspace, trusts it, and opens one file of each language with
+a language server, which starts rust-analyzer: it downloads it into the home volume the first
+time, then indexes. The language servers take the settings of the container
+(`/home/dev/.config/zed/settings.json`) until a client connects. A client whose own settings
+change `lsp.rust-analyzer.initialization_options` or `binary` restarts rust-analyzer: put such
+settings in the container's settings file.
+
+Check that:
+
+- Zed desktop, connected as in E5: note the PID of rust-analyzer
+  (`docker compose exec ws-demo ps -o pid,rss,args -u dev`), quit Zed (Cmd-Q) and start it
+  again: same PID, completions at once;
+- the web client: reload the page, then open it in another browser: same PID of the project
+  server in `/readyz`, same rust-analyzer;
+- after a take-over, Zed's « Reconnect » opens the project again as a new client, on the same
+  project server.
+
+`./dev.sh e2e` runs two more tests: a reloaded page and a second browser context join the same
+project server (its PID in `/readyz`) and the same worktree, with the entries that `wt-client`
+counted.
 
 ## Build caches
 

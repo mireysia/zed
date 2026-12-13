@@ -11,7 +11,7 @@ services:
         CARGO_PROFILE: ${ZED_WEB_CARGO_PROFILE:-release}
         ZED_WEB_SERVER: ${ZED_WEB_SERVER:-builder}
     image: zed-web-demo:dev
-    # Reaps the project servers that the session proxies leave behind when they exit.
+    # Reaps the process hosts of terminals, which outlive the project server that starts them.
     init: true
     ports:
       - "4433:4433/udp"
@@ -28,7 +28,9 @@ services:
       # Also allows the origins http://ws-demo:4433 (wt-client) and http://localhost:4433 (Zed
       # and the browser on the Mac).
       ZED_WEB_SELF_SIGNED_NAMES: ws-demo
-      ZED_WEB_IDLE_TIMEOUT: "0"
+      # Off unless set when starting the bench, such as `ZED_WEB_PREWARM=rust ./dev.sh up`: the
+      # language servers would otherwise run during the tests of other jobs.
+      ZED_WEB_PREWARM: ${ZED_WEB_PREWARM:-}
       # The project server, hence rust-analyzer and the terminals, need the toolchain of the
       # image. Everything else from the server's environment stays out.
       ZED_WEB_PASS_ENV: RUSTUP_HOME,CARGO_HOME
