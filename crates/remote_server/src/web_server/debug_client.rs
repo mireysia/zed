@@ -1,6 +1,7 @@
 //! `zed-web-server debug-client`: checks a `serve` endpoint from the command line, without Zed.
 
 use std::{
+    collections::HashSet,
     io::{IsTerminal as _, Write as _},
     os::fd::AsRawFd as _,
     time::{Duration, Instant},
@@ -229,7 +230,9 @@ async fn debug_handshake(
     )
     .await?;
 
-    let mut entry_count = 0;
+    // A scan can send an entry again, such as a directory once its own children are known:
+    // entries count once, as in the worktree of a client.
+    let mut entry_ids = HashSet::new();
     let mut next_message_id = 3;
     let mut next_worktree_id = 0;
     let result = tokio::time::timeout(Duration::from_secs(60), async {
@@ -278,11 +281,15 @@ async fn debug_handshake(
                     anyhow::bail!("server error: {}", error.message);
                 }
                 (Some(proto::envelope::Payload::UpdateWorktree(update)), _) => {
-                    entry_count += update.updated_entries.len();
+                    entry_ids.extend(update.updated_entries.iter().map(|entry| entry.id));
+                    for id in &update.removed_entries {
+                        entry_ids.remove(id);
+                    }
                     if update.is_last_update {
                         println!(
-                            "worktree {:?} scanned: {entry_count} entries after {:?}",
+                            "worktree {:?} scanned: {} entries after {:?}",
                             update.root_name,
+                            entry_ids.len(),
                             started.elapsed()
                         );
                         return anyhow::Ok(());
