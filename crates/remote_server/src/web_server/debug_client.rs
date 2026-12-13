@@ -83,6 +83,11 @@ struct TermArgs {
     /// Attaches to this terminal, opening it under this id when it does not exist.
     #[arg(long)]
     terminal_id: Option<Uuid>,
+    /// Attaches to a terminal of the project server of another session, such as Zed's
+    /// (`dev-workspace-3`, in the log of `serve`), without opening it. Takes that session over:
+    /// its client takes the terminal back when it reconnects.
+    #[arg(long, requires = "terminal_id")]
+    identifier: Option<String>,
     /// Working directory, defaults to the first worktree or the home directory.
     #[arg(long)]
     cwd: Option<String>,
@@ -150,14 +155,21 @@ async fn debug_client(args: DebugClientArgs) -> Result<()> {
             debug_handshake(&options, session_origin, &ticket.ticket, &path).await
         }
         DebugClientCommand::Term(term_args) => {
-            let session =
-                match TermSession::open(&options, session_origin, &ticket.ticket, true).await {
+            let session = match &term_args.identifier {
+                Some(identifier) => {
+                    TermSession::attach_only(&options, session_origin, &ticket.ticket, identifier)
+                        .await?
+                }
+                None => match TermSession::open(&options, session_origin, &ticket.ticket, true)
+                    .await
+                {
                     Err(error) if is_server_not_running(&error) => {
                         let ticket = request_ticket().await?;
                         TermSession::open(&options, session_origin, &ticket.ticket, false).await?
                     }
                     session => session?,
-                };
+                },
+            };
             debug_term(session, term_args).await
         }
     }
@@ -312,9 +324,34 @@ struct TermSession {
     write_buffer: Vec<u8>,
     read_buffer: Vec<u8>,
     next_message_id: u32,
+    /// Attaches to terminals without opening them: the project server belongs to another
+    /// client, whose messages this session must not disturb.
+    attach_only: bool,
 }
 
 impl TermSession {
+    /// Joins the running project server of another session, only to attach to its terminals.
+    /// Nothing goes on the control stream: the project server keeps the messages of its client
+    /// until that client reconnects and asks for them again.
+    async fn attach_only(
+        options: &WebTransportConnectionOptions,
+        origin: Option<&str>,
+        ticket: &str,
+        identifier: &str,
+    ) -> Result<Self> {
+        let (connection, send, recv) =
+            web_transport::open_session(options, origin, ticket, identifier, true).await?;
+        Ok(Self {
+            connection,
+            send,
+            recv,
+            write_buffer: Vec::new(),
+            read_buffer: Vec::new(),
+            next_message_id: 0,
+            attach_only: true,
+        })
+    }
+
     /// Opens a session to the project server of the debug client. Reconnecting keeps the
     /// terminals of a running project server, which a new one would replace.
     async fn open(
@@ -333,6 +370,7 @@ impl TermSession {
             write_buffer: Vec::new(),
             read_buffer: Vec::new(),
             next_message_id: 0,
+            attach_only: false,
         };
         let started = session.request(proto::RemoteStarted {}).await;
         if let Err(error) = started {
@@ -396,12 +434,27 @@ async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
     // Owns the terminal while attached: the client it took the terminal from can no longer
     // close it.
     let client_id = Uuid::new_v4().to_string();
-    let mut command = args.command.into_iter();
     let size = local_terminal_size();
+    if session.attach_only {
+        eprintln!("attaching to terminal {terminal_id}\r");
+    } else {
+        open_terminal(&mut session, &terminal_id, &client_id, size, args).await?;
+    }
+    attach_terminal(session, terminal_id, client_id, size).await
+}
+
+async fn open_terminal(
+    session: &mut TermSession,
+    terminal_id: &str,
+    client_id: &str,
+    size: proto::TerminalSize,
+    args: TermArgs,
+) -> Result<()> {
+    let mut command = args.command.into_iter();
     let response = session
         .request(proto::TerminalOpen {
             project_id: REMOTE_SERVER_PROJECT_ID,
-            terminal_id: terminal_id.clone(),
+            terminal_id: terminal_id.to_string(),
             kind: proto::TerminalKind::Shell.into(),
             pty: true,
             program: command.next(),
@@ -410,7 +463,7 @@ async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
             cwd: args.cwd,
             worktree_id: None,
             size: Some(size),
-            client_id: client_id.clone(),
+            client_id: client_id.to_string(),
             persistent: false,
         })
         .await?;
@@ -427,7 +480,15 @@ async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
         response.program,
         response.pid
     );
+    Ok(())
+}
 
+async fn attach_terminal(
+    session: TermSession,
+    terminal_id: String,
+    client_id: String,
+    size: proto::TerminalSize,
+) -> Result<()> {
     // Keeps reading the control stream, so that the server never waits on it.
     let mut control = session.recv;
     let drain_control = tokio::spawn(async move {
