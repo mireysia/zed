@@ -457,12 +457,12 @@ async fn serve(args: ServeArgs) -> Result<()> {
         log::info!("Zed desktop: zed 'zed-web://localhost:{port}{workspace}?cert={hash}'");
     }
 
-    let webtransport = tokio::spawn(accept_sessions(endpoint.clone(), state.clone()));
+    let mut webtransport = tokio::spawn(accept_sessions(endpoint.clone(), state.clone()));
     let http = tokio::spawn(serve_http(http_listener, tcp_tls, state.clone(), false));
     let health = tokio::spawn(serve_http(health_listener, None, state.clone(), true));
 
     let result = tokio::select! {
-        result = webtransport => result.context("WebTransport endpoint").and_then(|result| result),
+        result = &mut webtransport => result.context("WebTransport endpoint").and_then(|result| result),
         result = http => result.context("HTTP server").and_then(|result| result),
         result = health => result.context("health server").and_then(|result| result),
         result = shutdown_signal() => {
@@ -470,6 +470,8 @@ async fn serve(args: ServeArgs) -> Result<()> {
             result
         }
     };
+    // Accepting a session panics once the endpoint is closed: stop first.
+    webtransport.abort();
     if let Some(session) = state.active_session.lock().take() {
         session.take_over.send(()).ok();
     }
