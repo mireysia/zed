@@ -66,3 +66,19 @@ ENV CARGO_HOME=/home/dev/.cargo
 WORKDIR /workspace
 EXPOSE 4433/udp 4433/tcp 8080/tcp
 ENTRYPOINT ["/opt/zed-web/entrypoint.sh"]
+
+# The performance workspace (`./dev.sh perf`): buck2 at a fixed commit, in volumes of its own.
+# buck2 pins a nightly in its rust-toolchain.toml, with the components it lists. rustup installs
+# whatever is missing at the first cargo command of rust-analyzer, as `dev`, who cannot write to
+# RUSTUP_HOME: cargo then fails, llvm-tools-preview included.
+FROM ws-demo AS ws-perf
+ARG BUCK2_TOOLCHAIN=nightly-2026-09-24
+# rustup lives in the image's own CARGO_HOME, not in the one ws-demo sets for `dev`.
+RUN CARGO_HOME=/usr/local/cargo rustup toolchain install "${BUCK2_TOOLCHAIN}" --profile minimal \
+        --component rust-src --component llvm-tools-preview \
+    && rm -rf /usr/local/rustup/downloads /usr/local/rustup/tmp
+# The target directory of buck2 is a volume of its own, so that a first start can be measured by
+# emptying it alone. Volumes take the owner of the directory they are mounted on: `dev`.
+RUN install -d -o dev -g dev /workspace/buck2 /workspace/buck2/target
+COPY docker/web-ide/perf/seed.sh /opt/zed-web/perf-seed.sh
+EXPOSE 4434/udp 4434/tcp

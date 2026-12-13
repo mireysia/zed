@@ -3,3 +3,6 @@
 **/node_modules
 docker/web-ide/zed-token*
 .DS_Store
+# Results of ./dev.sh perf: they change at every run and no image needs them.
+docker/web-ide/perf/results
+docker/web-ide/perf/baseline.json

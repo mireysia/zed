@@ -185,6 +185,256 @@ start_workspace() {
     "${compose[@]}" "$@" up -d --build --wait ${recreate:+"$recreate"} ws-demo
 }
 
+# The performance bench of P0: ws-perf serves buck2 on port 4434, apart from ws-demo, whose
+# containers and volumes these commands never touch. Results depend on the machine: they stay in
+# perf/results and perf/baseline.json, ignored by git.
+perf_port=4434
+perf_compose=(docker compose -f compose.yml --profile perf)
+perf_scenario=perf/buck2.toml
+
+perf_container_id() {
+    "${perf_compose[@]}" ps -q ws-perf 2>/dev/null
+}
+
+# The benchmark client, `project-benchmarks` built from the root of this checkout, or
+# ZED_PERF_TOOL. Never a dev build: the client parses what it opens, and that is measured.
+perf_tool() {
+    if [[ -n "${ZED_PERF_TOOL:-}" ]]; then
+        echo "$ZED_PERF_TOOL"
+        return
+    fi
+    (cd ../.. && CARGO_PROFILE_RELEASE_FAST_DEBUG=line-tables-only cargo build --quiet \
+        --profile release-fast --package project_benchmarks --features test-support) >&2
+    echo "$(cd ../.. && pwd)/target/release-fast/project-benchmarks"
+}
+
+perf_certificate_hash() {
+    curl -fsS "http://127.0.0.1:${perf_port}/zed/dev-info" \
+        | sed -n 's/.*"certificate_hash":"\([0-9a-f]*\)".*/\1/p'
+}
+
+# One line per process of ws-perf, `<RSS in KiB> <command line>`, then the memory of its cgroup
+# as `docker stats` counts it (without the inactive page cache), `<KiB> container`.
+perf_memory() {
+    # shellcheck disable=SC2016
+    "${perf_compose[@]}" exec -T ws-perf sh -c '
+        ps -eo rss=,args= | grep -v "ps -eo"
+        cgroup=/sys/fs/cgroup
+        inactive=$(awk "/^inactive_file /{print \$2}" $cgroup/memory.stat)
+        echo "$(( ($(cat $cgroup/memory.current) - inactive) / 1024 )) container"'
+}
+
+perf_rust_analyzer_version() {
+    # shellcheck disable=SC2016
+    "${perf_compose[@]}" exec -T -u dev ws-perf sh -c '
+        binary=$(ls -d "$HOME"/.local/share/zed/languages/rust-analyzer/rust-analyzer-* \
+            2>/dev/null | grep -v "\.metadata$" | sort | tail -1)
+        [ -n "$binary" ] && echo "$(basename "$binary"), $("$binary" --version)"' 2>/dev/null \
+        || echo "not downloaded yet"
+}
+
+# Applies a network profile to what ws-perf sends. The whole delay is one way, as for degrade,
+# and a long queue keeps the delay alone from dropping packets at full rate.
+perf_net() {
+    local settings
+    case "${1:-}" in
+        local) settings="" ;;
+        proche) settings="delay 20ms rate 50mbit" ;;
+        lointain) settings="delay 100ms loss 0.5% rate 20mbit" ;;
+        degrade) settings="delay 300ms loss 5%" ;;
+        *)
+            echo "unknown network profile ${1:-}: local, proche, lointain or degrade" >&2
+            return 1
+            ;;
+    esac
+    "${perf_compose[@]}" up -d --no-deps netem-perf >/dev/null
+    if [[ -z "$settings" ]]; then
+        "${perf_compose[@]}" exec -T netem-perf sh -c \
+            'tc qdisc del dev eth0 root 2>/dev/null || true'
+    else
+        "${perf_compose[@]}" exec -T netem-perf \
+            sh -c "tc qdisc replace dev eth0 root netem ${settings} limit 10000"
+    fi
+    echo "ws-perf sends with: $("${perf_compose[@]}" exec -T netem-perf tc qdisc show dev eth0)"
+}
+
+perf_wait_healthy() {
+    local container status
+    container=$(perf_container_id)
+    for _ in $(seq 120); do
+        status=$(docker inspect --format '{{.State.Health.Status}}' "$container")
+        [[ "$status" == healthy ]] && return 0
+        sleep 1
+    done
+    echo "ws-perf is not healthy after 120 s: ./dev.sh perf logs" >&2
+    return 1
+}
+
+# A restarted container: no project server nor rust-analyzer left, the target directory kept.
+# netem-perf shares its network namespace, which a restart replaces.
+perf_restart() {
+    "${perf_compose[@]}" restart ws-perf >/dev/null
+    perf_wait_healthy
+    "${perf_compose[@]}" up -d --no-deps --force-recreate netem-perf >/dev/null
+}
+
+perf_up() {
+    ensure_token
+    local recreate="" serving
+    serving=$("${perf_compose[@]}" exec -T ws-perf cat /run/zed-web/serving.sha256 2>/dev/null \
+        || true)
+    if [[ -n "$serving" && "$serving" != "$(cat zed-token.sha256)" ]]; then
+        echo "The access token changed: recreating ws-perf"
+        recreate=--force-recreate
+    fi
+    # perf-seed runs first and seeds the volume with buck2, unless it already holds it.
+    "${perf_compose[@]}" up -d --build --wait ${recreate:+"$recreate"} ws-perf
+    "${perf_compose[@]}" logs --no-log-prefix perf-seed | tail -3
+    "${perf_compose[@]}" up -d --no-deps --force-recreate netem-perf >/dev/null
+    perf_info
+}
+
+perf_info() {
+    local hash
+    hash=$(perf_certificate_hash)
+    cat <<INFO
+
+buck2 served on UDP and TCP ${perf_port}, health on http://127.0.0.1:8081/healthz.
+  Certificate hash: ${hash}
+
+Zed desktop (built from this branch):
+  ZED_WEB_TOKEN=\$(cat docker/web-ide/zed-token) cargo run -- 'zed-web://localhost:${perf_port}/workspace/buck2?cert=${hash}'
+INFO
+}
+
+perf_run() {
+    local profile=local runs=3 state=restarted samples="" restart=1
+    while (($#)); do
+        case "$1" in
+            --profile) profile=$2; shift 2 ;;
+            --runs) runs=$2; shift 2 ;;
+            --state) state=$2; shift 2 ;;
+            --samples) samples=$2; shift 2 ;;
+            --no-restart) restart=0; shift ;;
+            *) echo "unknown option for perf run: $1" >&2; return 1 ;;
+        esac
+    done
+    case "$state" in
+        restarted | first-start) ;;
+        *) echo "--state is restarted or first-start" >&2; return 1 ;;
+    esac
+    [[ -n "$(perf_container_id)" ]] || { echo "ws-perf is not running: ./dev.sh perf up" >&2; return 1; }
+    perf_net "$profile" >/dev/null
+
+    local tool tool_checkout directory
+    tool=$(perf_tool)
+    tool_checkout=$(cd "$(dirname "$tool")/../.." && pwd)
+    directory="perf/results/$(date +%Y%m%d-%H%M%S)-${profile}-${state}"
+    mkdir -p "$directory"
+    local meta=(
+        --meta "server_commit=$(git -C ../.. describe --always --dirty --abbrev=10)"
+        --meta "client_commit=$(git -C "$tool_checkout" describe --always --dirty --abbrev=10)"
+        --meta "docker=$(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes of memory')"
+        --meta "host=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)"
+    )
+
+    local pass status=0
+    trap 'perf_net local >/dev/null' EXIT
+    for pass in $(seq "$runs"); do
+        echo "=== Pass ${pass}/${runs}: profile ${profile}, server ${state}"
+        if [[ "$state" == first-start ]]; then
+            "${perf_compose[@]}" exec -T -u dev ws-perf \
+                find /workspace/buck2/target -mindepth 1 -delete
+        fi
+        if ((restart)); then
+            perf_restart
+        fi
+        perf_net "$profile"
+        # The token goes through the environment only: never on a command line, which ps shows.
+        if ! ZED_WEB_TOKEN=$(cat zed-token) "$tool" scenario "$perf_scenario" \
+            --web-transport "https://127.0.0.1:${perf_port}" \
+            --profile "$profile" --server-state "$state" \
+            --output "${directory}/pass-${pass}.json" \
+            --memory-command "'$PWD/dev.sh' perf memory" \
+            ${samples:+--samples "$samples"} \
+            "${meta[@]}" \
+            --meta "rust_analyzer=$(perf_rust_analyzer_version)" \
+            --meta "host_load=$(sysctl -n vm.loadavg 2>/dev/null || cat /proc/loadavg)" \
+            2>&1 | tee "${directory}/pass-${pass}.log"; then
+            status=1
+        fi
+        [[ -f "${directory}/pass-${pass}.json" ]] || status=1
+        perf_net local >/dev/null
+        echo "target/ of buck2: $("${perf_compose[@]}" exec -T ws-perf du -sh /workspace/buck2/target | cut -f1)"
+        docker stats --no-stream --format 'ws-perf now: {{.MemUsage}}, CPU {{.CPUPerc}}' \
+            "$(perf_container_id)"
+        ((status == 0)) || break
+    done
+    trap - EXIT
+    ((status == 0)) || { echo "Pass ${pass} failed: see ${directory}/pass-${pass}.log" >&2; return 1; }
+
+    ln -sfn "$(basename "$directory")" perf/results/latest
+    # A first start is measured once, not held to the baseline of a restarted container.
+    local baseline=()
+    if [[ -f perf/baseline.json && "$state" == restarted ]]; then
+        baseline=(--baseline perf/baseline.json)
+    fi
+    echo
+    "$tool" report "${directory}"/pass-*.json --output "${directory}/report.json" \
+        --meta "rust_analyzer=$(perf_rust_analyzer_version)" \
+        --meta "target_size=$("${perf_compose[@]}" exec -T ws-perf du -sh /workspace/buck2/target | cut -f1)" \
+        ${baseline[@]+"${baseline[@]}"} \
+        | tee "${directory}/report.txt"
+}
+
+perf() {
+    case "${1:-help}" in
+        up) perf_up ;;
+        net) perf_net "${2:-}" ;;
+        run) perf_run "${@:2}" ;;
+        baseline)
+            local report=${2:-perf/results/latest}/report.json
+            [[ -f "$report" ]] || { echo "no $report: ./dev.sh perf run first" >&2; return 1; }
+            cp "$report" perf/baseline.json
+            echo "perf/baseline.json is now $(cd "$(dirname "$report")" && pwd -P)/report.json"
+            ;;
+        info) perf_info ;;
+        logs) "${perf_compose[@]}" logs -f ws-perf ;;
+        memory) perf_memory ;;
+        down) "${perf_compose[@]}" rm --stop --force ws-perf netem-perf perf-seed ;;
+        reset)
+            "${perf_compose[@]}" rm --stop --force ws-perf netem-perf perf-seed
+            docker volume rm --force zed-web_ws-perf-code zed-web_ws-perf-target \
+                zed-web_ws-perf-home >/dev/null
+            ;;
+        *)
+            cat <<HELP
+Usage: ./dev.sh perf <command>
+
+  up               build, seed (buck2 and its crates) and start ws-perf, port 4434
+  net <profile>    local, proche (20 ms, 50 Mbit/s), lointain (100 ms, 0.5 %, 20 Mbit/s)
+                   or degrade (300 ms, 5 %), on what ws-perf sends
+  run [options]    restart ws-perf, apply the profile, run the scenario, restore the network;
+                   then print the table and compare it with perf/baseline.json
+      --profile p  network profile (local)
+      --runs n     passes, each on a restarted container (3)
+      --state s    restarted (target/ kept) or first-start (target/ emptied first)
+      --samples n  samples of each warm request (scenario: 30)
+      --no-restart keep the container between passes (each pass still starts its own
+                   project server, hence its own rust-analyzer)
+  baseline [dir]   keep the report of the last run (or of dir) as perf/baseline.json
+  info             certificate hash and the command for Zed desktop
+  logs             follow the logs of ws-perf
+  memory           memory of the processes of ws-perf
+  down             stop ws-perf and netem-perf, keep their volumes
+  reset            the same, and delete the volumes of ws-perf (buck2, its target/, home)
+
+ZED_PERF_TOOL: a project-benchmarks binary to use instead of building it here.
+HELP
+            ;;
+    esac
+}
+
 case "${1:-help}" in
     up)
         files=()
@@ -244,6 +494,7 @@ case "${1:-help}" in
     restore)
         netem "tc qdisc del dev eth0 root" || true
         ;;
+    perf) perf "${@:2}" ;;
     down) "${compose[@]}" --profile tools --profile e2e down ;;
     reset)
         # The build caches (cargo registry, target of the tests) stay: rebuilding them takes long.

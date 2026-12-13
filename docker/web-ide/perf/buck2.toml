@@ -1,0 +1,98 @@
+# Performance scenario of the web IDE bench (`./dev.sh perf run`), played by `project-benchmarks
+# scenario` (crates/project_benchmarks) against the ws-perf workspace: buck2 at a fixed commit.
+#
+# Every request must answer with what `expect` says, or the run fails: a time measured on an empty
+# answer is worthless. Positions are lines of this commit, counted from 1, with `|` where the
+# cursor goes.
+
+name = "buck2"
+commit = "73c00a574de663a61d597edb1ec0b1b4cc89e8d2"
+workspace = "/workspace/buck2"
+language_server = "rust-analyzer"
+# Its startup `cargo check`, for the diagnostics: measured apart (`diagnostics_done`), since
+# completions answer before it ends. The warm requests wait for it.
+diagnostics_progress_token = "rust-analyzer/flycheck"
+
+# rust-analyzer is ready when it has reported no work but the diagnostics for `quiet_seconds`, and
+# this completion answers. Its work comes in several pieces (cargo metadata, build scripts and
+# procedural macros, indexing), with short gaps in between.
+readiness_probe = "build_count"
+quiet_seconds = 5.0
+# A first start builds the build scripts and procedural macros of the whole workspace.
+ready_timeout_seconds = 3600
+
+pings = 20
+warmup = 5
+samples = 30
+open_samples = 5
+search_samples = 3
+
+# Files that no request below keeps open: an open buffer would be reused, not opened.
+[[files]]
+name = "ordinary"
+path = "app/buck2_common/src/legacy_configs/parser.rs"
+
+[[files]]
+name = "buck2_concurrency"
+path = "app/buck2_concurrency/src/lib.rs"
+
+[[files]]
+name = "gui_snapshots"
+path = "tools/retrace/snapshots/tests/gui_snapshots.rs"
+
+# Methods of a Vec, in an ordinary file.
+[[completions]]
+name = "build_count"
+path = "app/buck2_common/src/build_count.rs"
+line = 78
+cursor = "for target in patterns.target_patterns.|iter() {"
+expect = "iter"
+
+# Methods of a VecDeque, in a 280 KB file.
+[[completions]]
+name = "buck2_concurrency"
+path = "app/buck2_concurrency/src/lib.rs"
+line = 1335
+cursor = "while let Some(waiter) = self.update_waiters.|pop_front() {"
+expect = "pop_front"
+
+# A function of another crate of the workspace.
+[[definitions]]
+name = "build_count"
+path = "app/buck2_common/src/build_count.rs"
+line = 137
+cursor = "async_fs_util::|create_dir_all(&self.base_dir)"
+expect = "buck2_fs"
+
+# A type of another crate of the workspace.
+[[definitions]]
+name = "buck2_concurrency"
+path = "app/buck2_concurrency/src/lib.rs"
+line = 1113
+cursor = "active_commands: |BuckMutInsertionMap::new(),"
+expect = "buck2_hash"
+
+# A function of the standard library: its documentation comes from rust-src.
+[[hovers]]
+name = "build_count"
+path = "app/buck2_common/src/build_count.rs"
+line = 124
+cursor = "Duration::|from_millis(2000)"
+expect = "from_millis"
+
+[[hovers]]
+name = "buck2_concurrency"
+path = "app/buck2_concurrency/src/lib.rs"
+line = 1124
+cursor = "update_waiters: |VecDeque::new(),"
+expect = "VecDeque"
+
+# 1 file and 4 matches.
+[[searches]]
+name = "rare"
+query = "ensure_update_attempt_current"
+
+# 836 files and 3,147 matches: under the limits of a project search (5,000 files, 10,000 matches).
+[[searches]]
+name = "frequent"
+query = "Allocative"

@@ -134,6 +134,80 @@ services:
     environment:
       CARGO_TARGET_DIR: /target
 
+  # The performance workspace (`./dev.sh perf`): buck2 at a fixed commit, apart from ws-demo so that
+  # measuring never disturbs the other scenarios. It has its own ports, volumes and netem.
+  perf-seed:
+    build:
+      context: ../..
+      dockerfile: docker/web-ide/Dockerfile
+      target: ws-perf
+      args:
+        CARGO_PROFILE: ${ZED_WEB_CARGO_PROFILE:-release}
+        ZED_WEB_SERVER: ${ZED_WEB_SERVER:-builder}
+    image: zed-web-perf:dev
+    profiles: ["perf"]
+    user: dev
+    entrypoint: ["/opt/zed-web/perf-seed.sh"]
+    networks: [perf]
+    environment: &perf-workspace
+      ZED_WEB_WORKSPACE: /workspace/buck2
+      BUCK2_COMMIT: 73c00a574de663a61d597edb1ec0b1b4cc89e8d2
+    volumes: &perf-volumes
+      - ws-perf-code:/workspace
+      - ws-perf-target:/workspace/buck2/target
+      # The cargo registry, and the rust-analyzer that the project server downloads.
+      - ws-perf-home:/home/dev
+
+  ws-perf:
+    image: zed-web-perf:dev
+    profiles: ["perf"]
+    init: true
+    # A network of its own: `./dev.sh down` removes the default network, which ws-demo uses.
+    networks: [perf]
+    # The server allows the origins http://<name>:<port> with the port it listens on, which must
+    # then be the published one: 4434 inside too.
+    ports:
+      - "4434:4434/udp"
+      - "4434:4434/tcp"
+      - "127.0.0.1:8081:8080/tcp"
+    user: root
+    environment:
+      <<: *perf-workspace
+      ZED_WEB_LISTEN: 0.0.0.0:4434
+      ZED_WEB_AUTH: token-file:-
+      ZED_WEB_SELF_SIGNED: "1"
+      ZED_WEB_SELF_SIGNED_NAMES: ws-perf
+      ZED_WEB_IDLE_TIMEOUT: "0"
+      ZED_WEB_PASS_ENV: RUSTUP_HOME,CARGO_HOME
+    secrets:
+      - source: zed-token-sha256
+        target: /run/zed-web/token.sha256
+    volumes: *perf-volumes
+    depends_on:
+      perf-seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+
+  # Shapes what ws-perf sends, for the network profiles of `./dev.sh perf net`.
+  netem-perf:
+    image: zed-web-netem:dev
+    build:
+      context: ../..
+      dockerfile: docker/web-ide/Dockerfile
+      target: netem
+    profiles: ["perf"]
+    network_mode: "service:ws-perf"
+    cap_add:
+      - NET_ADMIN
+    command: ["sleep", "infinity"]
+
+networks:
+  perf: {}
+
 secrets:
   zed-token:
     file: ./zed-token
@@ -146,3 +220,6 @@ volumes:
   cargo-registry: {}
   cargo-git: {}
   tests-target: {}
+  ws-perf-code: {}
+  ws-perf-target: {}
+  ws-perf-home: {}

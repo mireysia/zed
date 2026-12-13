@@ -1,8 +1,8 @@
 # Docker Compose test bench — Zed web IDE, phase 0
 
 This folder tests the Zed web IDE on a Mac, with Docker Desktop or OrbStack: phase 0 (steps E0
-to E7b), the terminals of E8 and the web client's pre-test of E14. Everything is driven by
-`./dev.sh`.
+to E7b), the terminals of E8 and the web client's pre-test of E14. It also measures Zed desktop in a
+remote workspace the size of buck2, per network profile (P0). Everything is driven by `./dev.sh`.
 
 ## Requirements
 
@@ -53,6 +53,7 @@ ZED_WEB_SERVER=prebuilt docker/web-ide/dev.sh up
 | `netem` | Shares the network of `ws-demo` and applies `tc netem` to it (cut, loss, latency) |
 | `tests` | Integration tests of the server, on Linux, and the wasm check of the web client |
 | `e2e` | Browser tests of the web client: Playwright and headless Chromium, in the network namespace of `ws-demo` |
+| `perf-seed`, `ws-perf`, `netem-perf` | The performance workspace of P0: buck2 on port 4434, apart from `ws-demo` (`./dev.sh perf`) |
 
 ## Scenarios by step
 
@@ -399,6 +400,115 @@ same server.
   and `data-entries` the number `wt-client` counted;
 - take-over: a second page takes the server over; the first one stops with the take-over reason,
   and the second one is still connected 5 s later.
+
+### P0 — Performance bench and native baseline
+
+What Zed desktop is worth today in a remote workspace the size of buck2, per network profile: the
+bar the web client must reach. `./dev.sh perf` drives its own workspace, apart from `ws-demo`:
+
+| Service | Role |
+| --- | --- |
+| `perf-seed` | Runs once before `ws-perf`, as `dev`: fetches buck2 at the commit of the scenario (`git fetch --depth 1`), then its crates (`cargo fetch`). Does nothing once the volume holds them. |
+| `ws-perf` | `serve` on port 4434 (UDP and TCP, the same port inside, since the allowed origins carry it), health on `127.0.0.1:8081`, workspace `/workspace/buck2`. Its image adds the nightly that buck2 pins (with `rust-src` and `llvm-tools-preview`) to that of `ws-demo`. |
+| `netem-perf` | Shares the network of `ws-perf` and shapes what it sends, for the network profiles. |
+
+They have the `perf` profile and a network of their own, and their own volumes:
+`zed-web_ws-perf-code` (buck2), `zed-web_ws-perf-target` (its `target/`, which rust-analyzer fills
+with build scripts and procedural macros) and `zed-web_ws-perf-home` (home of `dev`: the cargo
+registry, the rust-analyzer the project server downloads). They use the same token as `ws-demo`.
+`./dev.sh perf` never touches `ws-demo`, its volumes, or `netem`.
+
+```sh
+./dev.sh perf up                       # build, seed (a few minutes the first time), start
+./dev.sh perf run                      # local profile, 3 passes
+./dev.sh perf run --profile proche     # or lointain, degrade; --runs n
+./dev.sh perf baseline                 # keep the last report as the local baseline
+./dev.sh perf down                     # stop ws-perf and netem-perf, keep the volumes
+```
+
+rust-analyzer on buck2 takes several GB and every CPU while it indexes: start `ws-perf` to
+measure, and stop it afterwards.
+
+#### The client
+
+The measures come from `project-benchmarks` (`crates/project_benchmarks`), a headless Zed: the same
+`RemoteClient`, `Project` and languages as Zed desktop, with real executors, timed with `Instant`.
+It connects over WebTransport like `zed-web://`: it reads the certificate hash from
+`/zed/dev-info` and the token from `ZED_WEB_TOKEN`, never from its command line. `run` builds it
+at the root of this checkout in `release-fast` with line tables only (never a dev build: the
+client parses what it opens), or takes the binary in `ZED_PERF_TOOL`. Its other modes stay: a
+project search, local or over SSH.
+
+The scenario is `perf/buck2.toml`: the commit, the files to open, positions of completions,
+definitions and hovers in that commit, and two searches. Every answer must contain what the
+scenario expects, or the pass fails: a time measured on an empty answer is worthless. The commit
+is checked against the server's repository.
+
+A pass restarts `ws-perf` (no project server or rust-analyzer left, `target/` kept: the common case
+today) and applies the profile. Then it connects and, as a user would, opens the file of the
+readiness probe as soon as the tree is there, which starts rust-analyzer. Once rust-analyzer has
+settled, on an idle server, it measures round trips, file opens, warm requests and searches. Times
+are in milliseconds from the start of the connection when the name does not say otherwise:
+
+| Measure | What it is |
+| --- | --- |
+| `connect` | Ticket, QUIC and WebTransport handshakes, project server started, protocol handshake |
+| `tree` | Until the client holds the whole first scan of the worktree (`tree.entries` in the counts) |
+| `first_completion` | The completion of the readiness probe, repeated until it answers anything |
+| `language_server_started` | When the client first knows of rust-analyzer |
+| `language_server_ready` | When rust-analyzer last reported work (its `$/progress`, which the status bar shows), once it has reported none for 5 s and the readiness probe answers with what it expects. Its `cargo check` for the diagnostics does not count: completions answer before it ends |
+| `diagnostics_done` | When that `cargo check` ends (`rust-analyzer/flycheck`), nothing else under way for 5 s. What follows waits for it |
+| `rtt` | 20 `Ping` requests: the effective round trip of the profile, through `serve`, the proxy and the project server |
+| `open.<file>.text`, `open.<file>.parsed` | From `open_buffer` to its text, then to the end of its parse on the client (language set, syntax tree complete). 5 samples, the buffer released in between |
+| `warm.<request>.<position>` | Completion, definition, hover: 5 warm-up requests, then 30 samples each |
+| `search.<name>.first`, `search.<name>.done` | Project search: first result, end (files and matches in the counts). 3 samples |
+
+The pass also records the work rust-analyzer reported (titles, start and end), and the memory of
+`ws-perf` every 2 s (`./dev.sh perf memory`: RSS of each process, and the memory of the container
+as `docker stats` counts it), with its peak and its median once rust-analyzer has settled.
+
+`run` writes each pass in `perf/results/<date>-<profile>-<state>/pass-<n>.json` and its log, merges
+them into `report.json` and prints the table: n, p50, p95, min, max, and the p50 of each pass, which
+shows how much passes differ. Each pass carries the commits of the server and the client, the
+rust-analyzer version, the commit of buck2, the profile, the Docker resources and the load of the
+Mac. With `perf/baseline.json` (`./dev.sh perf baseline`), `run` fails if a p50 is more than 10 %
+**and** 5 ms slower than the baseline: the absolute threshold keeps small values from failing on
+noise. Results and baseline depend on the machine: git ignores them.
+
+Options of `run`: `--state first-start` empties `target/` before each pass (rust-analyzer then
+builds every build script and procedural macro of buck2, and checks the workspace: about 10 GB of
+memory at the peak, 16 GB for Docker Desktop are safer), without comparing with the baseline;
+`--samples n`; `--no-restart`.
+
+#### Network profiles
+
+`./dev.sh perf net <profile>`, applied by `run` and removed after each pass. As for `degrade`, netem
+only shapes what `ws-perf` sends, so the whole delay is one way. The queue holds 10,000 packets: with
+the default 1,000, a long delay alone would drop packets whenever `ws-perf` sends at full speed
+(`degrade` has no rate limit).
+
+| Profile | netem |
+| --- | --- |
+| `local` | none |
+| `proche` | 20 ms, 50 Mbit/s |
+| `lointain` | 100 ms, 0.5 % loss, 20 Mbit/s |
+| `degrade` | 300 ms, 5 % loss |
+
+#### By hand with Zed desktop
+
+```sh
+./dev.sh perf info
+ZED_WEB_TOKEN=$(cat docker/web-ide/zed-token) cargo run -- 'zed-web://localhost:4434/workspace/buck2?cert=<hash>'
+```
+
+Trust the worktree from the banner of the restricted mode: until then, the server starts no language
+server (the tool does the same). Then check that what the tool measures matches what Zed shows: the
+completion menu at the positions of the scenario, and the state of rust-analyzer in the status bar
+(its indexing ends at `language_server_ready`, its `cargo check` at `diagnostics_done`).
+
+The `docker exec` transport of Zed (E0) is not measured: it uploads a Linux build of Zed's server,
+which a dev build of Zed on the Mac does not have. It would run the same proxy and project server
+as WebTransport anyway.
 
 ## Build caches
 
