@@ -63,6 +63,18 @@ impl TerminalSession {
         }
     }
 
+    /// Shuts the project server down, as a client that quits does, and waits for the end of the
+    /// session.
+    async fn shut_down(mut self) -> Result<()> {
+        let id = self.next_message_id;
+        self.next_message_id += 1;
+        self.session
+            .send(proto::ShutdownRemoteServer {}.into_envelope(id, None, None))
+            .await?;
+        self.session.close_reason().await;
+        Ok(())
+    }
+
     async fn attach(&self, terminal_id: &str, resume_offset: Option<u64>) -> Result<Terminal> {
         let (send, recv) = web_transport::open_process_stream(&self.session.connection).await?;
         let mut terminal = Terminal {
@@ -443,6 +455,53 @@ async fn terminals_outlive_their_streams() -> Result<()> {
         unknown.wait_for_closed().await?,
         CloseReason::UnknownTerminal
     );
+    Ok(())
+}
+
+/// The process host keeps the terminals of a project server when a new client replaces the
+/// project server, which kills it, and when the client quits, which shuts it down. Either way,
+/// the next client finds them by their id.
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_outlive_their_project_server() -> Result<()> {
+    let server = TestServer::start().await?;
+    let identifier = "it-host";
+    let mut session = TerminalSession::start(&server, identifier).await?;
+    let terminal_id = new_terminal_id();
+    let opened = session
+        .open(interactive_shell(&terminal_id, 80, 24))
+        .await?;
+    let mut terminal = session.attach(&terminal_id, Some(0)).await?;
+    terminal.input("echo before-$((1 + 1))\n").await?;
+    terminal.read_until("before-2").await?;
+    drop(terminal);
+
+    let mut session = TerminalSession::start(&server, identifier).await?;
+    let reopened = session
+        .open(interactive_shell(&terminal_id, 80, 24))
+        .await?;
+    assert!(
+        !reopened.created,
+        "the terminal survived the project server"
+    );
+    assert_eq!(reopened.pid, opened.pid);
+    let mut terminal = session.attach(&terminal_id, None).await?;
+    terminal.read_until("before-2").await?;
+    assert_eq!(terminal.snapshots.len(), 1, "a new client gets a snapshot");
+    drop(terminal);
+
+    session.shut_down().await?;
+    let mut session = TerminalSession::start(&server, identifier).await?;
+    let reopened = session
+        .open(interactive_shell(&terminal_id, 80, 24))
+        .await?;
+    assert!(
+        !reopened.created,
+        "the terminal survived the shutdown of the project server"
+    );
+    assert_eq!(reopened.pid, opened.pid);
+    let mut terminal = session.attach(&terminal_id, None).await?;
+    terminal.input("echo after-$((2 + 2))\n").await?;
+    terminal.read_until("after-4").await?;
     Ok(())
 }
 

@@ -15859,6 +15859,7 @@ dependencies = [
  "rust-embed",
  "rustls",
  "semver",
+ "serde",
  "serde_json",
  "settings",
  "sha2 0.10.9",

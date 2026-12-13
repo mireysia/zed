@@ -25,8 +25,9 @@ use nix::{
     unistd::Pid,
 };
 use remote::command::RemoteCommand;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PtySize {
     pub cols: u16,
     pub rows: u16,
@@ -102,26 +103,7 @@ pub(crate) fn spawn(
                 if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // The mask and dispositions of the server, whose threads block signals, must
-                // not leak into the program: the standard library leaves the mask as is.
-                let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-                libc::sigemptyset(mask.as_mut_ptr());
-                let result =
-                    libc::pthread_sigmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut());
-                if result != 0 {
-                    return Err(io::Error::from_raw_os_error(result));
-                }
-                for signal in [
-                    libc::SIGCHLD,
-                    libc::SIGHUP,
-                    libc::SIGINT,
-                    libc::SIGQUIT,
-                    libc::SIGTERM,
-                    libc::SIGALRM,
-                ] {
-                    libc::signal(signal, libc::SIG_DFL);
-                }
-                Ok(())
+                reset_signals()
             });
         }
         process.spawn()
@@ -131,6 +113,36 @@ pub(crate) fn spawn(
         master: pty.master,
         child,
     })
+}
+
+/// Restores the default mask and dispositions of signals in a child, between fork and exec.
+/// The threads of the servers block signals, and the standard library leaves the mask as is.
+///
+/// # Safety
+///
+/// Only async-signal-safe functions run here, so it may run between fork and exec.
+pub(crate) unsafe fn reset_signals() -> io::Result<()> {
+    // SAFETY: `sigemptyset`, `pthread_sigmask` and `signal` are async-signal-safe, and `mask`
+    // is initialized by `sigemptyset` before it is read.
+    unsafe {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        libc::sigemptyset(mask.as_mut_ptr());
+        let result = libc::pthread_sigmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut());
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        for signal in [
+            libc::SIGCHLD,
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGALRM,
+        ] {
+            libc::signal(signal, libc::SIG_DFL);
+        }
+    }
+    Ok(())
 }
 
 /// Unlike alacritty's resize, reports a failure instead of exiting the process.

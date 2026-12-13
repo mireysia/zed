@@ -29,7 +29,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{ProcessServer, clamp_size, process::Process};
+use super::{ProcessHost, process::Process, size_from_proto};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a protocol error waits for the sender to tell the client, which may not read.
@@ -73,7 +73,7 @@ impl Attachment {
 }
 
 /// Serves a connection to the process socket, relayed from a process stream.
-pub(super) async fn serve(server: Arc<ProcessServer>, stream: UnixStream) -> Result<()> {
+pub(super) async fn serve(server: Arc<ProcessHost>, stream: UnixStream) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut read_buffer = Vec::new();
     let mut write_buffer = Vec::new();
@@ -111,7 +111,7 @@ pub(super) async fn serve(server: Arc<ProcessServer>, stream: UnixStream) -> Res
     process.attach(attachment.clone());
     log::info!("attached to terminal {}", process.id);
     if let Some(size) = &attach.size {
-        server.resize(&process, clamp_size(Some(size)));
+        server.resize(&process, size_from_proto(Some(size)));
     }
 
     let result = {
@@ -192,7 +192,7 @@ fn snapshot_frame(snapshot: Snapshot, kind: SnapshotKind) -> terminal_server_fra
 async fn receive_frames(
     reader: &mut OwnedReadHalf,
     buffer: &mut Vec<u8>,
-    server: &ProcessServer,
+    server: &ProcessHost,
     process: &Process,
     attachment: &Attachment,
 ) -> Result<()> {
@@ -209,7 +209,7 @@ async fn receive_frames(
                 process.write_input(input.data, input.input_seq);
             }
             Some(terminal_client_frame::Frame::Resize(size)) => {
-                server.resize(process, clamp_size(Some(&size)));
+                server.resize(process, size_from_proto(Some(&size)));
             }
             Some(terminal_client_frame::Frame::Clear(_)) => process.clear(),
             Some(terminal_client_frame::Frame::Signal(signal)) => {

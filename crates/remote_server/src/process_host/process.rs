@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use super::{
     attachment::Attachment,
+    control::OpenedTerminal,
     pty::{self, PtySize},
 };
 
@@ -137,12 +138,12 @@ impl Process {
         Ok(process)
     }
 
-    pub(crate) fn open_response(&self, created: bool) -> proto::TerminalOpenResponse {
-        proto::TerminalOpenResponse {
+    pub(super) fn opened(&self, created: bool) -> OpenedTerminal {
+        OpenedTerminal {
             created,
             pid: self.pid,
             program: self.program.clone(),
-            exit: self.state.lock().exit,
+            exit: self.state.lock().exit.map(Into::into),
         }
     }
 

@@ -69,6 +69,7 @@ rpc.workspace = true
 rustls = { workspace = true, features = ["ring"] }
 rust-embed = { workspace = true, optional = true, features = ["debug-embed"] }
 semver.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 settings.workspace = true

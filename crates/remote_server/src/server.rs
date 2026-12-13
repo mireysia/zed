@@ -1,6 +1,8 @@
 mod global_skills;
 mod headless_project;
 #[cfg(unix)]
+mod process_host;
+#[cfg(unix)]
 mod process_server;
 mod tcp;
 mod web_server;
@@ -84,9 +86,10 @@ pub enum Commands {
         stdout_socket: PathBuf,
         #[arg(long)]
         stderr_socket: PathBuf,
-        /// Socket accepting the streams of terminals, relayed by `serve`.
+        /// The identifier of the project server, which names the process host of its
+        /// terminals.
         #[arg(long)]
-        process_socket: PathBuf,
+        identifier: Option<String>,
     },
     Proxy {
         #[arg(long)]
@@ -103,6 +106,13 @@ pub enum Commands {
     },
     #[cfg(unix)]
     Exec,
+    /// Runs the terminals of the project server `identifier`, which starts it.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ProcessHost {
+        #[arg(long)]
+        identifier: String,
+    },
     /// Serves a workspace to Zed over WebTransport.
     Serve(ServeArgs),
     /// Checks a `serve` endpoint from the command line.
@@ -121,14 +131,14 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             stdin_socket,
             stdout_socket,
             stderr_socket,
-            process_socket,
+            identifier,
         } => execute_run(
             log_file,
             pid_file,
             stdin_socket,
             stdout_socket,
             stderr_socket,
-            process_socket,
+            identifier,
         ),
         Commands::Proxy {
             identifier,
@@ -136,6 +146,8 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
+        #[cfg(unix)]
+        Commands::ProcessHost { identifier } => process_host::execute_process_host(identifier),
         Commands::Serve(args) => web_server::execute_serve(args),
         #[cfg(unix)]
         Commands::DebugClient(args) => web_server::execute_debug_client(args),
@@ -470,6 +482,37 @@ fn init_logging_server(log_file_path: &Path) -> Result<Receiver<Vec<u8>>> {
     Ok(rx)
 }
 
+/// Logs the process host of terminals to `log_file_path` only: no client reads its output.
+#[cfg(unix)]
+fn init_logging_process_host(log_file_path: &Path) -> Result<()> {
+    let log_file = RotatingLogFile::open(log_file_path)
+        .context("Failed to open rotating process host log file")?;
+    let old_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let message = info.payload_as_str().unwrap_or("Box<Any>");
+        let location = info
+            .location()
+            .map_or_else(|| "<unknown>".to_owned(), |location| location.to_string());
+        log::error!("process host panicked at {location}:\n{message}\n{backtrace}");
+        old_hook(info);
+    }));
+    env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Info)
+        .parse_default_env()
+        .target(env_logger::Target::Pipe(Box::new(log_file)))
+        .format(|buf, record| {
+            let mut log_record = LogRecord::new(record);
+            log_record.message =
+                std::borrow::Cow::Owned(format!("(process host) {}", log_record.message));
+            serde_json::to_writer(&mut *buf, &log_record)?;
+            buf.write_all(b"\n")?;
+            Ok(())
+        })
+        .init();
+    Ok(())
+}
+
 /// Initializes the telemetry queue on the remote server, forwarding every
 /// emitted event to the connected client over the proto channel.
 ///
@@ -741,7 +784,7 @@ pub fn execute_run(
     stdin_socket: PathBuf,
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
-    process_socket: PathBuf,
+    identifier: Option<String>,
 ) -> Result<()> {
     init_paths()?;
 
@@ -778,22 +821,20 @@ pub fn execute_run(
     };
     let log_rx = init_logging_server(&log_file)?;
     log::info!(
-        "starting up with PID {}:\npid_file: {:?}, log_file: {:?}, stdin_socket: {:?}, stdout_socket: {:?}, stderr_socket: {:?}, process_socket: {:?}",
+        "starting up with PID {}:\npid_file: {:?}, log_file: {:?}, stdin_socket: {:?}, stdout_socket: {:?}, stderr_socket: {:?}, identifier: {:?}",
         pid,
         pid_file,
         log_file,
         stdin_socket,
         stdout_socket,
         stderr_socket,
-        process_socket
+        identifier
     );
 
     write_pid_file(&pid_file, pid)
         .with_context(|| format!("failed to write pid file: {pid_file:?}"))?;
 
     let listeners = ServerListeners::new(stdin_socket, stdout_socket, stderr_socket)?;
-    #[cfg(unix)]
-    let process_listener = process_server::bind(&process_socket)?;
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)))
@@ -902,13 +943,11 @@ pub fn execute_run(
 
         handle_crash_files_requests(&project, &session);
         #[cfg(unix)]
-        project
-            .read(cx)
-            .process_server
-            .clone()
-            .listen(process_listener, cx)
-            .context("listening for process streams")
-            .log_err();
+        if let Some(identifier) = identifier {
+            project.read(cx).process_server.use_process_host(identifier);
+        }
+        #[cfg(not(unix))]
+        drop(identifier);
 
         cx.background_spawn(async move {
             cleanup_old_binaries_wsl();
@@ -954,10 +993,11 @@ struct ServerPaths {
     stdin_socket: PathBuf,
     stdout_socket: PathBuf,
     stderr_socket: PathBuf,
-    process_socket: PathBuf,
+    identifier: String,
 }
 
-/// The socket of the project server `identifier` that accepts the streams of terminals.
+/// The socket of the project server `identifier` that accepts the streams of terminals. Its
+/// process host listens on it, so that terminals outlive the project server.
 pub(crate) fn process_socket_path(identifier: &str) -> PathBuf {
     paths::remote_server_state_dir()
         .join(identifier)
@@ -983,7 +1023,6 @@ impl ServerPaths {
         let stdin_socket = server_dir.join("stdin.sock");
         let stdout_socket = server_dir.join("stdout.sock");
         let stderr_socket = server_dir.join("stderr.sock");
-        let process_socket = process_socket_path(identifier);
         let log_file = logs_dir().join(format!("server-{}.log", identifier));
 
         Ok(Self {
@@ -991,7 +1030,7 @@ impl ServerPaths {
             stdin_socket,
             stdout_socket,
             stderr_socket,
-            process_socket,
+            identifier: identifier.to_string(),
             log_file,
         })
     }
@@ -1203,7 +1242,6 @@ fn kill_running_server(pid: u32, paths: &ServerPaths) -> Result<(), ExecuteProxy
         &paths.stdin_socket,
         &paths.stdout_socket,
         &paths.stderr_socket,
-        &paths.process_socket,
     ] {
         log::debug!("cleaning up file {:?} before starting new server", file);
         std::fs::remove_file(file).ok();
@@ -1222,9 +1260,6 @@ pub enum SpawnServerError {
 
     #[error("failed to remove stderr socket")]
     RemoveStderrSocket(#[source] std::io::Error),
-
-    #[error("failed to remove process socket")]
-    RemoveProcessSocket(#[source] std::io::Error),
 
     #[error("failed to get current_exe")]
     CurrentExe(#[source] std::io::Error),
@@ -1246,10 +1281,6 @@ async fn spawn_server(paths: &ServerPaths) -> Result<(), SpawnServerError> {
     }
     if paths.stderr_socket.exists() {
         std::fs::remove_file(&paths.stderr_socket).map_err(SpawnServerError::RemoveStderrSocket)?;
-    }
-    if paths.process_socket.exists() {
-        std::fs::remove_file(&paths.process_socket)
-            .map_err(SpawnServerError::RemoveProcessSocket)?;
     }
 
     let binary_name = std::env::current_exe().map_err(SpawnServerError::CurrentExe)?;
@@ -1307,8 +1338,8 @@ fn spawn_server_windows(binary_name: &Path, paths: &ServerPaths) -> Result<(), S
         .arg(&paths.stdout_socket)
         .arg("--stderr-socket")
         .arg(&paths.stderr_socket)
-        .arg("--process-socket")
-        .arg(&paths.process_socket)
+        .arg("--identifier")
+        .arg(&paths.identifier)
         .creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .map_err(SpawnServerError::ProcessStatus)?;
@@ -1333,8 +1364,8 @@ fn spawn_server_normal(binary_name: &Path, paths: &ServerPaths) -> Result<(), Sp
         .arg(&paths.stdout_socket)
         .arg("--stderr-socket")
         .arg(&paths.stderr_socket)
-        .arg("--process-socket")
-        .arg(&paths.process_socket);
+        .arg("--identifier")
+        .arg(&paths.identifier);
 
     server_process
         .spawn()
