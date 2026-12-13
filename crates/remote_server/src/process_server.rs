@@ -373,7 +373,7 @@ impl ProcessHostClient {
     }
 }
 
-fn is_not_listening(error: &anyhow::Error) -> bool {
+pub(crate) fn is_not_listening(error: &anyhow::Error) -> bool {
     error.downcast_ref::<io::Error>().is_some_and(|error| {
         matches!(
             error.kind(),

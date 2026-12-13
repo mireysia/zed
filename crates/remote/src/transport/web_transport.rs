@@ -88,6 +88,30 @@ pub const TOKEN_ENV_VAR: &str = "ZED_WEB_TOKEN";
 pub use remote_codec::MAX_ENVELOPE_LEN;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 
+/// The identifier that a client gives its sessions: its own, plus a nonce drawn once per process,
+/// or per page in a browser. Two clients can share an identifier, such as two Zed whose
+/// workspaces have the same number, or two tabs of a browser profile; the server tells them apart
+/// by the nonce, and never lets one resume the session of the other. A client keeps it when it
+/// reconnects, even through a new connection.
+fn session_identifier(identifier: &str) -> String {
+    static NONCE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(random_nonce);
+    format!("{identifier}-{:08x}", *NONCE)
+}
+
+/// Not a secret, only distinct from one process to the next: the keys of a `RandomState` are
+/// random for each process.
+#[cfg(not(target_family = "wasm"))]
+fn random_nonce() -> u32 {
+    use std::hash::BuildHasher as _;
+    std::collections::hash_map::RandomState::new().hash_one(std::process::id()) as u32
+}
+
+/// Not a secret, only distinct from one page to the next.
+#[cfg(target_family = "wasm")]
+fn random_nonce() -> u32 {
+    (js_sys::Math::random() * f64::from(u32::MAX)) as u32
+}
+
 #[cfg(not(target_family = "wasm"))]
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(not(target_family = "wasm"))]
@@ -740,6 +764,7 @@ impl RemoteConnection for WebTransportRemoteConnection {
         let token = self.token.clone();
         let origin = self.origin.clone();
         let session_slot = self.session.clone();
+        let identifier = session_identifier(&unique_identifier);
         let http_client = cx.update(|cx| cx.http_client());
         cx.spawn(async move |cx| {
             let ticket =
@@ -750,7 +775,7 @@ impl RemoteConnection for WebTransportRemoteConnection {
                     options,
                     origin,
                     ticket.ticket,
-                    unique_identifier,
+                    identifier,
                     reconnect,
                     incoming_tx,
                     outgoing_rx,

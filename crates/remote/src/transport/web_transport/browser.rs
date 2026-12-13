@@ -233,6 +233,7 @@ impl RemoteConnection for WebTransportRemoteConnection {
         delegate.set_status(Some("Opening a WebTransport session"), cx);
         let options = self.options.clone();
         let first_ticket = self.first_ticket.lock().take();
+        let identifier = super::session_identifier(&unique_identifier);
         let (close_tx, close_rx) = oneshot::channel();
         *self.close_session.lock() = Some(close_tx);
         cx.spawn(async move |cx| {
@@ -240,7 +241,7 @@ impl RemoteConnection for WebTransportRemoteConnection {
                 Some(ticket) => ticket,
                 None => WebClientPage::request_ticket(cx).await?.ticket,
             };
-            let session = open_session(&options, &ticket, &unique_identifier, reconnect).await?;
+            let session = open_session(&options, &ticket, &identifier, reconnect).await?;
             run_session(
                 &session,
                 &ticket,

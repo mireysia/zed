@@ -339,14 +339,12 @@ impl RemoteClientDelegate for Delegate {
 /// The session identifier of this browser: random, and kept in `localStorage`, which the tabs of
 /// a browser profile share for the server's origin.
 ///
-/// It names the project server of the session. Stable, it gives a browser one project server,
-/// which every page load replaces, as desktop Zed does with the identifier of a workspace:
-/// another tab or a reload does not leave one more behind, alive for good when the server sets
-/// no idle timeout. A second tab takes the session over, and the first one stops rather than
-/// reconnect to a project server that is no longer its own.
-///
-/// A page load still starts a new project server (`reconnect=0`): resuming would replay messages
-/// meant for the previous page, and add the workspace as a second worktree.
+/// It names the client in the server's logs, not the project server: the server runs one
+/// project server for its workspace, which outlives its clients. Every page load joins it as a
+/// new client (`reconnect=0`) and finds it warm, language servers running; resuming the session
+/// of the previous page would replay messages meant for that page. The connection adds a nonce
+/// of its own to the identifier, so that the server tells two tabs apart: a second tab takes the
+/// session over, and the first one stops rather than resume a session that is no longer its own.
 fn browser_identifier() -> u32 {
     let storage = web_sys::window().and_then(|window| window.local_storage().ok().flatten());
     let stored = storage

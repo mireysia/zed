@@ -12,7 +12,6 @@ use futures::FutureExt as _;
 use nix::sys::termios::{self, SetArg, Termios};
 use remote::{
     process_stream::{FrameDecoder, MAX_INPUT_LEN, MAX_SERVER_FRAME_LEN, write_frame},
-    proxy::ProxyLaunchError,
     web_transport::{
         self, SessionCloseReason, WebTransportConnectionOptions, read_envelope, write_envelope,
     },
@@ -83,9 +82,9 @@ struct TermArgs {
     /// Attaches to this terminal, opening it under this id when it does not exist.
     #[arg(long)]
     terminal_id: Option<Uuid>,
-    /// Attaches to a terminal of the project server of another session, such as Zed's
-    /// (`dev-workspace-3`, in the log of `serve`), without opening it. Takes that session over:
-    /// its client takes the terminal back when it reconnects.
+    /// Attaches to a terminal of the project server, resuming the session of another client such
+    /// as Zed (`dev-workspace-3-<nonce>`, in the log of `serve`), without opening the terminal.
+    /// Takes that session over: its client takes the terminal back when it reconnects.
     #[arg(long, requires = "terminal_id")]
     identifier: Option<String>,
     /// Working directory, defaults to the first worktree or the home directory.
@@ -160,15 +159,7 @@ async fn debug_client(args: DebugClientArgs) -> Result<()> {
                     TermSession::attach_only(&options, session_origin, &ticket.ticket, identifier)
                         .await?
                 }
-                None => match TermSession::open(&options, session_origin, &ticket.ticket, true)
-                    .await
-                {
-                    Err(error) if is_server_not_running(&error) => {
-                        let ticket = request_ticket().await?;
-                        TermSession::open(&options, session_origin, &ticket.ticket, false).await?
-                    }
-                    session => session?,
-                },
+                None => TermSession::open(&options, session_origin, &ticket.ticket).await?,
             };
             debug_term(session, term_args).await
         }
@@ -352,17 +343,15 @@ impl TermSession {
         })
     }
 
-    /// Opens a session to the project server of the debug client. Reconnecting keeps the
-    /// terminals of a running project server, which a new one would replace.
+    /// Opens a session as a new client of the project server, which keeps running with its
+    /// terminals.
     async fn open(
         options: &WebTransportConnectionOptions,
         origin: Option<&str>,
         ticket: &str,
-        reconnect: bool,
     ) -> Result<Self> {
         let (connection, send, recv) =
-            web_transport::open_session(options, origin, ticket, SESSION_IDENTIFIER, reconnect)
-                .await?;
+            web_transport::open_session(options, origin, ticket, SESSION_IDENTIFIER, false).await?;
         let mut session = Self {
             connection,
             send,
@@ -421,13 +410,6 @@ impl TermSession {
 #[derive(Debug, thiserror::Error)]
 #[error("the server closed the session: {0:?}")]
 struct ClosedSession(SessionCloseReason);
-
-fn is_server_not_running(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ClosedSession>().is_some_and(|closed| {
-        closed.0
-            == SessionCloseReason::ProxyExited(ProxyLaunchError::ServerNotRunning.to_exit_code())
-    })
-}
 
 async fn debug_term(mut session: TermSession, args: TermArgs) -> Result<()> {
     let terminal_id = args.terminal_id.unwrap_or_else(Uuid::new_v4).to_string();

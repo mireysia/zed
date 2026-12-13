@@ -1,11 +1,11 @@
 //! `zed-web-server serve`: exposes a workspace to Zed over WebTransport (HTTP/3 over QUIC).
 //!
-//! The control stream of each WebTransport session is relayed to a `proxy` subprocess, exactly
-//! like `docker exec` or `ssh` do for the other transports. The proxy starts (or reattaches to)
-//! the project server of the session's identifier, so reconnection, buffering and replay of
-//! messages keep working as they do over SSH. Each process stream of the session is relayed, as
-//! is, to the process socket of that same project server. Only one session is active at a time:
-//! a new one takes over the previous one.
+//! The workspace has one project server, which `serve` starts and which outlives its clients:
+//! see `project_server`. The control stream of each WebTransport session is relayed to a `proxy`
+//! subprocess attached to it, exactly like `docker exec` or `ssh` do for the other transports,
+//! so reconnection, buffering and replay of messages keep working as they do over SSH. Each
+//! process stream of the session is relayed, as is, to the process socket of that same project
+//! server. Only one session is active at a time: a new one takes over the previous one.
 //!
 //! The proxy and everything it starts, terminals included, run as the same user as `serve`.
 //! They inherit none of its configuration: `serve` only knows the hash of the access token,
@@ -13,6 +13,7 @@
 
 #[cfg(unix)]
 mod debug_client;
+mod project_server;
 
 use std::{
     borrow::Cow,
@@ -62,7 +63,10 @@ use tokio::{
 use url::Url;
 use wtransport::{Endpoint, Identity, ServerConfig, endpoint::IncomingSession};
 
-/// Read by `run` to bound how long a project server waits for a client.
+use project_server::{Admission, ProjectServer};
+
+/// Read by `run` to bound how long a project server waits for a client. `serve` owns its project
+/// server, which never stops by itself.
 pub(crate) const IDLE_TIMEOUT_ENV_VAR: &str = "ZED_REMOTE_SERVER_IDLE_TIMEOUT_SECS";
 /// Read by `run` to bound the memory of its terminals.
 const TERMINAL_MEMORY_ENV_VAR: &str = "ZED_REMOTE_SERVER_TERMINAL_MEMORY_MB";
@@ -161,9 +165,6 @@ pub struct ServeArgs {
     /// (`-` reads it from stdin), or `none` to accept any token (local tests only).
     #[arg(long, env = "ZED_WEB_AUTH")]
     auth: AuthMode,
-    /// Seconds a project server keeps running without a client. 0 means forever.
-    #[arg(long, env = "ZED_WEB_IDLE_TIMEOUT", default_value_t = 0)]
-    idle_timeout: u64,
     /// Memory that the terminals of a project server can take for their history and logs, in
     /// MiB.
     #[arg(
@@ -280,6 +281,8 @@ struct ServerState {
     port: u16,
     active_session: Mutex<Option<ActiveSession>>,
     next_session_id: AtomicU64,
+    project_server: tokio::sync::Mutex<ProjectServer>,
+    project_server_identifier: String,
     /// Why the server closed its recent sessions, by the ticket that opened them. The QUIC
     /// connection close carries it, but browsers only report a lost connection: the web client
     /// asks with `POST /zed/ticket/status`, to tell a takeover from a network failure.
@@ -368,9 +371,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
         std::env::vars_os(),
         &args.pass_env,
         &shell,
-        args.idle_timeout,
         args.terminal_memory_mb,
     )?;
+    let project_server = ProjectServer::new(workspace.clone(), proxy_environment.clone());
+    project_server.replace_leftovers().await?;
 
     let (identity, tcp_tls) = if let Some(names) = &self_signed_names {
         let identity = Identity::self_signed_builder()
@@ -412,6 +416,8 @@ async fn serve(args: ServeArgs) -> Result<()> {
         port: args.listen.port(),
         active_session: Mutex::default(),
         next_session_id: AtomicU64::new(1),
+        project_server_identifier: project_server.identifier().to_string(),
+        project_server: tokio::sync::Mutex::new(project_server),
         closed_sessions: Mutex::default(),
     });
 
@@ -449,6 +455,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
             .join(", ")
     );
     log::info!("announced shell: {}", state.shell);
+    log::info!(
+        "project server of the workspace: {:?}",
+        state.project_server_identifier
+    );
     if let Some(hash) = &state.certificate_hash {
         let port = state.port;
         let workspace = state.workspace.display();
@@ -475,6 +485,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     if let Some(session) = state.active_session.lock().take() {
         session.take_over.send(()).ok();
     }
+    state.project_server.lock().await.stop().await;
     endpoint.close(
         SessionCloseReason::ServerShutdown.to_code(),
         b"server shutdown",
@@ -623,7 +634,6 @@ fn proxy_environment(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     pass_env: &[String],
     shell: &str,
-    idle_timeout: u64,
     terminal_memory_mb: u64,
 ) -> Result<BTreeMap<OsString, OsString>> {
     for name in pass_env {
@@ -651,10 +661,7 @@ fn proxy_environment(
         .or_insert_with(|| OsString::from(DEFAULT_PATH));
     // The shell announced to clients, which the project server then uses too.
     environment.insert(OsString::from("SHELL"), OsString::from(shell));
-    environment.insert(
-        OsString::from(IDLE_TIMEOUT_ENV_VAR),
-        OsString::from(idle_timeout.to_string()),
-    );
+    environment.insert(OsString::from(IDLE_TIMEOUT_ENV_VAR), OsString::from("0"));
     environment.insert(
         OsString::from(TERMINAL_MEMORY_ENV_VAR),
         OsString::from(terminal_memory_mb.to_string()),
@@ -870,6 +877,7 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         return run_probe(connection).await;
     }
 
+    // Names the client, not the project server.
     let Some(identifier) = params
         .identifier
         .filter(|identifier| is_valid_identifier(identifier))
@@ -880,6 +888,33 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
     };
 
     let connection = request.accept().await?;
+    let admission = state
+        .project_server
+        .lock()
+        .await
+        .admit(&identifier, params.reconnect)
+        .await
+        .unwrap_or_else(|error| {
+            log::error!("serving {identifier:?}: {error:#}");
+            Admission::Refused(SessionCloseReason::ProxyExited(1))
+        });
+    if let Admission::Refused(reason) = admission {
+        log::info!(
+            "refused a session from {remote_address} ({origin}) for {identifier:?} \
+             (reconnect: {}): {reason:?}",
+            params.reconnect
+        );
+        // Closed once the client has opened its control stream, as when a proxy exits: a client
+        // reads why from a session that it holds, rather than from a failure to open one.
+        if let Err(error) =
+            tokio::time::timeout(ACCEPT_CONTROL_STREAM_TIMEOUT, connection.accept_bi()).await
+        {
+            log::debug!("the refused client opened no control stream: {error}");
+        }
+        state.note_session_close(&params.ticket, reason);
+        connection.close(reason.to_code(), format!("{reason:?}").as_bytes());
+        return Ok(());
+    }
     let session_id = state.next_session_id.fetch_add(1, Ordering::SeqCst);
     let (take_over_tx, take_over_rx) = oneshot::channel();
     let previous = state.active_session.lock().replace(ActiveSession {
@@ -896,14 +931,7 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
         params.reconnect
     );
 
-    let result = relay_session(
-        &state,
-        &connection,
-        &identifier,
-        params.reconnect,
-        take_over_rx,
-    )
-    .await;
+    let result = relay_session(&state, &connection, take_over_rx).await;
     {
         let mut active_session = state.active_session.lock();
         if active_session
@@ -939,10 +967,9 @@ async fn handle_session(incoming: IncomingSession, state: Arc<ServerState>) -> R
 async fn relay_session(
     state: &ServerState,
     connection: &wtransport::Connection,
-    identifier: &str,
-    reconnect: bool,
     take_over: oneshot::Receiver<()>,
 ) -> Result<Option<SessionCloseReason>> {
+    let identifier = state.project_server_identifier.as_str();
     let (mut send, mut recv) = tokio::time::timeout(ACCEPT_CONTROL_STREAM_TIMEOUT, async {
         let (send, mut recv) = connection.accept_bi().await?;
         let stream_type = read_stream_type(&mut recv).await?;
@@ -959,10 +986,13 @@ async fn relay_session(
     let mut command = tokio::process::Command::new(
         std::env::current_exe().context("locating the server binary")?,
     );
+    // Attaches to the project server, which `serve` started: the proxy neither starts nor kills
+    // one, and the project server tells a new client from one that resumes its session.
     command
         .arg("proxy")
         .arg("--identifier")
         .arg(identifier)
+        .arg("--reconnect")
         .env_clear()
         .envs(&state.proxy_environment)
         .current_dir(&state.workspace)
@@ -970,9 +1000,6 @@ async fn relay_session(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if reconnect {
-        command.arg("--reconnect");
-    }
     let mut proxy = command.spawn().context("starting the proxy")?;
     let mut proxy_stdin = proxy.stdin.take().context("proxy stdin")?;
     let mut proxy_stdout = proxy.stdout.take().context("proxy stdout")?;
@@ -1652,6 +1679,11 @@ mod tests {
             port: 4433,
             active_session: Mutex::default(),
             next_session_id: AtomicU64::new(1),
+            project_server: tokio::sync::Mutex::new(ProjectServer::new(
+                PathBuf::from("/workspace/repo"),
+                BTreeMap::default(),
+            )),
+            project_server_identifier: "web-00000000".to_string(),
             closed_sessions: Mutex::default(),
         }
     }
@@ -1875,7 +1907,7 @@ mod tests {
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
         let environment =
-            proxy_environment(inherited, &["RUSTUP_HOME".to_string()], "/bin/bash", 0, 64)
+            proxy_environment(inherited, &["RUSTUP_HOME".to_string()], "/bin/bash", 64)
                 .expect("valid environment");
         let environment = environment
             .iter()
@@ -1894,14 +1926,13 @@ mod tests {
             ]
         );
 
-        let environment =
-            proxy_environment([], &[], "/bin/sh", 30, 512).expect("valid environment");
+        let environment = proxy_environment([], &[], "/bin/sh", 512).expect("valid environment");
         assert_eq!(
             environment.get(&OsString::from("PATH")),
             Some(&OsString::from(DEFAULT_PATH))
         );
-        assert!(proxy_environment([], &["ZED_WEB_TOKEN".to_string()], "/bin/sh", 0, 512).is_err());
-        assert!(proxy_environment([], &["A=B".to_string()], "/bin/sh", 0, 512).is_err());
+        assert!(proxy_environment([], &["ZED_WEB_TOKEN".to_string()], "/bin/sh", 512).is_err());
+        assert!(proxy_environment([], &["A=B".to_string()], "/bin/sh", 512).is_err());
     }
 
     #[test]

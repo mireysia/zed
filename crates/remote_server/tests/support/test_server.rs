@@ -2,7 +2,12 @@
 
 #![allow(dead_code)]
 
-use std::{net::TcpListener, process::Stdio, time::Duration};
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use remote::web_transport::{
@@ -27,7 +32,7 @@ pub struct TestServer {
     pub child: Child,
     /// The home directory of the project servers and their process hosts.
     pub home: TempDir,
-    _workspace: TempDir,
+    pub workspace: TempDir,
 }
 
 impl TestServer {
@@ -65,6 +70,22 @@ impl TestServer {
         let home = tempfile::tempdir_in("/tmp")?;
         let workspace = tempfile::tempdir()?;
         std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n")?;
+        Self::spawn(home, workspace, env, args).await
+    }
+
+    /// Kills this server as a crash would, which leaves its project server behind, then starts
+    /// another server on the same home directory and workspace.
+    pub async fn crash_and_restart(mut self) -> Result<Self> {
+        self.child.kill().await?;
+        Self::spawn(self.home, self.workspace, &[], &[]).await
+    }
+
+    async fn spawn(
+        home: TempDir,
+        workspace: TempDir,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Result<Self> {
         let port = free_port()?;
         let health_port = free_port()?;
 
@@ -84,8 +105,6 @@ impl TestServer {
             .arg("--auth")
             .arg("token-file:-")
             .arg("--self-signed")
-            .arg("--idle-timeout")
-            .arg("10")
             .env("HOME", home.path())
             .env("RUST_LOG", "info")
             .env("ZED_WEB_UNUSED_SETTING", "server only")
@@ -131,8 +150,21 @@ impl TestServer {
             options,
             health_port,
             home,
-            _workspace: workspace,
+            workspace,
         })
+    }
+
+    /// The PID file of the workspace's project server, once it started.
+    pub fn project_server_pid_file(&self) -> Option<PathBuf> {
+        find_file(self.home.path(), "server.pid")
+    }
+
+    pub fn project_server_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(self.project_server_pid_file()?)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     pub async fn ticket(&self) -> Result<String> {
@@ -202,6 +234,22 @@ impl Session {
             .ok()?;
         SessionCloseReason::from_connection_error(&error)
     }
+}
+
+fn find_file(directory: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let path = entry.path();
+        let file_type = entry.file_type().ok()?;
+        if file_type.is_file() && entry.file_name() == name {
+            return Some(path);
+        }
+        if file_type.is_dir()
+            && let Some(found) = find_file(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub fn free_port() -> Result<u16> {

@@ -109,40 +109,55 @@ async fn proxies_do_not_inherit_the_server_configuration() -> Result<()> {
     session.receive_ack(0).await?;
 
     let server_pid = server.child.id().context("server pid")?;
-    let mut proxy_environments = Vec::new();
+    // The proxy of the session, and the project server, which `serve` starts itself.
+    let mut environments = Vec::new();
     for task in std::fs::read_dir(format!("/proc/{server_pid}/task"))? {
         let children = std::fs::read_to_string(task?.path().join("children"))?;
         for child in children.split_whitespace() {
             let command_line = std::fs::read(format!("/proc/{child}/cmdline"))?;
-            if command_line
+            if let Some(command) = command_line
                 .split(|byte| *byte == 0)
-                .any(|arg| arg == b"proxy")
+                .find(|arg| *arg == b"proxy" || *arg == b"run")
             {
-                proxy_environments.push(std::fs::read(format!("/proc/{child}/environ"))?);
+                environments.push((
+                    String::from_utf8_lossy(command).into_owned(),
+                    std::fs::read(format!("/proc/{child}/environ"))?,
+                ));
             }
         }
     }
-    assert_eq!(proxy_environments.len(), 1, "one proxy serves the session");
-    let variables = proxy_environments[0]
-        .split(|byte| *byte == 0)
-        .map(String::from_utf8_lossy)
+    let mut commands = environments
+        .iter()
+        .map(|(command, _)| command.as_str())
         .collect::<Vec<_>>();
-    assert!(
-        !variables
-            .iter()
-            .any(|variable| variable.starts_with("ZED_WEB_") || variable.contains("server only")),
-        "the proxy inherited the server configuration: {variables:?}"
+    commands.sort();
+    assert_eq!(
+        commands,
+        ["proxy", "run"],
+        "one proxy and one project server"
     );
-    assert!(
-        variables
-            .iter()
-            .any(|variable| variable.starts_with("SHELL=/"))
-    );
-    assert!(
-        variables
-            .iter()
-            .any(|variable| variable.starts_with("HOME="))
-    );
+    for (command, environment) in &environments {
+        let variables = environment
+            .split(|byte| *byte == 0)
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>();
+        assert!(
+            !variables.iter().any(
+                |variable| variable.starts_with("ZED_WEB_") || variable.contains("server only")
+            ),
+            "{command} inherited the server configuration: {variables:?}"
+        );
+        assert!(
+            variables
+                .iter()
+                .any(|variable| variable.starts_with("SHELL=/"))
+        );
+        assert!(
+            variables
+                .iter()
+                .any(|variable| variable.starts_with("HOME="))
+        );
+    }
     Ok(())
 }
 
@@ -392,5 +407,197 @@ async fn sessions_start_with_a_control_stream() -> Result<()> {
         SessionCloseReason::from_connection_error(&error),
         Some(SessionCloseReason::ProtocolError)
     );
+    Ok(())
+}
+
+/// Opens a session as a new client, and waits for the project server to greet it.
+async fn greet(server: &TestServer, identifier: &str) -> Result<test_server::Session> {
+    let mut session = server.open(identifier, false).await?;
+    session
+        .send(proto::RemoteStarted {}.into_envelope(0, None, None))
+        .await?;
+    let before_ack = session.receive_ack(0).await?;
+    anyhow::ensure!(
+        before_ack.iter().any(is_remote_started),
+        "a new client is greeted by the project server: {before_ack:?}"
+    );
+    Ok(session)
+}
+
+/// Whether `pid` runs: a zombie, which its parent did not reap yet, does not.
+fn is_running(pid: u32) -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind};
+
+    let system = sysinfo::System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
+    );
+    system
+        .process(sysinfo::Pid::from_u32(pid))
+        .is_some_and(|process| process.status() != ProcessStatus::Zombie)
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, signal: nix::sys::signal::Signal) -> Result<()> {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal)?;
+    Ok(())
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    while !condition() {
+        anyhow::ensure!(
+            started.elapsed() < TIMEOUT,
+            "timed out waiting until {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_clients_share_the_project_server_of_the_workspace() -> Result<()> {
+    let server = TestServer::start().await?;
+    let mut first = greet(&server, "it-first").await?;
+    first
+        .send(proto::Ping {}.into_envelope(1, None, None))
+        .await?;
+    first.receive_ack(1).await?;
+    let pid = server
+        .project_server_pid()
+        .context("the project server started")?;
+
+    // A page reload, another browser, a restarted Zed: a new client of the running server.
+    let _second = greet(&server, "it-second").await?;
+    assert_eq!(
+        first.close_reason().await,
+        Some(SessionCloseReason::TakenOver)
+    );
+    assert_eq!(server.project_server_pid(), Some(pid));
+    assert!(is_running(pid));
+
+    // The first client cannot resume a session that now holds the second one's state.
+    let resumed = server.open("it-first", true).await?;
+    assert_eq!(
+        resumed.close_reason().await,
+        Some(SessionCloseReason::TakenOver)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_project_server_ends_with_serve() -> Result<()> {
+    let mut server = TestServer::start().await?;
+    let _session = greet(&server, "it-ends").await?;
+    let pid = server
+        .project_server_pid()
+        .context("the project server started")?;
+
+    send_signal(
+        server.child.id().context("server pid")?,
+        nix::sys::signal::Signal::SIGTERM,
+    )?;
+    tokio::time::timeout(TIMEOUT, server.child.wait())
+        .await
+        .context("serve did not exit")??;
+    assert!(!is_running(pid), "the project server outlived serve");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_project_server_starts_again_for_a_new_client() -> Result<()> {
+    let server = TestServer::start().await?;
+    let session = greet(&server, "it-dead").await?;
+    let pid = server
+        .project_server_pid()
+        .context("the project server started")?;
+    send_signal(pid, nix::sys::signal::Signal::SIGKILL)?;
+    drop(session);
+
+    // Its state is gone: the client cannot resume it.
+    let resumed = server.open("it-dead", true).await?;
+    assert_eq!(
+        resumed.close_reason().await,
+        Some(SessionCloseReason::ProxyExited(
+            remote::proxy::ProxyLaunchError::ServerNotRunning.to_exit_code()
+        ))
+    );
+    let _session = greet(&server, "it-dead").await?;
+    let new_pid = server
+        .project_server_pid()
+        .context("the project server started again")?;
+    assert_ne!(new_pid, pid);
+    assert!(is_running(new_pid));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_replaces_the_project_server_of_an_earlier_serve() -> Result<()> {
+    let server = TestServer::start().await?;
+    let _session = greet(&server, "it-earlier").await?;
+    let pid = server
+        .project_server_pid()
+        .context("the project server started")?;
+
+    // Killed at once, as by a crash, `serve` leaves its project server running.
+    let server = server.crash_and_restart().await?;
+    wait_until(
+        || !is_running(pid),
+        "the new serve stops the project server of the earlier one",
+    )
+    .await?;
+    let _session = greet(&server, "it-later").await?;
+    let new_pid = server
+        .project_server_pid()
+        .context("the new serve started a project server")?;
+    assert_ne!(new_pid, pid);
+    Ok(())
+}
+
+/// The path of SSH, Docker and WSL, which `serve` never takes: a proxy without `--reconnect`
+/// replaces the project server, whoever started it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn proxies_without_reconnect_still_replace_the_project_server() -> Result<()> {
+    let server = TestServer::start().await?;
+    let _session = greet(&server, "it-ssh").await?;
+    let pid_file = server
+        .project_server_pid_file()
+        .context("the project server started")?;
+    let pid = server
+        .project_server_pid()
+        .context("the project server wrote its PID")?;
+    let identifier = pid_file
+        .parent()
+        .and_then(Path::file_name)
+        .context("the directory of the project server")?;
+
+    let mut proxy = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-server"))
+        .arg("proxy")
+        .arg("--identifier")
+        .arg(identifier)
+        .env("HOME", server.home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    wait_until(
+        || {
+            server
+                .project_server_pid()
+                .is_some_and(|new_pid| new_pid != pid)
+        },
+        "the proxy starts a project server of its own",
+    )
+    .await?;
+    wait_until(|| !is_running(pid), "the proxy stops the previous one").await?;
+
+    proxy.kill().await?;
+    if let Some(new_pid) = server.project_server_pid() {
+        send_signal(new_pid, nix::sys::signal::Signal::SIGTERM)?;
+    }
     Ok(())
 }

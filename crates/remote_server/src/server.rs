@@ -1038,12 +1038,12 @@ pub enum ServerPathError {
 }
 
 #[derive(Clone, Debug)]
-struct ServerPaths {
-    log_file: PathBuf,
-    pid_file: PathBuf,
-    stdin_socket: PathBuf,
-    stdout_socket: PathBuf,
-    stderr_socket: PathBuf,
+pub(crate) struct ServerPaths {
+    pub(crate) log_file: PathBuf,
+    pub(crate) pid_file: PathBuf,
+    pub(crate) stdin_socket: PathBuf,
+    pub(crate) stdout_socket: PathBuf,
+    pub(crate) stderr_socket: PathBuf,
     identifier: String,
 }
 
@@ -1056,7 +1056,7 @@ pub(crate) fn process_socket_path(identifier: &str) -> PathBuf {
 }
 
 impl ServerPaths {
-    fn new(identifier: &str) -> Result<Self, ServerPathError> {
+    pub(crate) fn new(identifier: &str) -> Result<Self, ServerPathError> {
         let server_dir = paths::remote_server_state_dir().join(identifier);
         std::fs::create_dir_all(&server_dir).map_err(|source| {
             ServerPathError::CreateServerDir {
