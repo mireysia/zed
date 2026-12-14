@@ -2,7 +2,12 @@
 # Builds the web client (crates/zed_web) into target/web/<dev|release>/, the directory that
 # `remote-server serve --www` serves.
 #
-#   script/build-web [--release]
+#   script/build-web [--release] [--threads]
+#
+# --threads builds the multithreaded variant into target/web/<dev|release>-threads/: GPUI runs
+# background tasks on web workers that share the module's memory, which needs the nightly and the
+# patches of script/lib/wasm-threads.sh, and a cross-origin isolated page. The single-threaded
+# build stays the one served by default.
 #
 # The build runs cargo for wasm32-unknown-unknown, then wasm-bindgen for the JS bindings, and in
 # release wasm-opt and brotli. File names carry a hash of their content, so the server can let
@@ -21,22 +26,19 @@ cd "$(dirname "$0")/.."
 source script/lib/wasm-toolchain.sh
 
 profile=dev
-case "${1:-}" in
-    "") ;;
-    --release) profile=release-web ;;
-    *)
-        echo "usage: script/build-web [--release]" >&2
-        exit 1
-        ;;
-esac
+threads=0
+for argument in "$@"; do
+    case "$argument" in
+        --release) profile=release-web ;;
+        --threads) threads=1 ;;
+        *)
+            echo "usage: script/build-web [--release] [--threads]" >&2
+            exit 1
+            ;;
+    esac
+done
 
-required_bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
-installed_bindgen=$(wasm-bindgen --version 2>/dev/null | awk '{ print $2 }' || true)
-if [[ "$installed_bindgen" != "$required_bindgen" ]]; then
-    echo "error: wasm-bindgen ${installed_bindgen:-is missing}, the bindings need $required_bindgen exactly:" >&2
-    echo "  cargo install wasm-bindgen-cli --version $required_bindgen --locked" >&2
-    exit 1
-fi
+require_wasm_bindgen
 if [[ $profile == release-web ]]; then
     for tool in wasm-opt brotli; do
         if ! command -v "$tool" > /dev/null; then
@@ -51,15 +53,25 @@ if [[ $profile == dev ]]; then
     # stay in the name section, for stack traces.
     export CARGO_PROFILE_DEV_DEBUG=0
 fi
-cargo build --package zed_web --lib --target wasm32-unknown-unknown --profile "$profile"
-
 target_dir=${CARGO_TARGET_DIR:-target}
-if [[ $profile == dev ]]; then
-    module="$target_dir/wasm32-unknown-unknown/debug/zed_web.wasm"
-    output="$target_dir/web/dev"
+if ((threads)); then
+    source script/lib/wasm-threads.sh
+    threads_cargo build --package zed_web --lib --profile "$profile" --features multithreaded
+    cargo_output="$threads_target_dir/wasm32-unknown-unknown"
+    suffix=-threads
+    threads_feature=(--enable-threads)
 else
-    module="$target_dir/wasm32-unknown-unknown/$profile/zed_web.wasm"
-    output="$target_dir/web/release"
+    cargo build --package zed_web --lib --target wasm32-unknown-unknown --profile "$profile"
+    cargo_output="$target_dir/wasm32-unknown-unknown"
+    suffix=
+    threads_feature=()
+fi
+if [[ $profile == dev ]]; then
+    module="$cargo_output/debug/zed_web.wasm"
+    output="$target_dir/web/dev$suffix"
+else
+    module="$cargo_output/$profile/zed_web.wasm"
+    output="$target_dir/web/release$suffix"
 fi
 
 staging="$target_dir/web/staging"
@@ -73,6 +85,7 @@ if [[ $profile == release-web ]]; then
     wasm-opt -Oz \
         --enable-bulk-memory --enable-multivalue --enable-mutable-globals \
         --enable-nontrapping-float-to-int --enable-reference-types --enable-sign-ext \
+        ${threads_feature[@]+"${threads_feature[@]}"} \
         "$staging/zed_web_bg.wasm" -o "$staging/zed_web_bg.wasm"
 fi
 
@@ -99,8 +112,13 @@ cp crates/zed_web/web/style.css "$staging/style.css"
 style_name=$(add_asset "$staging/style.css" style css)
 cp crates/zed_web/web/preflight.js "$staging/preflight.js"
 preflight_name=$(add_asset "$staging/preflight.js" preflight js)
+worker_name=""
+if ((threads)); then
+    sed -e "s/@SCRIPT@/$script_name/g" crates/zed_web/web/worker.js > "$staging/worker.js"
+    worker_name=$(add_asset "$staging/worker.js" worker js)
+fi
 sed -e "s/@SCRIPT@/$script_name/g" -e "s/@WASM@/$wasm_name/g" \
-    -e "s/@PREFLIGHT@/$preflight_name/g" \
+    -e "s/@PREFLIGHT@/$preflight_name/g" -e "s/@WORKER@/$worker_name/g" \
     crates/zed_web/web/boot.js > "$staging/boot.js"
 boot_name=$(add_asset "$staging/boot.js" boot js)
 sed -e "s/@STYLE@/$style_name/g" -e "s/@PREFLIGHT@/$preflight_name/g" \
@@ -133,5 +151,10 @@ done
 if [[ $profile == release-web ]] && ! script/web-size check "$output"; then
     # What the module is made of tells where the bytes went.
     script/web-size breakdown "$output" "$module" >&2
-    exit 1
+    if ((threads)); then
+        # Its reference is the single-threaded module's: reported, until it is served.
+        echo "note: the multithreaded build is not served by default: its size is not enforced" >&2
+    else
+        exit 1
+    fi
 fi

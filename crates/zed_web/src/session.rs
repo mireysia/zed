@@ -43,6 +43,9 @@ pub struct StartOptions {
     /// Time the page spent waiting for the user to type the access token, left out of the
     /// timings it reports.
     token_wait_ms: f64,
+    /// The script that web workers start from.
+    #[cfg(feature = "multithreaded")]
+    worker_script_url: Option<String>,
 }
 
 impl StartOptions {
@@ -63,7 +66,14 @@ impl StartOptions {
             datagrams: get("datagrams")?.as_string(),
             rtt_ms: get("rttMs")?.as_f64(),
             token_wait_ms: get("tokenWaitMs")?.as_f64().unwrap_or(0.0),
+            #[cfg(feature = "multithreaded")]
+            worker_script_url: get("workerScriptUrl")?.as_string(),
         })
+    }
+
+    #[cfg(feature = "multithreaded")]
+    pub fn worker_script_url(&self) -> Option<&str> {
+        self.worker_script_url.as_deref()
     }
 
     fn preflight_summary(&self) -> Option<gpui::SharedString> {

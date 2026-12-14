@@ -1,0 +1,62 @@
+# wasm_thread 0.3.3
+#
+# Lets wasm_thread start workers under a content security policy without 'unsafe-eval':
+# js_sys::global() instead of eval("self"), no polyfill of module workers, and no blob: script
+# (nor eval of the glue's path) when the builder has a worker script URL. To propose upstream
+# (chemicstry/wasm_thread).
+--- a/src/wasm32/mod.rs
++++ b/src/wasm32/mod.rs
+@@ -57,8 +57,7 @@
+     pub fn post(self) {
+         let req = Box::new(self);
+ 
+-        js_sys::eval("self")
+-            .unwrap()
++        js_sys::global()
+             .dyn_into::<DedicatedWorkerGlobalScope>()
+             .unwrap()
+             .post_message(&JsValue::from(Box::into_raw(req) as u32))
+@@ -277,7 +276,7 @@
+         } = self;
+ 
+         // Get worker script as URL encoded blob
+-        let script = worker_script_url.unwrap_or(get_worker_script(wasm_bindgen_shim_url));
++        let script = worker_script_url.unwrap_or_else(|| get_worker_script(wasm_bindgen_shim_url));
+ 
+         // Todo: figure out how to set stack size
+         let options = WorkerOptions::new();
+@@ -295,11 +294,10 @@
+             (None, None) => {}
+         };
+ 
++        // Every browser with shared memory has module workers: no polyfill, which would need
++        // `eval`, refused by a content security policy without 'unsafe-eval'.
+         #[cfg(feature = "es_modules")]
+-        {
+-            js_sys::eval(include_str!("js/module_workers_polyfill.min.js")).unwrap();
+-            options.set_type(WorkerType::Module);
+-        }
++        options.set_type(WorkerType::Module);
+         #[cfg(not(feature = "es_modules"))]
+         {
+             options.set_type(WorkerType::Classic);
+--- a/src/wasm32/utils.rs
++++ b/src/wasm32/utils.rs
+@@ -12,7 +12,7 @@
+         return Ok(NonZeroUsize::new(window.navigator().hardware_concurrency() as usize).unwrap());
+     }
+ 
+-    if let Ok(worker) = js_sys::eval("self").unwrap().dyn_into::<WorkerGlobalScope>() {
++    if let Ok(worker) = js_sys::global().dyn_into::<WorkerGlobalScope>() {
+         return Ok(NonZeroUsize::new(worker.navigator().hardware_concurrency() as usize).unwrap());
+     }
+ 
+@@ -23,7 +23,7 @@
+ }
+ 
+ pub fn is_web_worker_thread() -> bool {
+-    js_sys::eval("self").unwrap().dyn_into::<WorkerGlobalScope>().is_ok()
++    js_sys::global().dyn_into::<WorkerGlobalScope>().is_ok()
+ }
+ 
+ /// Extracts path of the `wasm_bindgen` generated .js shim script.

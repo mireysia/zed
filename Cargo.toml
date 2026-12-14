@@ -864,6 +864,8 @@ wasmtime-wasi = { version = "48.0.7", default-features = false, features = ["p2"
 wax = { version = "0.7", default-features = false }
 web-sys = "0.3"
 web-time = "1.1.0"
+# The threads of GPUI's web platform, at the version GPUI uses.
+wasm_thread = "0.3.3"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
 which = "8"

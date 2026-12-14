@@ -16,6 +16,11 @@ import { PreflightError, preflight } from "./@PREFLIGHT@";
 
 performance.mark("zed:boot");
 
+// The script that web workers start from, in the multithreaded build only (script/build-web
+// --threads): its module needs shared memory, so a page that isn't cross-origin isolated can't
+// run it.
+const WORKER_SCRIPT = "@WORKER@";
+
 const panel = document.getElementById("preflight");
 const status = document.getElementById("status");
 const tokenForm = document.getElementById("token-form");
@@ -86,6 +91,23 @@ function downloadModule() {
     return { abort: () => controller.abort(), compiled, glue };
 }
 
+/**
+ * Lets wasm_thread start web workers from the worker script, and from nothing else: Trusted Types
+ * refuse a plain string in `new Worker()`, and wasm_thread only has the script's URL as a string.
+ * The policy changes no header: the script is on the page's own origin, which `script-src 'self'`
+ * already allows.
+ */
+function allowWorkerScript(url) {
+    if (typeof globalThis.trustedTypes?.createPolicy !== "function") {
+        return;
+    }
+    trustedTypes.createPolicy("default", {
+        createScriptURL(value, _type, sink) {
+            return sink === "Worker constructor" && value === url ? value : null;
+        },
+    });
+}
+
 function milliseconds(value) {
     return `${value.toFixed(value < 10 ? 1 : 0)} ms`;
 }
@@ -105,6 +127,14 @@ function describe(result) {
 }
 
 async function start() {
+    if (WORKER_SCRIPT !== "" && !globalThis.crossOriginIsolated) {
+        fail(
+            "not-isolated",
+            "This page is not cross-origin isolated (COOP and COEP headers), which the " +
+                "multithreaded web client needs for its shared memory.",
+        );
+        return;
+    }
     let result;
     let download;
     try {
@@ -142,6 +172,11 @@ async function start() {
         // wasm-bindgen instantiates a compiled module without compiling it again.
         await module.default({ module_or_path: await download.compiled });
         performance.mark("zed:module-instantiated");
+        const workerScriptUrl =
+            WORKER_SCRIPT === "" ? null : new URL(`./${WORKER_SCRIPT}`, import.meta.url).href;
+        if (workerScriptUrl !== null) {
+            allowWorkerScript(workerScriptUrl);
+        }
         // Hands over to GPUI, which creates its own canvas and reports graphics failures on the
         // page itself, and opens the session.
         module.start({
@@ -152,6 +187,7 @@ async function start() {
             datagrams: result.datagrams,
             rttMs: result.rttMs,
             tokenWaitMs,
+            workerScriptUrl,
         });
     } catch (error) {
         console.error(error);

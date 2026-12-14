@@ -46,6 +46,16 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
     // Debug builds log at the debug level, and the console then gets a line from cosmic-text for
     // every emoji it shapes. Desktop Zed logs at the info level by default.
     log::set_max_level(log::LevelFilter::Info);
+    #[cfg(feature = "multithreaded")]
+    match options.worker_script_url() {
+        // GPUI's dispatcher spawns its workers with `wasm_thread::Builder::new()`, which starts
+        // from this default. Without it, wasm_thread would build a `blob:` script with `eval`,
+        // which the page's content security policy refuses.
+        Some(url) => wasm_thread::Builder::empty()
+            .worker_script_url(url.to_string())
+            .set_default(),
+        None => log::warn!("no worker script: background tasks stay on the main thread"),
+    }
     // The fonts Zed bundles have no CJK glyphs: the browser draws them, like emoji.
     let platform = gpui_platform_web::WebPlatform::new_with_backend_and_font_fallback(
         true,
@@ -60,6 +70,14 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
                 return;
             }
             mark_startup("zed:initialized");
+            // The first background task marks when the dispatcher can run background work: at
+            // once on the main thread, once a worker started in the multithreaded build.
+            let background = cx.background_spawn(async {});
+            cx.spawn(async move |_| {
+                background.await;
+                mark_startup("zed:background-ready");
+            })
+            .detach();
             let connection = session::connect(options, cx);
             open_window(Some(connection), cx);
         });
