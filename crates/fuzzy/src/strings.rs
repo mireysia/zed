@@ -1,16 +1,15 @@
-use crate::{
-    CharBag,
-    char_bag::simple_lowercase,
-    matcher::{MatchCandidate, Matcher},
-};
+use crate::{CharBag, matcher::MatchCandidate};
+#[cfg(not(target_family = "wasm"))]
+use crate::{char_bag::simple_lowercase, matcher::Matcher};
+#[cfg(not(target_family = "wasm"))]
 use gpui::BackgroundExecutor;
+#[cfg(not(target_family = "wasm"))]
 use std::{
     borrow::Borrow,
-    cmp::{self, Ordering},
-    iter,
-    ops::Range,
+    cmp,
     sync::atomic::{self, AtomicBool},
 };
+use std::{cmp::Ordering, iter, ops::Range};
 
 #[derive(Clone, Debug)]
 pub struct StringMatchCandidate {
@@ -114,6 +113,9 @@ impl Ord for StringMatch {
     }
 }
 
+/// Splits the candidates among the executor's threads with `BackgroundExecutor::scoped`, which
+/// doesn't exist on wasm.
+#[cfg(not(target_family = "wasm"))]
 pub async fn match_strings<T>(
     candidates: &[T],
     query: &str,
@@ -199,6 +201,7 @@ where
     results
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[inline(never)]
 fn rank_matches(results: &mut Vec<StringMatch>, max_results: usize) {
     gpui_util::truncate_to_bottom_n_sorted_by(results, max_results, &|a, b| b.cmp(a));
