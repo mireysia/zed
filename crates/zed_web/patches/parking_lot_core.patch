@@ -1,0 +1,139 @@
+# parking_lot_core 0.9.12
+#
+# On wasm with atomics, a thread that may not block, the browser's main thread, waits for a lock by
+# spinning instead of parking with memory.atomic.wait32, which traps there. Workers still park.
+# Counts the spinning waits, for the web client's benchmarks. To propose upstream
+# (Amanieu/parking_lot).
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -62,6 +62,9 @@
+ [dependencies.smallvec]
+ version = "1.6.1"
+ 
++[target.'cfg(target_family = "wasm")'.dependencies.js-sys]
++version = "0.3"
++
+ [target.'cfg(target_os = "redox")'.dependencies.redox_syscall]
+ version = "0.5"
+ 
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -65,3 +65,5 @@
+ };
+ pub use self::parking_lot::{DEFAULT_PARK_TOKEN, DEFAULT_UNPARK_TOKEN};
+ pub use self::spinwait::SpinWait;
++#[cfg(all(feature = "nightly", target_family = "wasm", target_feature = "atomics"))]
++pub use self::thread_parker::{spinning_waits, SpinningWaits};
+--- a/src/thread_parker/mod.rs
++++ b/src/thread_parker/mod.rs
+@@ -83,3 +83,5 @@
+ }
+ 
+ pub use self::imp::{thread_yield, ThreadParker};
++#[cfg(all(feature = "nightly", target_family = "wasm", target_feature = "atomics"))]
++pub use self::imp::{spinning_waits, SpinningWaits};
+--- a/src/thread_parker/wasm_atomic.rs
++++ b/src/thread_parker/wasm_atomic.rs
+@@ -7,11 +7,80 @@
+ 
+ use core::{
+     arch::wasm32,
+-    sync::atomic::{AtomicI32, Ordering},
++    sync::atomic::{AtomicI32, AtomicU64, Ordering},
+ };
++use std::cell::Cell;
+ use std::time::{Duration, Instant};
+ use std::{convert::TryFrom, thread};
+ 
++thread_local! {
++    /// Whether this thread may block, found on its first park. Browsers forbid
++    /// `memory.atomic.wait32` on their main thread, where it traps.
++    static CAN_BLOCK: Cell<Option<bool>> = const { Cell::new(None) };
++}
++
++static SPINNING_WAITS: AtomicU64 = AtomicU64::new(0);
++static SPINS: AtomicU64 = AtomicU64::new(0);
++static LONGEST_WAIT_SPINS: AtomicU64 = AtomicU64::new(0);
++
++/// How often threads that may not block waited for a lock by spinning instead of parking.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct SpinningWaits {
++    /// Waits that spun.
++    pub waits: u64,
++    /// Iterations of all those waits.
++    pub spins: u64,
++    /// Iterations of the longest wait.
++    pub longest_wait_spins: u64,
++}
++
++/// The waits that spun since the module started, on every thread.
++pub fn spinning_waits() -> SpinningWaits {
++    SpinningWaits {
++        waits: SPINNING_WAITS.load(Ordering::Relaxed),
++        spins: SPINS.load(Ordering::Relaxed),
++        longest_wait_spins: LONGEST_WAIT_SPINS.load(Ordering::Relaxed),
++    }
++}
++
++fn can_block() -> bool {
++    CAN_BLOCK.with(|can_block| match can_block.get() {
++        Some(can_block) => can_block,
++        None => {
++            // Only workers may wait: their global scope is a `WorkerGlobalScope`, the main
++            // thread's is a `Window`.
++            let is_worker = js_sys::Reflect::has(
++                &js_sys::global(),
++                &js_sys::JsString::from("WorkerGlobalScope"),
++            )
++            .unwrap_or(false);
++            can_block.set(Some(is_worker));
++            is_worker
++        }
++    })
++}
++
++/// Waits until `parked` is cleared, or until `timeout`, without blocking: the lock's holder is
++/// another thread, which runs meanwhile. Returns false on a timeout.
++fn spin_while_parked(parked: &AtomicI32, timeout: Option<Instant>) -> bool {
++    let mut spins = 0u64;
++    let mut unparked = true;
++    while parked.load(Ordering::Acquire) == PARKED {
++        if let Some(timeout) = timeout {
++            if Instant::now() >= timeout {
++                unparked = false;
++                break;
++            }
++        }
++        core::hint::spin_loop();
++        spins += 1;
++    }
++    SPINNING_WAITS.fetch_add(1, Ordering::Relaxed);
++    SPINS.fetch_add(spins, Ordering::Relaxed);
++    LONGEST_WAIT_SPINS.fetch_max(spins, Ordering::Relaxed);
++    unparked
++}
++
+ // Helper type for putting a thread to sleep until some other thread wakes it up
+ pub struct ThreadParker {
+     parked: AtomicI32,
+@@ -44,6 +113,10 @@
+ 
+     #[inline]
+     unsafe fn park(&self) {
++        if !can_block() {
++            spin_while_parked(&self.parked, None);
++            return;
++        }
+         while self.parked.load(Ordering::Acquire) == PARKED {
+             let r = wasm32::memory_atomic_wait32(self.ptr(), PARKED, -1);
+             // we should have either woken up (0) or got a not-equal due to a
+@@ -54,6 +127,9 @@
+ 
+     #[inline]
+     unsafe fn park_until(&self, timeout: Instant) -> bool {
++        if !can_block() {
++            return spin_while_parked(&self.parked, Some(timeout));
++        }
+         while self.parked.load(Ordering::Acquire) == PARKED {
+             if let Some(left) = timeout.checked_duration_since(Instant::now()) {
+                 let nanos_left = i64::try_from(left.as_nanos()).unwrap_or(i64::max_value());

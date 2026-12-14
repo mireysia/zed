@@ -56,8 +56,13 @@ profile=release-web
 target_dir=${CARGO_TARGET_DIR:-target}
 if ((threads)); then
     source script/lib/wasm-threads.sh
+    features=multithreaded
+    # The counters of spinning waits only exist in the patched parking_lot_core.
+    if [[ " ${ZED_WEB_THREADS_WITHOUT_PATCHES:-} " != *" parking_lot_core "* ]]; then
+        features="$features,spinning-waits"
+    fi
     output="$target_dir/web/benchmarks-threads"
-    threads_cargo build --package web_benchmarks --lib --profile "$profile" --features multithreaded
+    threads_cargo build --package web_benchmarks --lib --profile "$profile" --features "$features"
     module="$threads_target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
     threads_feature=(--enable-threads)
 else
@@ -109,6 +114,8 @@ git -C "$buck2" ls-files | awk -F/ '{
 }' > "$staging/data/tree.txt"
 cp "$buck2/tools/retrace/snapshots/tests/gui_snapshots.rs" "$staging/data/gui_snapshots.rs"
 cp "$buck2/app/buck2_concurrency/src/lib.rs" "$staging/data/buck2_concurrency_lib.rs"
+# The font of the text stress.
+cp assets/fonts/lilex/Lilex-Regular.ttf "$staging/data/"
 
 worker_script=""
 if ((threads)); then

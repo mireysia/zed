@@ -2,12 +2,14 @@
 // the main thread goes through meanwhile. script/build-web-benchmarks replaces the @...@ names.
 //
 // URL parameters: `runs` (30) and `warmup` (3), `only` (a substring of the benchmarks' names),
-// `timers=0` to skip the JavaScript timer chains.
+// `timers=0` to skip the JavaScript timer chains. `stress=mutex` or `stress=text` (with
+// `seconds`, 10 by default) runs a stress of the locks that the main thread shares with workers
+// instead: see crates/web_benchmarks/src/stress.rs.
 //
 // The page ends with data-state="done" on #state and the results, as JSON, in #results: the
 // browser's capabilities, the JavaScript timer chains, then each benchmark with its runs and
 // statistics.
-import init, { run } from "./@SCRIPT@";
+import init, { run, stress } from "./@SCRIPT@";
 
 // The script web workers start from, in the multithreaded build only.
 const WORKER_SCRIPT = "@WORKER@";
@@ -287,6 +289,54 @@ async function onDone(json) {
     }
 }
 
+/** Runs a stress of the main thread's locks, and reports whether the main thread trapped. */
+async function runStress(kind, workerScriptUrl) {
+    const seconds = Number(parameters.get("seconds") ?? 10);
+    const errors = [];
+    addEventListener("error", (event) => errors.push(String(event.error ?? event.message)));
+    addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
+    const font =
+        kind === "text"
+            ? new Uint8Array(await (await fetch("data/Lilex-Regular.ttf")).arrayBuffer())
+            : null;
+    setState("running", `Stressing the main thread's locks (${kind}) for ${seconds} s…`);
+    const start = performance.now();
+    const done = new Promise((resolve) =>
+        stress({
+            kind,
+            seconds,
+            parallelism: navigator.hardwareConcurrency,
+            font,
+            workerScriptUrl,
+            onDone: (json) => resolve(JSON.parse(json)),
+        }),
+    );
+    // A main thread that trapped never reports: its task died with the trap.
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(null), (seconds + 20) * 1000));
+    const outcome = await Promise.race([done, timeout]);
+    const end = performance.now();
+    results.stress = {
+        kind,
+        seconds,
+        outcome,
+        // A trap may also kill the window's tasks only, while the stress's own task ends.
+        trapped:
+            outcome === null || errors.some((error) => error.includes("Atomics.wait")),
+        errors: [...new Set(errors)],
+        pageFrames: frames.filter((time) => time >= start && time <= end).length,
+        longestFrameGapMs: round(longestFrameGap(start, end)),
+    };
+    document.getElementById("results").textContent = JSON.stringify(results, null, 2);
+    if (results.stress.trapped || outcome.error) {
+        setState(
+            "failed",
+            `Stress ${kind}: ${outcome?.error ?? `trapped: ${results.stress.errors.join("; ")}`}`,
+        );
+    } else {
+        setState("done", `Stress ${kind}: done.`);
+    }
+}
+
 async function main() {
     results.capabilities = await measureCapabilities();
     document.getElementById("capabilities").textContent = JSON.stringify(
@@ -302,6 +352,16 @@ async function main() {
     const workerScriptUrl = MULTITHREADED
         ? new URL(`./${WORKER_SCRIPT}`, import.meta.url).href
         : null;
+    const stressKind = parameters.get("stress");
+    if (stressKind) {
+        if (workerScriptUrl) {
+            allowWorkerScript(workerScriptUrl);
+        }
+        await init({ module_or_path: new URL("./@WASM@", import.meta.url) });
+        await runStress(stressKind, workerScriptUrl);
+        return;
+    }
+
     const text = (path) =>
         fetch(new URL(path, import.meta.url)).then((response) => {
             if (!response.ok) {

@@ -12,3 +12,5 @@ pub mod data;
 
 #[cfg(target_family = "wasm")]
 mod browser;
+#[cfg(target_family = "wasm")]
+mod stress;

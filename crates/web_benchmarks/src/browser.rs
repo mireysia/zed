@@ -347,6 +347,7 @@ async fn run_benchmarks(options: Options, cx: &mut AsyncApp) -> Result<Value> {
         "parallelism": parallelism,
         "onWorkers": on_workers,
         "wasmMemoryBytes": memory().buffer().unchecked_into::<js_sys::ArrayBuffer>().byte_length(),
+        "spinningWaits": crate::stress::spinning_waits(),
     }))
 }
 
