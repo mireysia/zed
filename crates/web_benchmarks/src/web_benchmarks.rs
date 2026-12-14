@@ -9,8 +9,16 @@
 //! builds the page.
 
 pub mod data;
+pub mod thread_cache_allocator;
 
 #[cfg(target_family = "wasm")]
 mod browser;
 #[cfg(target_family = "wasm")]
 mod stress;
+
+/// The prototype allocator, measured against std's in the parallel benchmarks of the
+/// multithreaded build.
+#[cfg(all(feature = "thread-cache-allocator", target_family = "wasm"))]
+#[global_allocator]
+static ALLOCATOR: thread_cache_allocator::ThreadCacheAllocator =
+    thread_cache_allocator::ThreadCacheAllocator::new();

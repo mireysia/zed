@@ -22,6 +22,8 @@ multithreaded = ["gpui_platform_web/multithreaded", "dep:wasm_thread"]
 # Reports the waits that the patched parking_lot_core turned into spins on the main thread
 # (crates/zed_web/patches, applied by script/lib/wasm-threads.sh).
 spinning-waits = ["dep:parking_lot_core"]
+# Replaces std's allocator with the prototype of src/thread_cache_allocator.rs.
+thread-cache-allocator = []
 
 [dependencies]
 anyhow.workspace = true

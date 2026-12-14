@@ -3,7 +3,7 @@
 # target/web/benchmarks/, or target/web/benchmarks-threads/ for the multithreaded build, which
 # `remote-server serve --www` serves:
 #
-#   script/build-web-benchmarks [--threads] <buck2 checkout>
+#   script/build-web-benchmarks [--threads [--thread-cache-allocator]] <buck2 checkout>
 #
 # Always in the release-web profile, the one the web client ships with. The data come from a
 # checkout of facebook/buck2 at 73c00a574de663a61d597edb1ec0b1b4cc89e8d2, kept outside the
@@ -20,6 +20,9 @@
 #
 # and open http://127.0.0.1:4481/ in a foreground tab.
 #
+# --thread-cache-allocator replaces std's allocator with the prototype of
+# crates/web_benchmarks/src/thread_cache_allocator.rs, into target/web/benchmarks-threads-cache/.
+#
 # Needs what script/build-web --release needs, and script/build-web --threads for --threads.
 set -euo pipefail
 
@@ -27,14 +30,22 @@ cd "$(dirname "$0")/.."
 source script/lib/wasm-toolchain.sh
 
 usage() {
-    echo "usage: script/build-web-benchmarks [--threads] <buck2 checkout>" >&2
+    echo "usage: script/build-web-benchmarks [--threads [--thread-cache-allocator]] <buck2 checkout>" >&2
     exit 1
 }
 
 threads=0
-if [[ "${1:-}" == "--threads" ]]; then
-    threads=1
+thread_cache=0
+while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+        --threads) threads=1 ;;
+        --thread-cache-allocator) thread_cache=1 ;;
+        *) usage ;;
+    esac
     shift
+done
+if ((thread_cache && !threads)); then
+    usage
 fi
 [[ $# -eq 1 ]] || usage
 buck2=$1
@@ -62,6 +73,10 @@ if ((threads)); then
         features="$features,spinning-waits"
     fi
     output="$target_dir/web/benchmarks-threads"
+    if ((thread_cache)); then
+        features="$features,thread-cache-allocator"
+        output="$output-cache"
+    fi
     threads_cargo build --package web_benchmarks --lib --profile "$profile" --features "$features"
     module="$threads_target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
     threads_feature=(--enable-threads)
