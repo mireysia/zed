@@ -5,10 +5,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 port=4433
 
-# The web client that the running ws-demo serves, if it was started from this checkout.
+# The web client that the running service (ws-demo by default, or ws-perf) serves, if it was
+# started from this checkout.
 running_bundle() {
-    local container working_dir
-    container=$(docker compose -f compose.yml ps -q ws-demo 2>/dev/null) || return 0
+    local service=${1:-ws-demo} container working_dir
+    container=$(docker compose -f compose.yml --profile perf ps -q "$service" 2>/dev/null) \
+        || return 0
     [[ -n "$container" ]] || return 0
     working_dir=$(docker inspect --format \
         '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$container" \
@@ -33,6 +35,12 @@ if [[ -f "$bundle/index.html" ]]; then
     export ZED_WEB_BUNDLE
     compose+=(-f compose.web.yml)
 fi
+
+# The web client must fit the size budget of this checkout (crates/zed_web/size-budget.toml), which
+# script/build-web --release also checks: a bundle from elsewhere is held to it too.
+check_web_size() {
+    ../../script/web-size check "$1"
+}
 
 ensure_token() {
     if [[ ! -s zed-token ]]; then
@@ -190,6 +198,15 @@ start_workspace() {
 # perf/results and perf/baseline.json, ignored by git.
 perf_port=4434
 perf_compose=(docker compose -f compose.yml --profile perf)
+# ws-perf serves the web client too, for `perf web`: ZED_WEB_BUNDLE when set, else the bundle that
+# the running ws-perf of this checkout serves, else target/web/release at the root of the
+# repository, as for ws-demo.
+perf_bundle=${ZED_WEB_BUNDLE:-$(running_bundle ws-perf)}
+perf_bundle=${perf_bundle:-../../target/web/release}
+if [[ -f "$perf_bundle/index.html" ]]; then
+    perf_compose=(env "ZED_WEB_BUNDLE=$(cd "$perf_bundle" && pwd)"
+        docker compose -f compose.yml -f compose.web.yml --profile perf)
+fi
 perf_scenario=perf/buck2.toml
 
 perf_container_id() {
@@ -434,6 +451,69 @@ perf_run() {
         | tee "${directory}/report.txt"
 }
 
+# The startup of the web client (P3): e2e-perf loads http://ws-perf:4434 in headless Chromium,
+# from the network of ws-perf, so that netem-perf shapes what the page downloads. Each pass uses
+# a new browser profile: a cold load, then a warm one. Each load is written in the JSON form of
+# `project-benchmarks scenario`, and the passes of each state are merged by its report.
+perf_web() {
+    local profile=local runs=3
+    while (($#)); do
+        case "$1" in
+            --profile) profile=$2; shift 2 ;;
+            --runs) runs=$2; shift 2 ;;
+            *) echo "unknown option for perf web: $1" >&2; return 1 ;;
+        esac
+    done
+    [[ -n "$(perf_container_id)" ]] || { echo "ws-perf is not running: ./dev.sh perf up" >&2; return 1; }
+    local served
+    served=$(running_bundle ws-perf)
+    if [[ -z "$served" ]]; then
+        echo "ws-perf serves no web client of this checkout: run script/build-web --release at the" \
+            "root of the repository (or set ZED_WEB_BUNDLE), then ./dev.sh perf up" >&2
+        return 1
+    fi
+    check_web_size "$served"
+
+    local tool name directory meta
+    tool=$(perf_tool)
+    name="$(date +%Y%m%d-%H%M%S)-web-${profile}"
+    directory="perf/results/${name}"
+    mkdir -p "$directory"
+    # Strings only: `project-benchmarks report` reads them as such.
+    meta=$(printf '{"server_commit":"%s","module":"%s","docker":"%s","host":"%s","host_load":"%s"}' \
+        "$(git -C ../.. describe --always --dirty --abbrev=10)" \
+        "$(basename "$(ls "$served"/assets/zed_web_bg-*.wasm)")" \
+        "$(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes of memory')" \
+        "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)" \
+        "$(sysctl -n vm.loadavg 2>/dev/null || cat /proc/loadavg)")
+
+    local status=0
+    trap 'perf_net local >/dev/null' EXIT
+    perf_net "$profile"
+    # The token comes from the zed-token secret, typed into the page: it never reaches the output.
+    "${perf_compose[@]}" run --rm --build --no-deps \
+        -e ZED_WEB_PERF_PROFILE="$profile" -e ZED_WEB_PERF_RUNS="$runs" \
+        -e ZED_WEB_PERF_OUTPUT="/results/${name}" -e ZED_WEB_PERF_META="$meta" \
+        -e ZED_WEB_PERF_NETLOG -e ZED_WEB_PERF_WASM_DETAIL \
+        e2e-perf 2>&1 | tee "${directory}/run.log" || status=1
+    perf_net local >/dev/null
+    trap - EXIT
+    ((status == 0)) || { echo "perf web failed: see ${directory}/run.log" >&2; return 1; }
+
+    ln -sfn "$name" perf/results/latest-web
+    local state baseline
+    for state in cold warm; do
+        baseline=()
+        [[ -f "perf/baseline-web-${state}.json" ]] && baseline=(--baseline "perf/baseline-web-${state}.json")
+        echo
+        echo "=== ${state} start, profile ${profile}"
+        "$tool" report "${directory}"/pass-*-"${state}".json \
+            --output "${directory}/report-${state}.json" ${baseline[@]+"${baseline[@]}"} \
+            | tee "${directory}/report-${state}.txt" || status=1
+    done
+    return "$status"
+}
+
 perf() {
     case "${1:-help}" in
         up) perf_up ;;
@@ -444,6 +524,16 @@ perf() {
             [[ -f "$report" ]] || { echo "no $report: ./dev.sh perf run first" >&2; return 1; }
             cp "$report" perf/baseline.json
             echo "perf/baseline.json is now $(cd "$(dirname "$report")" && pwd -P)/report.json"
+            ;;
+        web) perf_web "${@:2}" ;;
+        baseline-web)
+            local directory=${2:-perf/results/latest-web} state
+            for state in cold warm; do
+                [[ -f "${directory}/report-${state}.json" ]] \
+                    || { echo "no ${directory}/report-${state}.json: ./dev.sh perf web first" >&2; return 1; }
+                cp "${directory}/report-${state}.json" "perf/baseline-web-${state}.json"
+            done
+            echo "perf/baseline-web-{cold,warm}.json are now those of $(cd "$directory" && pwd -P)"
             ;;
         info) perf_info ;;
         logs) "${perf_compose[@]}" logs -f ws-perf ;;
@@ -470,6 +560,13 @@ Usage: ./dev.sh perf <command>
       --no-restart keep the container between passes (each pass still starts its own
                    project server, hence its own rust-analyzer)
   baseline [dir]   keep the report of the last run (or of dir) as perf/baseline.json
+  web [options]    startup of the web client that ws-perf serves, in headless Chromium on the
+                   network of ws-perf (e2e-perf): a cold load, then a warm one, per pass
+      --profile p  network profile (local)
+      --runs n     passes, each with a new browser profile (3)
+                   ZED_WEB_PERF_NETLOG=1 keeps the network log of each pass, and
+                   ZED_WEB_PERF_WASM_DETAIL=1 traces V8's compilation (it slows it down)
+  baseline-web [dir]  keep the reports of the last perf web (or of dir) as the baseline
   info             certificate hash and the command for Zed desktop
   logs             follow the logs of ws-perf
   memory           memory of the processes of ws-perf
@@ -507,6 +604,7 @@ case "${1:-help}" in
                 "repository, or point ZED_WEB_BUNDLE to a bundle" >&2
             exit 1
         fi
+        check_web_size "$ZED_WEB_BUNDLE"
         start_workspace
         # The reference for the web client's count of the worktree's entries: the same scan, as
         # the debug client counts it. It takes over the session of any other client.

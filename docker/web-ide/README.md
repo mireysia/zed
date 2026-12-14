@@ -559,6 +559,104 @@ Check that:
 project server (its PID in `/readyz`) and the same worktree, with the entries that `wt-client`
 counted.
 
+### P3 — Startup of the web client
+
+How long the web client takes from the navigation to a usable window, per network profile, from an
+empty cache (cold) and from a warm one. `ws-perf` serves the web client too (`compose.web.yml`), and
+the `e2e-perf` service loads it in headless Chromium **from the network of `ws-perf`**: what the
+page downloads goes through the `eth0` that `netem-perf` shapes, unlike `e2e`, which shares the
+loopback of `ws-demo`. The page loads from `http://127.0.0.1:4434`, a `socat` relay to `ws-perf`
+on the service's own loopback (`e2e/perf/run.sh`): a page on loopback is a secure context, where
+WebTransport works, and Chromium only asks secure origins for brotli, so from
+`http://ws-perf:4434` it would download the module uncompressed. The project server is shared by
+every load (P1): one load, not measured, warms it up first.
+
+```sh
+script/build-web --release                     # at the root of the repository
+ZED_WEB_BUNDLE=<bundle> ./dev.sh perf up       # without ZED_WEB_BUNDLE: target/web/release
+./dev.sh perf web                              # local profile, 3 passes
+./dev.sh perf web --profile lointain           # or proche, degrade; --runs n
+./dev.sh perf baseline-web                     # keep the last reports as the baseline
+```
+
+`perf web` refuses a `ws-perf` that serves no web client of this checkout. It first checks the
+bundle against its size budget (below). Each pass launches Chromium on a new profile
+(`launchPersistentContext`: a context of `browser.newContext()` is off the record, and Chromium
+keeps no code cache for those) in the full Chromium's headless mode, loads the page (cold), waits
+5 s for V8 to write its code cache, then loads it again in the same profile (warm). The page asks for the token, which the test types
+from the `zed-token` secret.
+
+The page and the web client mark each step of the startup on the performance timeline
+(`zed:...`), and the test reads them with Navigation and Resource Timing. Times are in milliseconds
+from the navigation, without the time the token form waited:
+
+| Measure | What it is |
+| --- | --- |
+| `html` | The page is downloaded |
+| `boot`, `dev_info`, `ticket` | `boot.js` runs, the connection details, the first ticket |
+| `probe_session`, `pings`, `diagnostic` | The pre-test's session opened, its 5 round trips, its diagnostic |
+| `module.request`, `module.first_byte`, `module.downloaded` | Resource Timing of the module (`.wasm`) |
+| `module.compiled`, `module.instantiated` | `compileStreaming` done, wasm-bindgen initialized |
+| `start`, `initialized`, `first_frame` | `start()` of the web client, fonts, settings and themes loaded, first frame drawn |
+| `session`, `worktree` | The project session is up (`RemoteClient`), `AddWorktree` answered |
+| `tree` | The whole tree received (`connected` in `#status`) |
+| `usable` | The later of `first_frame` and `worktree` |
+| `rtt.pretest` | The round trip time the pre-test measured |
+
+The counts give the bytes of the module (`module.transfer_bytes`, 0 from the cache), the bytes of the
+page, the HTTP connections the page used (from the DevTools protocol: through the relay, a new
+connection takes no time), and the entries of the tree. Each load also records Blink's code cache
+events from a trace (`code_cache_hit` and `code_cache_written` in `meta`): `v8.wasm.moduleCacheHit`
+says that V8 took the module from its code cache. The raw timeline of each load
+(`pass-<n>-<state>.timeline.json`) adds the long animation frames and the trace's events.
+`ZED_WEB_PERF_NETLOG=1` keeps Chromium's network log of each pass, and `ZED_WEB_PERF_WASM_DETAIL=1`
+traces V8's compilation function by function (it slows the startup down).
+
+`perf web` writes `perf/results/<date>-web-<profile>/pass-<n>-<cold|warm>.json` (and the raw
+timeline of each load), then merges each state with `project-benchmarks report` into
+`report-cold.json` and `report-warm.json`, compared with `perf/baseline-web-<state>.json` when it
+exists. `project-benchmarks` comes from `ZED_PERF_TOOL` or is built here, as for `perf run`.
+
+Who measures what: Chromium headless in a container draws with SwiftShader (`?backend=webgl`), so
+its times of CPU are not Chrome's on the Mac: its first frame from a cold cache waits about 700 ms
+for SwiftShader to compile the shaders, and the first script of a new Chromium sometimes runs 300
+to 500 ms after it arrived. Its network times are those of the profile. Its V8 (Chromium 153) does
+write and use the code cache within the 5 s.
+
+#### Size budget
+
+`crates/zed_web/size-budget.toml` bounds the module as browsers download it, compressed with
+brotli: `budget` (what the cold start can afford, see the file) and `reference` (its size when the
+file last changed, with `growth` allowed on top). `script/build-web --release` fails past either one
+and prints what the module is made of; `./dev.sh e2e` and `./dev.sh perf web` check the bundle they
+serve the same way (`script/web-size check`). `script/web-size breakdown <bundle> <module>` prints the
+sections, the embedded assets and the code by crate. The image's `builder` has neither
+`wasm-bindgen-cli` nor `binaryen` (E26): the check stays where the bundle is built.
+
+#### By hand: Chrome and Safari on the Mac
+
+Against a local server, without a network profile, from the root of the repository:
+
+```sh
+script/build-web --release
+cargo run -p remote_server --bin remote-server -- serve --listen 127.0.0.1:4482 \
+  --health-listen 127.0.0.1:8482 --workspace <directory> --www target/web/release \
+  --self-signed --auth none
+```
+
+Open `http://127.0.0.1:4482/` (not `localhost`, whose QUIC Chrome may send to `::1`). In the
+console, `performance.getEntriesByType("mark")` lists the steps of the startup and
+`document.getElementById("status").dataset` the pre-test and the connection.
+
+- Chrome: DevTools, Performance, record a reload (the "Disable cache" box of the Network panel
+  unchecked). On the first load, a worker track shows "Compiled Wasm module", then "Cached Wasm
+  module" a few seconds later; on the next load, "Wasm module cache hit" instead of a compilation.
+  `chrome://histograms/V8.WasmCodeCaching` counts the hits (1) and misses (0).
+- Safari (Settings, Advanced, "Show features for web developers"): cold, Develop, Empty Caches,
+  then reload with the Timelines tab of Web Inspector recording; warm, reload without emptying the
+  caches. The Network tab tells whether the module came from the cache. Safari keeps no compiled
+  WebAssembly across page loads: a warm load still compiles the module, without downloading it.
+
 ## Build caches
 
 Builds reuse three caches, shared by every checkout of the repository since the sources are

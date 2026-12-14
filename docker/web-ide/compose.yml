@@ -196,6 +196,27 @@ services:
       timeout: 2s
       retries: 12
 
+  # Startup measures of the web client (`./dev.sh perf web`): headless Chromium in the network of
+  # ws-perf, so that what the page downloads goes through the eth0 that netem-perf shapes, unlike
+  # e2e, which shares the loopback of ws-demo. The page loads from a relay on its own loopback
+  # (perf/run.sh). The image is that of e2e.
+  e2e-perf:
+    build:
+      context: e2e
+    image: zed-web-e2e:dev
+    profiles: ["perf"]
+    networks: [perf]
+    shm_size: 1gb
+    init: true
+    entrypoint: ["perf/run.sh"]
+    environment:
+      ZED_WEB_E2E_URL: http://127.0.0.1:4434
+    # The page asks for the token, as a user would type it.
+    secrets:
+      - zed-token
+    volumes:
+      - ./perf/results:/results
+
   # Shapes what ws-perf sends, for the network profiles of `./dev.sh perf net`.
   netem-perf:
     image: zed-web-netem:dev
