@@ -1,0 +1,100 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# Prototype: GPUI's web dispatcher wakes the main thread with a MessageChannel instead of
+# setTimeout(0), which browsers clamp to 4 ms per nested timer. Applied to a copy of GPUI by
+# script/build-web-benchmarks --message-channel, to measure it; a proposal for GPUI, not a fork.
+--- a/crates/gpui_platform_web/Cargo.toml
++++ b/crates/gpui_platform_web/Cargo.toml
+@@ -75,6 +75,8 @@
+     "KeyboardEvent",
+     "Location",
+     "MediaQueryList",
++    "MessageChannel",
++    "MessagePort",
+     "MouseEvent",
+     "Navigator",
+     "OffscreenCanvas",
+--- a/crates/gpui_platform_web/src/dispatcher.rs
++++ b/crates/gpui_platform_web/src/dispatcher.rs
+@@ -2,6 +2,8 @@
+     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
+ };
+ use std::cell::{Cell, RefCell};
++use std::collections::VecDeque;
++use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::atomic::AtomicI32;
+ use std::time::Duration;
+@@ -406,20 +408,61 @@
+ }
+ 
+ fn schedule_runnable(window: &web_sys::Window, runnable: RunnableVariant, priority: Priority) {
+-    let callback = Closure::once_into_js(move || {
+-        runnable.run();
+-    });
+-    let callback: &js_sys::Function = callback.unchecked_ref();
+-
+     match priority {
+         Priority::RealtimeAudio => {
+-            window.queue_microtask(callback);
++            let callback = Closure::once_into_js(move || {
++                runnable.run();
++            });
++            window.queue_microtask(callback.unchecked_ref());
+         }
+-        _ => {
+-            // TODO-Wasm: this ought to enqueue so we can dequeue with proper priority
+-            window
+-                .set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0)
+-                .ok();
++        // TODO-Wasm: this ought to enqueue so we can dequeue with proper priority
++        _ => MESSAGE_LOOP.with(|message_loop| message_loop.post(runnable)),
++    }
++}
++
++thread_local! {
++    /// Wakes the main thread with a message rather than with `setTimeout(0)`: browsers clamp
++    /// timers nested more than five levels deep to 4 ms, so a chain of tasks that each wake the
++    /// next, which async code makes all the time, would wait 4 ms per step.
++    static MESSAGE_LOOP: MessageLoop = MessageLoop::new();
++}
++
++/// Runnables posted to the main thread, each run by a message of its own on a `MessageChannel`,
++/// in the order they were posted. A message is a task: the browser still draws and handles
++/// input between runnables.
++struct MessageLoop {
++    port: web_sys::MessagePort,
++    runnables: Rc<RefCell<VecDeque<RunnableVariant>>>,
++    _on_message: Closure<dyn FnMut()>,
++}
++
++impl MessageLoop {
++    fn new() -> Self {
++        let channel = web_sys::MessageChannel::new().expect("MessageChannel is not available");
++        let runnables = Rc::new(RefCell::new(VecDeque::<RunnableVariant>::new()));
++        let on_message = Closure::<dyn FnMut()>::new({
++            let runnables = runnables.clone();
++            move || {
++                let runnable = runnables.borrow_mut().pop_front();
++                if let Some(runnable) = runnable {
++                    runnable.run();
++                }
++            }
++        });
++        channel
++            .port1()
++            .set_onmessage(Some(on_message.as_ref().unchecked_ref()));
++        Self {
++            port: channel.port2(),
++            runnables,
++            _on_message: on_message,
++        }
++    }
++
++    fn post(&self, runnable: RunnableVariant) {
++        self.runnables.borrow_mut().push_back(runnable);
++        if let Err(error) = self.port.post_message(&JsValue::UNDEFINED) {
++            log::error!("cannot wake the main thread: {error:?}");
+         }
+     }
+ }

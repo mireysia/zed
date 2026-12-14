@@ -3,7 +3,8 @@
 # target/web/benchmarks/, or target/web/benchmarks-threads/ for the multithreaded build, which
 # `remote-server serve --www` serves:
 #
-#   script/build-web-benchmarks [--threads [--thread-cache-allocator]] <buck2 checkout>
+#   script/build-web-benchmarks [--threads [--thread-cache-allocator] | --message-channel] \
+#     <buck2 checkout>
 #
 # Always in the release-web profile, the one the web client ships with. The data come from a
 # checkout of facebook/buck2 at 73c00a574de663a61d597edb1ec0b1b4cc89e8d2, kept outside the
@@ -23,6 +24,12 @@
 # --thread-cache-allocator replaces std's allocator with the prototype of
 # crates/web_benchmarks/src/thread_cache_allocator.rs, into target/web/benchmarks-threads-cache/.
 #
+# --message-channel builds the single-threaded page with GPUI's web dispatcher waking the main
+# thread through a MessageChannel instead of setTimeout(0)
+# (crates/web_benchmarks/patches/gpui_message_channel.patch, applied to a copy of GPUI's pinned
+# revision, with a lock file and a target directory of its own), into
+# target/web/benchmarks-message-channel/.
+#
 # Needs what script/build-web --release needs, and script/build-web --threads for --threads.
 set -euo pipefail
 
@@ -30,21 +37,23 @@ cd "$(dirname "$0")/.."
 source script/lib/wasm-toolchain.sh
 
 usage() {
-    echo "usage: script/build-web-benchmarks [--threads [--thread-cache-allocator]] <buck2 checkout>" >&2
+    echo "usage: script/build-web-benchmarks [--threads [--thread-cache-allocator] | --message-channel] <buck2 checkout>" >&2
     exit 1
 }
 
 threads=0
 thread_cache=0
+message_channel=0
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
         --threads) threads=1 ;;
         --thread-cache-allocator) thread_cache=1 ;;
+        --message-channel) message_channel=1 ;;
         *) usage ;;
     esac
     shift
 done
-if ((thread_cache && !threads)); then
+if ((thread_cache && !threads)) || ((message_channel && threads)); then
     usage
 fi
 [[ $# -eq 1 ]] || usage
@@ -80,6 +89,41 @@ if ((threads)); then
     threads_cargo build --package web_benchmarks --lib --profile "$profile" --features "$features"
     module="$threads_target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
     threads_feature=(--enable-threads)
+elif ((message_channel)); then
+    # A copy of GPUI at the revision Zed pins, patched, replaces every GPUI package.
+    gpui_url=https://github.com/zed-industries/gpui
+    gpui_revision=$(grep -m 1 -o "git+$gpui_url?rev=[0-9a-f]*" Cargo.lock | sed 's/.*rev=//')
+    gpui_checkout=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -maxdepth 2 -type d \
+        -path "*/gpui-*/${gpui_revision:0:7}" | head -n 1)
+    if [[ -z "$gpui_checkout" ]]; then
+        echo "error: GPUI $gpui_revision is not in cargo's git checkouts (cargo fetch)" >&2
+        exit 1
+    fi
+    state="$PWD/$target_dir/wasm-message-channel/build"
+    rm -rf "$state"
+    mkdir -p "$state"
+    # The copy lives outside the repository: cargo would count a path dependency under Zed's
+    # workspace as one of its members, and miss GPUI's own workspace settings.
+    gpui_copy="${TMPDIR:-/tmp}/zed-web-benchmarks-gpui-message-channel"
+    rm -rf "$gpui_copy"
+    cp -R "$gpui_checkout" "$gpui_copy"
+    patch --quiet --directory "$gpui_copy" --strip 1 \
+        < crates/web_benchmarks/patches/gpui_message_channel.patch
+    cp Cargo.lock "$state/Cargo.lock"
+    {
+        echo "[resolver]"
+        echo "lockfile-path = \"$state/Cargo.lock\""
+        echo "[patch.\"$gpui_url\"]"
+        find "$gpui_copy/crates" -name Cargo.toml -not -path "*/examples/*" | while read -r manifest; do
+            name=$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")
+            echo "\"$name\" = { path = \"$(dirname "$manifest")\" }"
+        done
+    } > "$state/config.toml"
+    cargo build --package web_benchmarks --lib --target wasm32-unknown-unknown --profile "$profile" \
+        --target-dir "$target_dir/wasm-message-channel" --config "$state/config.toml"
+    module="$target_dir/wasm-message-channel/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
+    output="$target_dir/web/benchmarks-message-channel"
+    threads_feature=()
 else
     cargo build --package web_benchmarks --lib --target wasm32-unknown-unknown --profile "$profile"
     module="$target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
