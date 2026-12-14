@@ -13,6 +13,9 @@ const PING_COUNT = 5;
 // that one lost packet loses one ping.
 const PING_INTERVAL_MS = 10;
 const PING_LEN = 8;
+// A ticket asked ahead for the module's first session is only used with at least this much of
+// its life left, since the session opens a few round trips after `requestTicket()` resolves.
+const TICKET_MARGIN_MS = 10_000;
 
 export class PreflightError extends Error {
     /**
@@ -56,6 +59,7 @@ export async function preflight({ requestToken, onTicket }) {
     const { ticket, token } = await requestTicket(info, requestToken);
     performance.mark("zed:ticket");
     onTicket?.();
+    const nextTicket = ticketAhead(token);
 
     const sessionStarted = performance.now();
     const transport = await openSession(info, ticket);
@@ -74,7 +78,7 @@ export async function preflight({ requestToken, onTicket }) {
                 certificateHash: info.certificate_hash ?? null,
                 // The token stays in this closure: the module gets a new ticket for each of its
                 // sessions, and never sees the token.
-                requestTicket: () => fetchTicket(token),
+                requestTicket: nextTicket,
                 sessionCloseCode,
             },
         };
@@ -116,6 +120,31 @@ async function requestTicket(info, requestToken) {
         }
         throw new PreflightError("ticket-refused", ticketRefusal(response.status));
     }
+}
+
+/**
+ * `requestTicket()` for the web client. The ticket of its first session is asked right away, so
+ * that it arrives while the module downloads instead of once it starts: one round trip less
+ * before the session. Every later call asks for a new one, as does the first if that ticket
+ * failed or is about to expire.
+ */
+function ticketAhead(token) {
+    let ahead = fetchTicket(token).then((ticket) => ({
+        ticket,
+        usableUntil: performance.now() + ticket.expires_in_seconds * 1000 - TICKET_MARGIN_MS,
+    }));
+    // Awaited by the first call, if the module starts: until then, a failure would be reported
+    // as unhandled.
+    ahead.catch(() => {});
+    return async () => {
+        const first = ahead;
+        ahead = undefined;
+        const prefetched = await first?.catch(() => undefined);
+        if (prefetched && performance.now() < prefetched.usableUntil) {
+            return prefetched.ticket;
+        }
+        return fetchTicket(token);
+    };
 }
 
 /**
