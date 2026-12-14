@@ -64,6 +64,28 @@ function requestToken(refusal) {
     });
 }
 
+/**
+ * Starts downloading and compiling the module, and importing its glue, as soon as the server gave
+ * a ticket: TCP and the token work, and the download covers the probe session and its round
+ * trips. Nothing starts before: a browser without the token would download Zed for nothing.
+ * Aborted if the pre-test fails, when UDP is blocked for instance. The module is public, so
+ * fetching it before the session reveals nothing.
+ */
+function downloadModule() {
+    const controller = new AbortController();
+    const compiled = WebAssembly.compileStreaming(
+        fetch(new URL("./@WASM@", import.meta.url), { signal: controller.signal }),
+    ).then((compiled) => {
+        performance.mark("zed:module-compiled");
+        return compiled;
+    });
+    const glue = import("./@SCRIPT@");
+    // Awaited only once the pre-test passed: until then, a failure would be reported as unhandled.
+    compiled.catch(() => {});
+    glue.catch(() => {});
+    return { abort: () => controller.abort(), compiled, glue };
+}
+
 function milliseconds(value) {
     return `${value.toFixed(value < 10 ? 1 : 0)} ms`;
 }
@@ -84,9 +106,16 @@ function describe(result) {
 
 async function start() {
     let result;
+    let download;
     try {
-        result = await preflight({ requestToken });
+        result = await preflight({
+            requestToken,
+            onTicket: () => {
+                download = downloadModule();
+            },
+        });
     } catch (error) {
+        download?.abort();
         if (error instanceof PreflightError) {
             fail(error.kind, error.message);
         } else {
@@ -108,9 +137,10 @@ async function start() {
     console.info(`[zed] ${summary}`);
 
     try {
-        // Fetched only now: a browser that cannot connect would download the module for nothing.
-        const module = await import("./@SCRIPT@");
-        await module.default({ module_or_path: new URL("./@WASM@", import.meta.url) });
+        // The pre-test started the download once it had a ticket.
+        const module = await download.glue;
+        // wasm-bindgen instantiates a compiled module without compiling it again.
+        await module.default({ module_or_path: await download.compiled });
         performance.mark("zed:module-instantiated");
         // Hands over to GPUI, which creates its own canvas and reports graphics failures on the
         // page itself, and opens the session.

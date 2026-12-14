@@ -7,8 +7,11 @@ const HTTP_TIMEOUT_MS = 5000;
 const SESSION_TIMEOUT_MS = 5000;
 const ECHO_TIMEOUT_MS = 1000;
 const PING_COUNT = 5;
-// Datagrams lost in a row, from the start, before measuring on a stream instead.
-const MAX_LOST_DATAGRAMS = 3;
+// Each ping leaves with the echo of the previous one, or this long after it if the echo is late:
+// on a short round trip they follow each other, on a long one they overlap, and the five take
+// about one round trip instead of five. Far enough apart to travel in packets of their own, so
+// that one lost packet loses one ping.
+const PING_INTERVAL_MS = 10;
 const PING_LEN = 8;
 
 export class PreflightError extends Error {
@@ -26,9 +29,11 @@ export class PreflightError extends Error {
  * @param {object} options
  * @param {(message: string | undefined) => Promise<string>} options.requestToken asks the user
  *     for the access token, with the reason a previous one was refused.
+ * @param {() => void} [options.onTicket] called once the server gave a ticket, before the session
+ *     opens.
  * @returns the measures, and in `connection` what the web client needs to open its sessions.
  */
-export async function preflight({ requestToken }) {
+export async function preflight({ requestToken, onTicket }) {
     if (typeof WebTransport === "undefined") {
         throw new PreflightError(
             "no-webtransport",
@@ -50,6 +55,7 @@ export async function preflight({ requestToken }) {
     }
     const { ticket, token } = await requestTicket(info, requestToken);
     performance.mark("zed:ticket");
+    onTicket?.();
 
     const sessionStarted = performance.now();
     const transport = await openSession(info, ticket);
@@ -251,7 +257,7 @@ async function measureRtt(transport) {
     return { ...(await pingStream(transport)), datagrams: "lost" };
 }
 
-/** The round trip times of datagram echoes, or null if none comes back from the first ones. */
+/** The round trip times of datagram echoes, or null if none comes back. */
 async function pingDatagrams(transport) {
     const datagrams = transport.datagrams;
     // `writable` is deprecated in favor of `createWritable()`, which not every browser has yet.
@@ -261,7 +267,7 @@ async function pingDatagrams(transport) {
             : datagrams.writable;
     const writer = writable.getWriter();
     const reader = datagrams.readable.getReader();
-    const waiting = new Map();
+    const pings = pingTracker();
     const reading = (async () => {
         for (;;) {
             const { value, done } = await reader.read();
@@ -270,33 +276,22 @@ async function pingDatagrams(transport) {
             }
             if (value.byteLength >= 4) {
                 const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
-                waiting.get(view.getUint32(0, true))?.(performance.now());
+                pings.echoed(view.getUint32(0, true));
             }
         }
     })();
     // The transport closes once the pre-test is over, which ends the read with an error.
     reading.catch(() => {});
 
-    const samples = [];
-    let lost = 0;
     for (let index = 0; index < PING_COUNT; index++) {
-        const echoed = new Promise((resolve) => waiting.set(index, resolve));
-        const started = performance.now();
+        await pings.turnOf(index);
+        pings.sent(index);
         await writer.write(pingPayload(index));
-        const arrived = await withTimeout(echoed, ECHO_TIMEOUT_MS);
-        waiting.delete(index);
-        if (arrived === undefined) {
-            lost += 1;
-            if (samples.length === 0 && lost >= MAX_LOST_DATAGRAMS) {
-                return null;
-            }
-        } else {
-            samples.push(arrived - started);
-        }
     }
+    await withTimeout(pings.all, ECHO_TIMEOUT_MS);
     writer.releaseLock();
     reader.releaseLock();
-    return samples.length > 0 ? samples : null;
+    return pings.samples.length > 0 ? pings.samples : null;
 }
 
 async function pingStream(transport) {
@@ -320,11 +315,19 @@ async function pingStream(transport) {
         return ping;
     };
 
-    const samples = [];
+    const pings = pingTracker();
+    const writing = (async () => {
+        for (let index = 0; index < PING_COUNT; index++) {
+            await pings.turnOf(index);
+            pings.sent(index);
+            await writer.write(pingPayload(index));
+        }
+    })();
+    // Awaited once every echo came back: a failure before shows through the reads.
+    writing.catch(() => {});
+    // The echoes come back in order, each one after its ping.
     for (let index = 0; index < PING_COUNT; index++) {
-        const started = performance.now();
-        await writer.write(pingPayload(index));
-        const echo = await withTimeout(readPing(), ECHO_TIMEOUT_MS);
+        const echo = await withTimeout(readPing(), ECHO_TIMEOUT_MS + PING_INTERVAL_MS * index);
         if (echo === undefined) {
             throw new PreflightError(
                 "timeout",
@@ -332,9 +335,44 @@ async function pingStream(transport) {
                     `${ECHO_TIMEOUT_MS / 1000} s.`,
             );
         }
-        samples.push(performance.now() - started);
+        pings.echoed(index);
     }
-    return { ...summarize(samples), via: "stream" };
+    await writing;
+    return { ...summarize(pings.samples), via: "stream" };
+}
+
+/** When each ping left and came back, and when the next one may leave. */
+function pingTracker() {
+    const sentAt = [];
+    const echoedAt = [];
+    const echoes = [];
+    const resolvers = [];
+    for (let index = 0; index < PING_COUNT; index++) {
+        echoes.push(new Promise((resolve) => resolvers.push(resolve)));
+    }
+    const samples = [];
+    return {
+        samples,
+        all: Promise.all(echoes),
+        sent(index) {
+            sentAt[index] = performance.now();
+        },
+        echoed(index) {
+            // Unknown, or a duplicate: the network may deliver a datagram twice.
+            if (sentAt[index] === undefined || echoedAt[index] !== undefined) {
+                return;
+            }
+            echoedAt[index] = performance.now();
+            samples.push(echoedAt[index] - sentAt[index]);
+            resolvers[index]();
+        },
+        /** Resolves once ping `index` may leave. */
+        turnOf(index) {
+            return index === 0
+                ? Promise.resolve()
+                : withTimeout(echoes[index - 1], PING_INTERVAL_MS);
+        },
+    };
 }
 
 function pingPayload(index) {
