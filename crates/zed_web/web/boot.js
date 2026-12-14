@@ -8,7 +8,13 @@
 // time the token form waited for the user. Once started, the web client adds its connection to
 // the server: data-connection (connecting, connected or failed), data-worktree, data-entries,
 // data-files, data-connection-error and data-connected-ms.
+//
+// Each step of the startup is also a mark on the performance timeline (`zed:...`, from here, from
+// the pre-test and from the web client), and each wait for the token a `zed:token-wait` measure:
+// the startup measures of the bench read them with Resource Timing.
 import { PreflightError, preflight } from "./@PREFLIGHT@";
+
+performance.mark("zed:boot");
 
 const panel = document.getElementById("preflight");
 const status = document.getElementById("status");
@@ -45,6 +51,7 @@ function requestToken(refusal) {
             (event) => {
                 event.preventDefault();
                 tokenWaitMs += performance.now() - shown;
+                performance.measure("zed:token-wait", { start: shown });
                 const token = tokenInput.value.trim();
                 // The token is not kept in the page once sent.
                 tokenInput.value = "";
@@ -96,6 +103,7 @@ async function start() {
         datagrams: result.datagrams,
         diagnosticMs: elapsedMs(),
     });
+    performance.mark("zed:diagnostic");
     report("loading", `${summary}\nLoading Zed…`);
     console.info(`[zed] ${summary}`);
 
@@ -103,6 +111,7 @@ async function start() {
         // Fetched only now: a browser that cannot connect would download the module for nothing.
         const module = await import("./@SCRIPT@");
         await module.default({ module_or_path: new URL("./@WASM@", import.meta.url) });
+        performance.mark("zed:module-instantiated");
         // Hands over to GPUI, which creates its own canvas and reports graphics failures on the
         // page itself, and opens the session.
         module.start({
@@ -120,6 +129,7 @@ async function start() {
         return;
     }
     status.dataset.startedMs = elapsedMs();
+    performance.mark("zed:started");
     report("started", summary);
     panel.hidden = true;
 }

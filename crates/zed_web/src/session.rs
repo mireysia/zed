@@ -102,6 +102,7 @@ pub fn connect(options: StartOptions, cx: &mut App) -> Entity<ServerConnection> 
             (snapshot.connection == "connected" && !announced).then(|| elapsed_ms(token_wait_ms));
         publish(&snapshot, connected_ms);
         if let Some(connected_ms) = connected_ms {
+            crate::mark_startup("zed:connected");
             announced = true;
             web_sys::console::info_1(&JsValue::from_str(&format!(
                 "[zed] {} ({} entries) in {connected_ms:.0} ms",
@@ -176,6 +177,7 @@ async fn open(
                 anyhow!("the connection was cancelled"),
             )
         })?;
+    crate::mark_startup("zed:session");
     connection.update(cx, |connection, cx| connection.set_link(Link::Up, cx));
 
     let proto_client = cx.update(|cx| {
@@ -243,6 +245,7 @@ async fn open(
         .await
         .context("adding the workspace as a worktree")
         .map_err(|error| (FailureKind::SessionFailed, error))?;
+    crate::mark_startup("zed:worktree");
     log::info!(
         "worktree {} added: {}",
         response.worktree_id,

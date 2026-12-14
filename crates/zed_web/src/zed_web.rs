@@ -37,6 +37,7 @@ unsafe extern "C" {
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue> {
+    mark_startup("zed:start");
     let options = session::StartOptions::from_js(&options)?;
     // SAFETY: called before any registry is read. The constructors only link `inventory` nodes
     // and are idempotent.
@@ -58,10 +59,24 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
                 log::error!("failed to initialize Zed: {error:#}");
                 return;
             }
+            mark_startup("zed:initialized");
             let connection = session::connect(options, cx);
             open_window(Some(connection), cx);
         });
     Ok(())
+}
+
+/// Marks a step of the startup on the browser's performance timeline, next to the page's own
+/// marks and the Resource Timing of the module, where the startup measures of the bench read
+/// them.
+#[cfg(target_family = "wasm")]
+pub(crate) fn mark_startup(name: &str) {
+    let Some(performance) = web_sys::window().and_then(|window| window.performance()) else {
+        return;
+    };
+    if let Err(error) = performance.mark(name) {
+        log::warn!("cannot mark {name} on the performance timeline: {error:?}");
+    }
 }
 
 /// `?backend=webgl` or `?backend=webgpu` forces a graphics backend, to compare them.
@@ -152,6 +167,8 @@ fn load_fonts(cx: &App) -> anyhow::Result<()> {
 
 pub fn open_window(connection: Option<Entity<connection::ServerConnection>>, cx: &mut App) {
     cx.open_window(WindowOptions::default(), |window, cx| {
+        #[cfg(target_family = "wasm")]
+        window.on_next_frame(|_, _| mark_startup("zed:first-frame"));
         cx.new(|cx| connection::WebClientWindow::new(connection, window, cx))
     })
     .detach_and_log_err(cx);

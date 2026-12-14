@@ -41,6 +41,7 @@ export async function preflight({ requestToken }) {
     }
 
     const { response, body: info } = await fetchJson("/zed/dev-info");
+    performance.mark("zed:dev-info");
     if (!info) {
         throw new PreflightError(
             "server-unreachable",
@@ -48,12 +49,15 @@ export async function preflight({ requestToken }) {
         );
     }
     const { ticket, token } = await requestTicket(info, requestToken);
+    performance.mark("zed:ticket");
 
     const sessionStarted = performance.now();
     const transport = await openSession(info, ticket);
     const sessionMs = performance.now() - sessionStarted;
+    performance.mark("zed:probe-session");
     try {
         const rtt = await measureRtt(transport);
+        performance.mark("zed:pings");
         return {
             workspace: ticket.workspace,
             platform: `${ticket.os} ${ticket.arch}`,
