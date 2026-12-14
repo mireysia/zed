@@ -1,6 +1,8 @@
 // @ts-check
 // The WebTransport pre-test of the web client (E14): the page reports the session and the round
-// trip time before loading Zed, and says that UDP is blocked when it is, without loading Zed.
+// trip time before starting Zed, and says that UDP is blocked when it is, without starting Zed.
+// The module downloads during the pre-test, once the server gave a ticket (P3), and the page
+// cancels it if the pre-test fails.
 const { test, expect } = require("@playwright/test");
 const { execFileSync } = require("node:child_process");
 const { report, submitToken } = require("./helpers");
@@ -24,20 +26,42 @@ function unblockUdp() {
 test.beforeAll(unblockUdp);
 test.afterEach(unblockUdp);
 
-/** Records the requests for the module and its glue, which must wait for the pre-test. */
-function watchModuleRequests(page) {
-    const requests = [];
-    page.on("request", (request) => {
-        const path = new URL(request.url()).pathname;
-        if (/\/assets\/zed_web(_bg)?-/.test(path)) {
-            requests.push(path);
+/**
+ * Follows the module's request through the DevTools protocol: it leaves once the server gave a
+ * ticket, and is cancelled if the pre-test fails. Counts the bytes it received.
+ */
+async function watchModule(page) {
+    const session = await page.context().newCDPSession(page);
+    await session.send("Network.enable");
+    const module = { requests: 0, bytes: 0, finished: false, canceled: false };
+    let requestId;
+    session.on("Network.requestWillBeSent", (event) => {
+        if (/\/assets\/zed_web_bg-[0-9a-f]+\.wasm$/.test(new URL(event.request.url).pathname)) {
+            requestId = event.requestId;
+            module.requests += 1;
         }
     });
-    return requests;
+    session.on("Network.dataReceived", (event) => {
+        if (event.requestId === requestId) {
+            module.bytes += event.encodedDataLength;
+        }
+    });
+    session.on("Network.loadingFinished", (event) => {
+        if (event.requestId === requestId) {
+            module.finished = true;
+            module.bytes = Math.max(module.bytes, event.encodedDataLength);
+        }
+    });
+    session.on("Network.loadingFailed", (event) => {
+        if (event.requestId === requestId) {
+            module.canceled = event.canceled === true;
+        }
+    });
+    return module;
 }
 
 test("reports the session and the round trip time, then starts Zed", async ({ page }) => {
-    const moduleRequests = watchModuleRequests(page);
+    const module = await watchModule(page);
     const status = await submitToken(page);
     await expect(status).toHaveAttribute("data-state", /^(loading|started)$/);
     await expect(status).toContainText("Connected to /workspace/repo (Linux");
@@ -47,7 +71,15 @@ test("reports the session and the round trip time, then starts Zed", async ({ pa
     await expect(status).toHaveAttribute("data-state", "started", { timeout: 90_000 });
     await expect(page.locator("canvas")).toHaveCount(1);
     await expect(page.locator("canvas")).toBeVisible();
-    expect(moduleRequests.length).toBeGreaterThan(0);
+    expect(module.requests).toBe(1);
+    // The module downloads during the pre-test, from the moment the server gave a ticket.
+    const { ticket, requested } = await page.evaluate(() => ({
+        ticket: performance.getEntriesByName("zed:ticket")[0]?.startTime,
+        requested: performance
+            .getEntriesByType("resource")
+            .find((entry) => /zed_web_bg-[0-9a-f]+\.wasm$/.test(entry.name))?.startTime,
+    }));
+    expect(requested).toBeGreaterThanOrEqual(ticket);
     await report(status);
 });
 
@@ -72,7 +104,7 @@ for (const target of [
     "REJECT",
 ]) {
     test(`says that UDP is blocked when the firewall uses ${target}`, async ({ page }) => {
-        const moduleRequests = watchModuleRequests(page);
+        const module = await watchModule(page);
         execFileSync("iptables", ["-I", ...UDP_RULE, target], { stdio: "pipe" });
         const status = await submitToken(page);
         await expect(status).toHaveAttribute("data-state", "failed", { timeout: 20_000 });
@@ -80,7 +112,14 @@ for (const target of [
         await expect(status).toContainText("UDP blocked");
         await expect(status).toContainText("UDP port 4433 is blocked");
         await expect(page.locator("canvas")).toHaveCount(0);
-        expect(moduleRequests).toEqual([]);
+        // The ticket came over TCP, so the module started downloading; the failure cancels it,
+        // unless it was already complete.
+        expect(module.requests).toBe(1);
+        await expect.poll(() => module.finished || module.canceled).toBe(true);
+        console.log(
+            `  module: ${module.bytes} bytes received, ` +
+                `${module.canceled ? "cancelled" : "complete before the failure"}`,
+        );
         await report(status);
     });
 }

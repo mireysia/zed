@@ -318,8 +318,9 @@ in the image, with `wasm-bindgen-cli`, `binaryen` and `brotli` in `builder`, is 
 
 Open `http://localhost:4433/` and type the token (`cat zed-token`). Before loading Zed, the page
 gets a ticket, opens a probe session, measures the round trip time (over datagrams, or on a
-stream in browsers without them) and shows the diagnostic. It only downloads the module once the
-check passes. Do it in Chrome, Firefox and Safari, and write down the round trip time, how it was
+stream in browsers without them) and shows the diagnostic. It starts downloading the module once
+it has the ticket, during the probe session (P3), and only starts Zed once the check passes. Do it
+in Chrome, Firefox and Safari, and write down the round trip time, how it was
 measured, and `data-diagnostic-ms` of `#status` (from navigation to the diagnostic, without the
 time spent typing the token).
 
@@ -342,10 +343,13 @@ Browser tests:
 They run in headless Chromium, in the network namespace of `ws-demo`:
 
 - nominal: the diagnostic reports the session to `/workspace/repo` and a round trip time over
-  datagrams, then the gallery starts and its canvas exists;
+  datagrams, then the gallery starts and its canvas exists; the module was requested once, after
+  the ticket;
 - without datagrams, as in Safari on iOS: the round trip time is measured on a stream;
 - UDP blocked: an `iptables` rule on loopback drops, then rejects, UDP 4433; the page says "UDP
-  blocked" and never requests the module.
+  blocked", never starts Zed, and cancels the module it started downloading with the ticket. The
+  test prints how many bytes came: with REJECT the failure comes within tens of milliseconds, with
+  DROP after the 4 s Chromium waits, by when the module has usually arrived for nothing.
 
 The page loads from `http://127.0.0.1:4433`: `http://ws-demo:4433` is not a secure context, so
 neither WebTransport nor WebGPU would work there, and Chromium may send QUIC for `localhost` to
