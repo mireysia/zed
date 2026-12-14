@@ -1,0 +1,19 @@
+# The size of the web client's module as browsers download it: compressed with brotli, in bytes.
+# `script/build-web --release` checks it with `script/web-size check`, and so does the test bench
+# before it serves a bundle.
+
+# The cold start must fit 10 s on the distant network profile (100 ms of round trip, 0.5 % of
+# loss, 20 Mbit/s) for four loads out of five, and 5 s on the nearby one (20 ms, 50 Mbit/s).
+# Measured on the test bench (`./dev.sh perf web`, December 2026): the page, its scripts and the
+# ticket take about 0.7 s before the module leaves (TLS included), the session and the first
+# frame about 1.05 s after it arrived. The module itself takes 0.5 s of slow start, then 1.6 MB/s
+# at the median and 0.8 MB/s for four loads out of five: losses slow TCP down. That leaves 8.25 s
+# to the download, hence (8.25 - 0.5) × 0.8 ≈ 6.3 MB, and 6 MB with a margin. The nearby profile
+# would allow about 17 MB: the distant one sets the budget.
+budget = 6_000_000
+
+# The size of the module when this file last changed. A module more than `growth` larger fails the
+# check: if the growth is expected, the commit that brings it sets `reference` to the new size and
+# says why in its message.
+reference = 3_642_558
+growth = 0.05

@@ -8,9 +8,13 @@
 # release wasm-opt and brotli. File names carry a hash of their content, so the server can let
 # browsers cache them for good: only index.html must be fetched again.
 #
+# A release build fails when its module, compressed with brotli, is over the budget of
+# crates/zed_web/size-budget.toml, or grew past its reference: script/web-size then prints what
+# the module is made of.
+#
 # Needs wasm-bindgen-cli at the exact version of the wasm-bindgen crate in Cargo.lock
-# (`cargo install wasm-bindgen-cli --version <version> --locked`), and in release binaryen and
-# brotli.
+# (`cargo install wasm-bindgen-cli --version <version> --locked`), and in release binaryen,
+# brotli and python3.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -116,6 +120,7 @@ mv "$staging" "$output"
 file_size() {
     wc -c < "$1" | tr -d ' '
 }
+
 echo "Web client in $output:"
 for file in "$output/assets/$wasm_name" "$output/assets/$script_name"; do
     if [[ -f "$file.br" ]]; then
@@ -124,3 +129,9 @@ for file in "$output/assets/$wasm_name" "$output/assets/$script_name"; do
         echo "  $(basename "$file"): $(file_size "$file") bytes"
     fi
 done
+
+if [[ $profile == release-web ]] && ! script/web-size check "$output"; then
+    # What the module is made of tells where the bytes went.
+    script/web-size breakdown "$output" "$module" >&2
+    exit 1
+fi

@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Size of the web client's module, against its budget (crates/zed_web/size-budget.toml).
+
+    script/web-size check <bundle>                 fails when the module is over its budget, or
+                                                   grew past its reference
+    script/web-size breakdown <bundle> [<module>]  what the module is made of: sections, embedded
+                                                   assets, and code by crate, read from the name
+                                                   section of <module>, the module that cargo
+                                                   built before wasm-bindgen and wasm-opt
+
+<bundle> is a directory that script/build-web wrote, such as target/web/release. The budget
+counts the module as browsers download it: compressed with brotli.
+"""
+
+import re
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUDGET_FILE = ROOT / "crates/zed_web/size-budget.toml"
+ASSETS = ROOT / "assets"
+
+SECTION_NAMES = {
+    0: "custom",
+    1: "type",
+    2: "import",
+    3: "function",
+    4: "table",
+    5: "memory",
+    6: "global",
+    7: "export",
+    8: "start",
+    9: "element",
+    10: "code",
+    11: "data",
+    12: "data count",
+}
+
+
+def read_budget():
+    """The integers and numbers of the budget file: `name = value` lines, `#` comments."""
+    values = {}
+    for line in BUDGET_FILE.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        name, value = (part.strip() for part in line.split("=", 1))
+        values[name] = float(value.replace("_", ""))
+    return values
+
+
+def module_files(bundle):
+    """The module of the bundle and its brotli copy."""
+    modules = sorted(Path(bundle, "assets").glob("zed_web_bg-*.wasm"))
+    if len(modules) != 1:
+        sys.exit(f"error: expected one zed_web_bg-*.wasm in {bundle}/assets, found {len(modules)}")
+    module = modules[0]
+    compressed = module.with_name(module.name + ".br")
+    if not compressed.exists():
+        sys.exit(f"error: no {compressed.name}: only release bundles are compressed")
+    return module, compressed
+
+
+def megabytes(size):
+    return f"{size / 1e6:.2f} MB"
+
+
+def check(bundle):
+    budget = read_budget()
+    _, compressed = module_files(bundle)
+    size = compressed.stat().st_size
+    limit = int(budget["budget"])
+    reference = int(budget["reference"])
+    growth = budget["growth"]
+    ceiling = int(reference * (1 + growth))
+    print(
+        f"Module: {megabytes(size)} with brotli; budget {megabytes(limit)}, reference "
+        f"{megabytes(reference)} (+{growth:.0%} allowed: {megabytes(ceiling)})"
+    )
+    failures = []
+    if size > limit:
+        failures.append(
+            f"the module is over its budget by {megabytes(size - limit)}: the cold start would "
+            f"not fit (crates/zed_web/size-budget.toml says why)"
+        )
+    if size > ceiling:
+        failures.append(
+            f"the module grew by {size / reference - 1:.1%} since its reference: if that is "
+            f"expected, set `reference = {size}` in crates/zed_web/size-budget.toml, in the "
+            f"commit that makes it grow, and say why in its message"
+        )
+    elif size < reference * (1 - growth):
+        print(
+            f"note: the module shrank by {1 - size / reference:.1%}: lower its reference to "
+            f"{size} to keep the guard tight"
+        )
+    for failure in failures:
+        print(f"error: {failure}", file=sys.stderr)
+    return not failures
+
+
+def leb128(data, offset):
+    result = shift = 0
+    while True:
+        byte = data[offset]
+        offset += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80:
+            return result, offset
+
+
+def sections(data):
+    """(id, name, payload) of each section."""
+    offset = 8
+    while offset < len(data):
+        section_id = data[offset]
+        size, offset = leb128(data, offset + 1)
+        payload = data[offset : offset + size]
+        name = ""
+        if section_id == 0:
+            length, start = leb128(payload, 0)
+            name = payload[start : start + length].decode()
+        yield section_id, name, payload
+        offset += size
+
+
+def function_names(name_section):
+    """Function index → name, from the `name` custom section."""
+    length, offset = leb128(name_section, 0)
+    offset += length
+    names = {}
+    while offset < len(name_section):
+        kind = name_section[offset]
+        size, offset = leb128(name_section, offset + 1)
+        if kind == 1:
+            count, position = leb128(name_section, offset)
+            for _ in range(count):
+                index, position = leb128(name_section, position)
+                length, position = leb128(name_section, position)
+                names[index] = name_section[position : position + length].decode(errors="replace")
+                position += length
+        offset += size
+    return names
+
+
+def imported_function_count(import_section):
+    count, offset = leb128(import_section, 0)
+    functions = 0
+    for _ in range(count):
+        for _ in range(2):
+            length, offset = leb128(import_section, offset)
+            offset += length
+        kind = import_section[offset]
+        offset += 1
+        if kind == 0:
+            _, offset = leb128(import_section, offset)
+            functions += 1
+        elif kind == 1:
+            offset += 1
+            flags, offset = leb128(import_section, offset)
+            _, offset = leb128(import_section, offset)
+            if flags & 1:
+                _, offset = leb128(import_section, offset)
+        elif kind == 2:
+            flags, offset = leb128(import_section, offset)
+            _, offset = leb128(import_section, offset)
+            if flags & 1:
+                _, offset = leb128(import_section, offset)
+        elif kind == 3:
+            offset += 2
+        elif kind == 4:
+            offset += 1
+            _, offset = leb128(import_section, offset)
+    return functions
+
+
+def body_sizes(code_section):
+    count, offset = leb128(code_section, 0)
+    sizes = []
+    for _ in range(count):
+        size, offset = leb128(code_section, offset)
+        sizes.append(size)
+        offset += size
+    return sizes
+
+
+# The crate of a Rust symbol: the first crate root of a v0 mangled name (`C`, an optional `s..._`
+# disambiguator, then the length and the name), or the first component of a legacy one.
+V0_CRATE = re.compile(r"C(?:s[0-9A-Za-z]*_)?(\d+)_?")
+LEGACY_CRATE = re.compile(r"^_ZN(\d+)")
+
+
+def crate_of(name):
+    if name.startswith("_R"):
+        match = V0_CRATE.search(name)
+        if match:
+            start = match.end()
+            return name[start : start + int(match.group(1))]
+    match = LEGACY_CRATE.match(name)
+    if match:
+        start = match.end()
+        return name[start : start + int(match.group(1))]
+    return "(not Rust: C, compiler builtins, glue)"
+
+
+def brotli_size(content):
+    with tempfile.NamedTemporaryFile() as file:
+        file.write(content)
+        file.flush()
+        result = subprocess.run(
+            ["brotli", "--best", "--stdout", file.name], check=True, capture_output=True
+        )
+    return len(result.stdout)
+
+
+def asset_groups(data_section):
+    """Embedded asset files by top-level directory: how many, their size raw and with brotli.
+    A file counts when its bytes are in the data section."""
+    groups = defaultdict(list)
+    for path in sorted(ASSETS.rglob("*")):
+        if not path.is_file() or path.name == ".DS_Store":
+            continue
+        content = path.read_bytes()
+        if len(content) >= 64 and data_section.find(content) >= 0:
+            groups[path.relative_to(ASSETS).parts[0]].append(content)
+    return {
+        group: (len(contents), sum(map(len, contents)), brotli_size(b"".join(contents)))
+        for group, contents in groups.items()
+    }
+
+
+def breakdown(bundle, named_module):
+    module, compressed = module_files(bundle)
+    data = module.read_bytes()
+    print(
+        f"{module.name}: {megabytes(len(data))}, {megabytes(compressed.stat().st_size)} with "
+        "brotli"
+    )
+    print("\nSections (as served):")
+    payloads = {}
+    for section_id, name, payload in sections(data):
+        label = name or SECTION_NAMES.get(section_id, str(section_id))
+        payloads[label] = payload
+        if len(payload) >= 10_000:
+            print(f"  {label:<24} {megabytes(len(payload)):>10}  {megabytes(brotli_size(payload)):>10} with brotli")
+
+    if named_module is None:
+        return
+    named = Path(named_module).read_bytes()
+    named_sections = {(name or SECTION_NAMES.get(section_id)): payload for section_id, name, payload in sections(named)}
+    print(f"\nEmbedded assets, found in the data section of {Path(named_module).name}:")
+    total_raw = total_brotli = 0
+    for group, (count, raw, compressed_size) in sorted(
+        asset_groups(named_sections["data"]).items(), key=lambda item: -item[1][1]
+    ):
+        total_raw += raw
+        total_brotli += compressed_size
+        print(f"  {group:<24} {count:>5} files {megabytes(raw):>10}  {megabytes(compressed_size):>10} with brotli")
+    print(f"  {'total':<24} {'':>11} {megabytes(total_raw):>10}  {megabytes(total_brotli):>10} with brotli")
+
+    if "name" not in named_sections:
+        print("\nNo name section: no code by crate")
+        return
+    names = function_names(named_sections["name"])
+    imported = imported_function_count(named_sections["import"])
+    by_crate = defaultdict(int)
+    for position, size in enumerate(body_sizes(named_sections["code"])):
+        by_crate[crate_of(names.get(imported + position, ""))] += size
+    total = sum(by_crate.values())
+    print(
+        f"\nCode by crate, before wasm-opt ({megabytes(total)}; {megabytes(len(payloads['code']))} "
+        "after):"
+    )
+    for crate, size in sorted(by_crate.items(), key=lambda item: -item[1])[:30]:
+        print(f"  {crate:<40} {size / 1e3:>8.0f} kB  {size / total:>5.1%}")
+
+
+def main():
+    arguments = sys.argv[1:]
+    if len(arguments) >= 2 and arguments[0] == "check":
+        sys.exit(0 if check(arguments[1]) else 1)
+    if len(arguments) in (2, 3) and arguments[0] == "breakdown":
+        breakdown(arguments[1], arguments[2] if len(arguments) == 3 else None)
+        return
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
