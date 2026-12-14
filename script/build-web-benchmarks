@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Builds the benchmarks page of the web client (crates/web_benchmarks) into
+# target/web/benchmarks/, or target/web/benchmarks-threads/ for the multithreaded build, which
+# `remote-server serve --www` serves:
+#
+#   script/build-web-benchmarks [--threads] <buck2 checkout>
+#
+# Always in the release-web profile, the one the web client ships with. The data come from a
+# checkout of facebook/buck2 at 73c00a574de663a61d597edb1ec0b1b4cc89e8d2, kept outside the
+# repository: its tree, tools/retrace/snapshots/tests/gui_snapshots.rs and
+# app/buck2_concurrency/src/lib.rs. The Rust grammar that Zed uses is compiled into a `.wasm`
+# module with wasi-sdk's clang (script/download-wasi-sdk) and the flags of Zed's extension
+# builder, as the web client will load grammars.
+#
+# Then, for instance:
+#
+#   cargo run -p remote_server --bin remote-server -- serve --listen 127.0.0.1:4481 \
+#     --health-listen 127.0.0.1:8481 --workspace /tmp/ws --www target/web/benchmarks \
+#     --self-signed --auth none
+#
+# and open http://127.0.0.1:4481/ in a foreground tab.
+#
+# Needs what script/build-web --release needs, and script/build-web --threads for --threads.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+source script/lib/wasm-toolchain.sh
+
+usage() {
+    echo "usage: script/build-web-benchmarks [--threads] <buck2 checkout>" >&2
+    exit 1
+}
+
+threads=0
+if [[ "${1:-}" == "--threads" ]]; then
+    threads=1
+    shift
+fi
+[[ $# -eq 1 ]] || usage
+buck2=$1
+buck2_commit=73c00a574de663a61d597edb1ec0b1b4cc89e8d2
+if [[ "$(git -C "$buck2" rev-parse HEAD 2> /dev/null)" != "$buck2_commit" ]]; then
+    echo "error: $buck2 is not a checkout of buck2 at $buck2_commit" >&2
+    exit 1
+fi
+
+require_wasm_bindgen
+for tool in wasm-opt; do
+    if ! command -v "$tool" > /dev/null; then
+        echo "error: $tool is missing" >&2
+        exit 1
+    fi
+done
+
+profile=release-web
+target_dir=${CARGO_TARGET_DIR:-target}
+if ((threads)); then
+    source script/lib/wasm-threads.sh
+    output="$target_dir/web/benchmarks-threads"
+    threads_cargo build --package web_benchmarks --lib --profile "$profile" --features multithreaded
+    module="$threads_target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
+    threads_feature=(--enable-threads)
+else
+    cargo build --package web_benchmarks --lib --target wasm32-unknown-unknown --profile "$profile"
+    module="$target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
+    output="$target_dir/web/benchmarks"
+    threads_feature=()
+fi
+
+staging="$target_dir/web/benchmarks-staging"
+rm -rf "$staging"
+mkdir -p "$staging/data"
+wasm-bindgen --target web --no-typescript --out-dir "$staging" --out-name web_benchmarks "$module"
+wasm-opt -Oz \
+    --enable-bulk-memory --enable-multivalue --enable-mutable-globals \
+    --enable-nontrapping-float-to-int --enable-reference-types --enable-sign-ext \
+    ${threads_feature[@]+"${threads_feature[@]}"} \
+    "$staging/web_benchmarks_bg.wasm" -o "$staging/web_benchmarks_bg.wasm"
+
+# The grammar of Zed's Rust language, compiled like the grammars of Zed's extensions but without
+# their `--max-memory`: tree-sitter's loader only links a grammar without a maximum into an
+# unshared memory without one, the single-threaded build's, and gives it the maximum of a shared
+# memory itself.
+script/download-wasi-sdk > /dev/null
+grammar_version=$(awk '/^name = "tree-sitter-rust"$/ { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+grammar_source=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 2 -type d \
+    -name "tree-sitter-rust-$grammar_version" | head -n 1)
+if [[ -z "$grammar_source" ]]; then
+    cargo fetch --quiet
+    grammar_source=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 2 -type d \
+        -name "tree-sitter-rust-$grammar_version" | head -n 1)
+fi
+target/wasi-sdk/bin/clang -fPIC -shared -Os \
+    -Wl,--export=tree_sitter_rust \
+    -o "$staging/data/tree-sitter-rust.wasm" \
+    -I "$grammar_source/src" "$grammar_source/src/parser.c" "$grammar_source/src/scanner.c"
+
+# The tree as the file finder sees it: each directory before its first file, then the file.
+git -C "$buck2" ls-files | awk -F/ '{
+    path = ""
+    for (component = 1; component < NF; component++) {
+        path = (component == 1 ? $1 : path "/" $component)
+        if (!(path in seen)) {
+            seen[path] = 1
+            print "d\t" path
+        }
+    }
+    print "f\t" $0
+}' > "$staging/data/tree.txt"
+cp "$buck2/tools/retrace/snapshots/tests/gui_snapshots.rs" "$staging/data/gui_snapshots.rs"
+cp "$buck2/app/buck2_concurrency/src/lib.rs" "$staging/data/buck2_concurrency_lib.rs"
+
+worker_script=""
+if ((threads)); then
+    worker_script=worker.js
+    sed -e "s/@SCRIPT@/web_benchmarks.js/g" crates/zed_web/web/worker.js > "$staging/worker.js"
+fi
+sed -e "s/@SCRIPT@/web_benchmarks.js/g" -e "s/@WASM@/web_benchmarks_bg.wasm/g" \
+    -e "s/@WORKER@/$worker_script/g" \
+    crates/web_benchmarks/web/bench.js > "$staging/bench.js"
+cp crates/web_benchmarks/web/index.html crates/web_benchmarks/web/style.css "$staging/"
+
+rm -rf "$output"
+mv "$staging" "$output"
+echo "Benchmarks page in $output: $(wc -c < "$output/web_benchmarks_bg.wasm" | tr -d ' ') bytes" \
+    "of module, $(wc -l < "$output/data/tree.txt" | tr -d ' ') tree entries"

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zed web benchmarks</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="bench.js"></script>
+</head>
+<body>
+<h1>Zed web benchmarks <span id="build"></span></h1>
+<p id="state" data-state="loading">Loading the data and the module…</p>
+<p>Keep this tab in the foreground until the end: background tabs throttle timers and stop
+drawing. Times are in milliseconds; p50 and p95 over the measured runs. “Frame gap” is the longest
+time between two frames during a run, “LoAF” the longest long animation frame (Chrome).</p>
+<table id="table">
+<thead>
+<tr>
+<th>Benchmark</th>
+<th>Total p50</th>
+<th>Total p95</th>
+<th>Work p50</th>
+<th>Longest task p50</th>
+<th>Frame gap p50</th>
+<th>Frame gap p95</th>
+<th>LoAF p95</th>
+<th>Hop p50</th>
+<th>Hop p95</th>
+<th>Hop max</th>
+</tr>
+</thead>
+<tbody></tbody>
+</table>
+<h2>Browser</h2>
+<pre id="capabilities"></pre>
+<h2>Results (JSON)</h2>
+<pre id="results"></pre>
+</body>
+</html>

@@ -1,0 +1,42 @@
+[package]
+name = "web_benchmarks"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "Benchmarks of the web client's background work, run in a browser"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/web_benchmarks.rs"
+# `cdylib` is the module of the benchmarks page (see script/build-web-benchmarks). `rlib` lets
+# the tests build the data on every target.
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+# Runs the benchmarks on web workers, like the multithreaded web client.
+multithreaded = ["gpui_platform_web/multithreaded", "dep:wasm_thread"]
+
+[dependencies]
+anyhow.workspace = true
+fuzzy.workspace = true
+path.workspace = true
+proto.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_platform_web.workspace = true
+js-sys.workspace = true
+log.workspace = true
+serde_json.workspace = true
+# Grammars are `.wasm` modules linked into the application's memory, as E17 plans to load them.
+tree-sitter = { workspace = true, features = ["js-loader"] }
+wasm-bindgen.workspace = true
+wasm_thread = { workspace = true, optional = true }
+web-sys = { workspace = true, features = ["Performance", "Window", "WorkerGlobalScope"] }
+web-time.workspace = true

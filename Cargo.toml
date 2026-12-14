@@ -222,6 +222,7 @@ members = [
     "crates/vim",
     "crates/vim_mode_setting",
     "crates/watch",
+    "crates/web_benchmarks",
     "crates/web_search",
     "crates/web_search_providers",
     "crates/which_key",

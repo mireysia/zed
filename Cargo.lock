@@ -19675,9 +19675,13 @@ version = "0.28.0"
 source = "git+https://github.com/tree-sitter/tree-sitter?rev=cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0#cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0"
 dependencies = [
  "cc",
+ "js-sys",
  "regex",
  "streaming-iterator",
  "tree-sitter-language",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmparser 0.244.0",
  "wasmtime-c-api-impl",
 ]
 
@@ -21241,6 +21245,28 @@ dependencies = [
  "phf_codegen 0.14.0",
  "string_cache 0.11.0",
  "string_cache_codegen 0.11.2",
+]
+
+[[package]]
+name = "web_benchmarks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "fuzzy",
+ "gpui",
+ "gpui_platform",
+ "gpui_platform_web",
+ "js-sys",
+ "log",
+ "path",
+ "proto",
+ "serde_json",
+ "tree-sitter",
+ "wasm-bindgen",
+ "wasm_thread",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
