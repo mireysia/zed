@@ -1435,7 +1435,7 @@ async fn handle_http_request(state: &ServerState, request: Request<Incoming>) ->
                 }
                 None => builtin_page_response(&path),
             };
-            set_page_headers(&mut response, state.port);
+            set_page_headers(&mut response);
             response
         }
         _ => plain_response(StatusCode::NOT_FOUND, "not found\n"),
@@ -1459,8 +1459,7 @@ fn set_header(response: &mut HttpResponse, name: header::HeaderName, value: &str
     }
 }
 
-fn set_page_headers(response: &mut HttpResponse, port: u16) {
-    set_header(response, header::ALT_SVC, &format!("h3=\":{port}\""));
+fn set_page_headers(response: &mut HttpResponse) {
     // Nothing is allowed unless listed. `'wasm-unsafe-eval'` compiles the web client's module,
     // `connect-src 'self'` covers WebTransport, served on the same host and port. Trusted Types
     // refuse strings in DOM sinks such as `innerHTML`, which neither the page nor GPUI use.
@@ -1707,6 +1706,20 @@ mod tests {
         assert!(!accepts("br;q=0"));
         assert!(!accepts("brotli"));
         assert!(!accepts_brotli(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn pages_do_not_advertise_http3() {
+        let mut response = plain_response(StatusCode::OK, "");
+        set_page_headers(&mut response);
+        assert!(
+            response
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY)
+        );
+        // The QUIC port only accepts WebTransport sessions: browsers would send the requests
+        // of the page there, have them rejected, then retry them over TCP.
+        assert!(!response.headers().contains_key(header::ALT_SVC));
     }
 
     #[test]
