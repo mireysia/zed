@@ -16,6 +16,21 @@
 //! draw from before carving: a thread that frees what another allocated doesn't make the memory
 //! grow without end. Small blocks never go back to std's allocator: a wasm memory never shrinks
 //! anyway.
+//!
+//! **This is a measurement, not the allocator to ship.** It only exists to show what std's
+//! allocator costs the multithreaded web client, and only the benchmarks build it, behind the
+//! `thread-cache-allocator` feature. Before the multithreaded client is served by default, a clean
+//! allocator replaces it, written to the state of the art and to WebAssembly's own model rather
+//! than around today's gaps:
+//!
+//! - the threads proposal (shared memory, atomics), with `memory.atomic.wait32` only off the
+//!   browser's main thread, and wasm-bindgen's thread model;
+//! - real per-thread caches, as mimalloc's or jemalloc's, once thread-local storage is usable from
+//!   the first allocation of a thread (by wasm-bindgen, or by the shared-everything threads
+//!   proposal), instead of shards picked by stack address;
+//! - giving memory back where WebAssembly allows it (the memory control proposal, such as
+//!   `memory.discard`), and large blocks that don't go through one global lock;
+//! - tests under load and fuzzing, and the benchmarks of this crate as its yardstick.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
