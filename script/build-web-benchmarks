@@ -3,10 +3,10 @@
 # target/web/benchmarks/, or target/web/benchmarks-threads/ for the multithreaded build, which
 # `remote-server serve --www` serves:
 #
-#   script/build-web-benchmarks [--threads [--thread-cache-allocator] | --message-channel] \
-#     <buck2 checkout>
+#   script/build-web-benchmarks [--threads [--thread-cache-allocator]] <buck2 checkout>
 #
-# Always in the release-web profile, the one the web client ships with. The data come from a
+# Always in the release-web profile, the one the web client ships with, and with the patches of
+# the web client (script/lib/wasm-patches.sh), GPUI's dispatcher among them. The data come from a
 # checkout of facebook/buck2 at 73c00a574de663a61d597edb1ec0b1b4cc89e8d2, kept outside the
 # repository: its tree, tools/retrace/snapshots/tests/gui_snapshots.rs and
 # app/buck2_concurrency/src/lib.rs. The Rust grammar that Zed uses is compiled into a `.wasm`
@@ -24,36 +24,33 @@
 # --thread-cache-allocator replaces std's allocator with the prototype of
 # crates/web_benchmarks/src/thread_cache_allocator.rs, into target/web/benchmarks-threads-cache/.
 #
-# --message-channel builds the single-threaded page with GPUI's web dispatcher waking the main
-# thread through a MessageChannel instead of setTimeout(0)
-# (crates/web_benchmarks/patches/gpui_message_channel.patch, applied to a copy of GPUI's pinned
-# revision, with a lock file and a target directory of its own), into
-# target/web/benchmarks-message-channel/.
+# ZED_WEB_WITHOUT_PATCHES leaves patches out, into a directory named after them: for instance,
+# ZED_WEB_WITHOUT_PATCHES=gpui builds target/web/benchmarks-without-gpui/, whose dispatcher wakes
+# the main thread with setTimeout(0), as GPUI does.
 #
 # Needs what script/build-web --release needs, and script/build-web --threads for --threads.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source script/lib/wasm-toolchain.sh
+source script/lib/wasm-patches.sh
 
 usage() {
-    echo "usage: script/build-web-benchmarks [--threads [--thread-cache-allocator] | --message-channel] <buck2 checkout>" >&2
+    echo "usage: script/build-web-benchmarks [--threads [--thread-cache-allocator]] <buck2 checkout>" >&2
     exit 1
 }
 
 threads=0
 thread_cache=0
-message_channel=0
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
         --threads) threads=1 ;;
         --thread-cache-allocator) thread_cache=1 ;;
-        --message-channel) message_channel=1 ;;
         *) usage ;;
     esac
     shift
 done
-if ((thread_cache && !threads)) || ((message_channel && threads)); then
+if ((thread_cache && !threads)); then
     usage
 fi
 [[ $# -eq 1 ]] || usage
@@ -78,7 +75,7 @@ if ((threads)); then
     source script/lib/wasm-threads.sh
     features=multithreaded
     # The counters of spinning waits only exist in the patched parking_lot_core.
-    if [[ " ${ZED_WEB_THREADS_WITHOUT_PATCHES:-} " != *" parking_lot_core "* ]]; then
+    if ! web_patch_skipped parking_lot_core; then
         features="$features,spinning-waits"
     fi
     output="$target_dir/web/benchmarks-threads"
@@ -89,46 +86,18 @@ if ((threads)); then
     threads_cargo build --package web_benchmarks --lib --profile "$profile" --features "$features"
     module="$threads_target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
     threads_feature=(--enable-threads)
-elif ((message_channel)); then
-    # A copy of GPUI at the revision Zed pins, patched, replaces every GPUI package.
-    gpui_url=https://github.com/zed-industries/gpui
-    gpui_revision=$(grep -m 1 -o "git+$gpui_url?rev=[0-9a-f]*" Cargo.lock | sed 's/.*rev=//')
-    gpui_checkout=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -maxdepth 2 -type d \
-        -path "*/gpui-*/${gpui_revision:0:7}" | head -n 1)
-    if [[ -z "$gpui_checkout" ]]; then
-        echo "error: GPUI $gpui_revision is not in cargo's git checkouts (cargo fetch)" >&2
-        exit 1
-    fi
-    state="$PWD/$target_dir/wasm-message-channel/build"
-    rm -rf "$state"
-    mkdir -p "$state"
-    # The copy lives outside the repository: cargo would count a path dependency under Zed's
-    # workspace as one of its members, and miss GPUI's own workspace settings.
-    gpui_copy="${TMPDIR:-/tmp}/zed-web-benchmarks-gpui-message-channel"
-    rm -rf "$gpui_copy"
-    cp -R "$gpui_checkout" "$gpui_copy"
-    patch --quiet --directory "$gpui_copy" --strip 1 \
-        < crates/web_benchmarks/patches/gpui_message_channel.patch
-    cp Cargo.lock "$state/Cargo.lock"
-    {
-        echo "[resolver]"
-        echo "lockfile-path = \"$state/Cargo.lock\""
-        echo "[patch.\"$gpui_url\"]"
-        find "$gpui_copy/crates" -name Cargo.toml -not -path "*/examples/*" | while read -r manifest; do
-            name=$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")
-            echo "\"$name\" = { path = \"$(dirname "$manifest")\" }"
-        done
-    } > "$state/config.toml"
-    cargo build --package web_benchmarks --lib --target wasm32-unknown-unknown --profile "$profile" \
-        --target-dir "$target_dir/wasm-message-channel" --config "$state/config.toml"
-    module="$target_dir/wasm-message-channel/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
-    output="$target_dir/web/benchmarks-message-channel"
-    threads_feature=()
 else
-    cargo build --package web_benchmarks --lib --target wasm32-unknown-unknown --profile "$profile"
-    module="$target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
+    # The web client's single-threaded target directory: the same crates, with the same patches.
+    web_target_dir="$target_dir/wasm-web"
+    web_patches_config "$PWD/$web_target_dir/build" 0
+    cargo build --package web_benchmarks --lib --target wasm32-unknown-unknown --profile "$profile" \
+        --target-dir "$web_target_dir" --config "$PWD/$web_target_dir/build/config.toml"
+    module="$web_target_dir/wasm32-unknown-unknown/$profile/web_benchmarks.wasm"
     output="$target_dir/web/benchmarks"
     threads_feature=()
+fi
+if [[ -n "${ZED_WEB_WITHOUT_PATCHES:-}" ]]; then
+    output="$output-without-$(echo $ZED_WEB_WITHOUT_PATCHES | tr ' ' '-')"
 fi
 
 staging="$target_dir/web/benchmarks-staging"

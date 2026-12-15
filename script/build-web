@@ -9,6 +9,13 @@
 # patches of script/lib/wasm-threads.sh, and a cross-origin isolated page. The single-threaded
 # build stays the one served by default.
 #
+# Both builds take the patches of crates/zed_web/patches (script/lib/wasm-patches.sh), GPUI's
+# among them: its web dispatcher then wakes the main thread with a MessageChannel instead of a
+# timer that browsers clamp to 4 ms. The single-threaded build goes to target/wasm-web, the
+# multithreaded one to target/wasm-threads: GPUI's copy changes every crate that depends on GPUI,
+# which would otherwise replace the artifacts of plain `cargo check` for wasm in target/.
+# ZED_WEB_WITHOUT_PATCHES leaves patches out, as script/lib/wasm-patches.sh explains.
+#
 # The build runs cargo for wasm32-unknown-unknown, then wasm-bindgen for the JS bindings, and in
 # release wasm-opt and brotli. File names carry a hash of their content, so the server can let
 # browsers cache them for good: only index.html must be fetched again.
@@ -24,6 +31,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source script/lib/wasm-toolchain.sh
+source script/lib/wasm-patches.sh
 
 profile=dev
 threads=0
@@ -61,8 +69,11 @@ if ((threads)); then
     suffix=-threads
     threads_feature=(--enable-threads)
 else
-    cargo build --package zed_web --lib --target wasm32-unknown-unknown --profile "$profile"
-    cargo_output="$target_dir/wasm32-unknown-unknown"
+    web_target_dir="$target_dir/wasm-web"
+    web_patches_config "$PWD/$web_target_dir/build" 0
+    cargo build --package zed_web --lib --target wasm32-unknown-unknown --profile "$profile" \
+        --target-dir "$web_target_dir" --config "$PWD/$web_target_dir/build/config.toml"
+    cargo_output="$web_target_dir/wasm32-unknown-unknown"
     suffix=
     threads_feature=()
 fi
