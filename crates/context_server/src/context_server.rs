@@ -1,4 +1,6 @@
 pub mod client;
+// Zed's own MCP server, over a local socket: natively only.
+#[cfg(not(target_family = "wasm"))]
 pub mod listener;
 pub mod oauth;
 pub mod protocol;

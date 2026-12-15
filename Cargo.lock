@@ -11935,8 +11935,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-compression",
+ "async-fs",
+ "async-lock",
  "async-tar",
  "async-trait",
+ "blocking",
  "chrono",
  "futures 0.3.34",
  "gpui",

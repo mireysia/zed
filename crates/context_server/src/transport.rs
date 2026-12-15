@@ -1,4 +1,6 @@
 pub mod http;
+// Context servers that run as local processes: natively only. The web client's run on its server.
+#[cfg(not(target_family = "wasm"))]
 mod stdio_transport;
 
 use anyhow::Result;
@@ -9,6 +11,7 @@ use std::pin::Pin;
 use crate::oauth::WwwAuthenticate;
 
 pub use http::*;
+#[cfg(not(target_family = "wasm"))]
 pub use stdio_transport::*;
 
 #[async_trait]

@@ -20,6 +20,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures::AsyncReadExt as _;
+#[cfg(not(target_family = "wasm"))]
 use futures::FutureExt as _;
 use futures::channel::mpsc;
 use futures::future::BoxFuture;
@@ -1080,6 +1081,7 @@ impl std::fmt::Debug for OAuthCallback {
 impl OAuthCallback {
     /// Parse the query string from a callback URL like
     /// `http://127.0.0.1:<port>/callback?code=...&state=...`.
+    #[cfg(not(target_family = "wasm"))]
     pub fn parse_query(query: &str) -> Result<Self> {
         let params = oauth_callback_server::OAuthCallbackParams::parse_query(query)?;
         Ok(Self {
@@ -1103,6 +1105,7 @@ impl OAuthCallback {
 ///
 /// The callback server shuts down when the returned future is dropped (e.g.
 /// because the authentication task was cancelled), or after a timeout.
+#[cfg(not(target_family = "wasm"))]
 pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAuthCallback>>)> {
     let (redirect_uri, rx) = oauth_callback_server::start_oauth_callback_server()?;
     let future = async move {
@@ -1119,6 +1122,12 @@ pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAut
     }
     .boxed();
     Ok((redirect_uri, future))
+}
+
+/// A browser has no loopback port to receive the callback on.
+#[cfg(target_family = "wasm")]
+pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAuthCallback>>)> {
+    Err(anyhow!("the browser cannot receive an OAuth callback"))
 }
 
 // -- JSON fetch helper -------------------------------------------------------

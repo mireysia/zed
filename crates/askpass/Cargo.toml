@@ -16,12 +16,16 @@ doctest = false
 anyhow.workspace = true
 futures.workspace = true
 gpui.workspace = true
-net.workspace = true
-smol.workspace = true
 log.workspace = true
-tempfile.workspace = true
 util.workspace = true
 zeroize.workspace = true
+
+# Asking for a password runs a script that talks to Zed over a local socket: natively only.
+# The web client only relays the prompts of the server's askpass.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+net.workspace = true
+smol.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 which.workspace = true

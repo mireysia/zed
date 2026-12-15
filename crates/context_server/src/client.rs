@@ -20,9 +20,12 @@ use std::{
 };
 use util::{ResultExt, TryFutureExt};
 
+#[cfg(not(target_family = "wasm"))]
+use crate::transport::StdioTransport;
+
 use crate::{
     oauth::WwwAuthenticate,
-    transport::{StdioTransport, Transport},
+    transport::Transport,
     types::{
         CancelledParams, ClientNotification, Notification as _, Request as _,
         notifications::Cancelled, requests::Initialize,
@@ -111,6 +114,8 @@ struct AnyResponse<'a> {
     result: Option<&'a RawValue>,
 }
 
+// Zed's own MCP server answers with these (`listener`): natively only.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Response<T> {
     pub jsonrpc: &'static str,
@@ -119,6 +124,7 @@ pub(crate) struct Response<T> {
     pub value: CspResult<T>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CspResult<T> {
@@ -179,6 +185,7 @@ impl Client {
     /// This function initializes a new Client by spawning a child process for the context server,
     /// setting up communication channels, and initializing handlers for input/output operations.
     /// It takes a server ID, binary information, and an async app context as input.
+    #[cfg(not(target_family = "wasm"))]
     pub fn stdio(
         server_id: ContextServerId,
         binary: ModelContextServerBinary,
@@ -200,6 +207,20 @@ impl Client {
         let timeout = binary.timeout.map(Duration::from_secs);
         let transport = Arc::new(StdioTransport::new(binary, working_directory, &cx)?);
         Self::new(server_id, server_name.into(), transport, timeout, cx)
+    }
+
+    /// The browser runs no process: the web client's context servers run on its server.
+    #[cfg(target_family = "wasm")]
+    pub fn stdio(
+        _server_id: ContextServerId,
+        binary: ModelContextServerBinary,
+        _working_directory: &Option<PathBuf>,
+        _cx: AsyncApp,
+    ) -> Result<Self> {
+        Err(anyhow!(
+            "cannot start {:?} in the browser: context servers run on the server",
+            binary.executable
+        ))
     }
 
     /// Creates a new Client instance for a context server.
@@ -432,7 +453,7 @@ impl Client {
         let send = self
             .outbound_tx
             .try_send(request)
-            .context("failed to write to context server's stdin");
+            .map_err(|error| anyhow!("failed to write to context server's stdin: {error}"));
 
         let executor = self.executor.clone();
         let started = Instant::now();
@@ -523,7 +544,9 @@ impl Client {
             params,
         })
         .unwrap();
-        self.outbound_tx.try_send(notification)?;
+        self.outbound_tx
+            .try_send(notification)
+            .map_err(|error| anyhow!("failed to write to context server's stdin: {error}"))?;
         Ok(())
     }
 

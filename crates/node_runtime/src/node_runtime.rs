@@ -18,8 +18,9 @@ pub use managed_resources::{
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 pub use settings::NpmCommandKind;
-use smol::io::BufReader;
-use smol::{fs, lock::Mutex};
+use async_fs as fs;
+use async_lock::Mutex;
+use futures::io::BufReader;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::{
@@ -32,6 +33,7 @@ use std::{
     sync::Arc,
 };
 use util::ResultExt;
+#[cfg(not(target_family = "wasm"))]
 use util::archive::extract_zip;
 
 const NODE_CA_CERTS_ENV_VAR: &str = "NODE_EXTRA_CA_CERTS";
@@ -114,6 +116,9 @@ impl ManagedResource for Npm {
         context: &NpmContext,
         authorize_command: AuthorizeResourceCommand,
     ) -> Result<ResourceAcquisition<Self>> {
+        if cfg!(target_family = "wasm") {
+            bail!("the browser runs no Node.js: the web client's server runs it");
+        }
         // Keep the acquisition options fixed so commands cannot switch to an unapproved source.
         let runtime = NodeRuntime::new(
             context.http.clone(),
@@ -845,14 +850,16 @@ impl ManagedNodeRuntime {
                 .context("error downloading Node binary tarball")?;
             log::info!("Download of Node.js complete, extracting...");
 
-            let body = response.body_mut();
             match archive_type {
                 ArchiveType::TarGz => {
                     let decompressed_bytes = GzipDecoder::new(BufReader::new(response.body_mut()));
                     let archive = Archive::new(decompressed_bytes);
                     archive.unpack(&node_containing_dir).await?;
                 }
-                ArchiveType::Zip => extract_zip(&node_containing_dir, body).await?,
+                #[cfg(not(target_family = "wasm"))]
+                ArchiveType::Zip => extract_zip(&node_containing_dir, response.body_mut()).await?,
+                #[cfg(target_family = "wasm")]
+                ArchiveType::Zip => bail!("cannot extract Node.js in the browser"),
             }
             log::info!("Extracted Node.js to {}", node_containing_dir.display())
         }
@@ -949,11 +956,11 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
         let npm_file = self.installation_path.join(Self::NPM_PATH);
 
         anyhow::ensure!(
-            smol::fs::metadata(&node_binary).await.is_ok(),
+            fs::metadata(&node_binary).await.is_ok(),
             "missing node binary file"
         );
         anyhow::ensure!(
-            smol::fs::metadata(&npm_file).await.is_ok(),
+            fs::metadata(&npm_file).await.is_ok(),
             "missing npm file"
         );
 
@@ -1070,7 +1077,7 @@ impl SystemNode {
         configured_path: Option<PathBuf>,
         search_path: Option<OsString>,
     ) -> std::result::Result<Self, NodeDiscoveryError> {
-        let path = smol::unblock({
+        let path = blocking::unblock({
             let search_path = search_path.clone();
             move || {
                 find_node_path(
@@ -1255,7 +1262,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
         subcommand: &str,
         args: &[&str],
     ) -> Result<NpmCommand> {
-        let npm = smol::unblock({
+        let npm = blocking::unblock({
             let npm = self.npm.clone();
             let search_path = path_with_node_binary_prepended(&self.node);
             move || find_npm_path(&npm, search_path.as_deref(), Path::new("."))

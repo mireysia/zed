@@ -155,6 +155,8 @@ async fn download_server_asset(
                 .await
                 .with_context(|| format!("creating a file {binary_path:?} for {url}"))?;
             download_to_writer(response.body_mut(), &mut binary_file, digest, url).await?;
+            // A browser's files have no permissions.
+            #[cfg(not(target_family = "wasm"))]
             util::fs::make_file_executable(&binary_path)
                 .await
                 .with_context(|| format!("marking {binary_path:?} as executable"))?;
@@ -239,10 +241,12 @@ async fn stream_file_archive(
         AssetKind::TarGz => extract_tar_gz(destination_path, url, file_archive).await?,
         AssetKind::TarBz2 => extract_tar_bz2(destination_path, url, file_archive).await?,
         AssetKind::Gz => extract_gz(destination_path, url, file_archive).await?,
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_family = "wasm")))]
         AssetKind::Zip => {
             util::archive::extract_seekable_zip(destination_path, file_archive).await?;
         }
+        #[cfg(target_family = "wasm")]
+        AssetKind::Zip => anyhow::bail!("cannot extract {url} in the browser"),
         #[cfg(windows)]
         AssetKind::Zip => {
             util::archive::extract_zip(destination_path, file_archive).await?;
