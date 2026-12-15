@@ -32,8 +32,10 @@ use futures::{
 use gpui::{App, AsyncApp, FutureExt as _, Global, Task};
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use parking_lot::Mutex;
-use remote_codec::{EnvelopeDecoder, StreamType, encode_envelope};
-use rpc::proto::Envelope;
+use remote_codec::{
+    EnvelopeDecoder, FrameDecoder, MAX_SERVER_FRAME_LEN, StreamType, encode_envelope, encode_frame,
+};
+use rpc::proto::{self, Envelope};
 use util::paths::{PathStyle, RemotePathBuf};
 use wasm_bindgen::{JsCast as _, JsValue, prelude::wasm_bindgen};
 use wasm_bindgen_futures::JsFuture;
@@ -44,6 +46,7 @@ use super::{
 };
 use crate::{
     RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemotePlatform,
+    process_stream::ProcessStream,
     proxy::ProxyLaunchError,
     remote_client::{CommandTemplate, Interactive},
 };
@@ -197,7 +200,13 @@ pub(crate) struct WebTransportRemoteConnection {
     first_ticket: Mutex<Option<String>>,
     killed: AtomicBool,
     close_session: Mutex<Option<oneshot::Sender<()>>>,
+    /// Asks the session in progress for the stream of a terminal: the browser's objects of a
+    /// session stay with the task that runs it.
+    process_streams: Mutex<Option<UnboundedSender<ProcessStreamRequest>>>,
 }
+
+/// Where the session sends the stream of a terminal that it opened.
+type ProcessStreamRequest = oneshot::Sender<Result<ProcessStream>>;
 
 impl WebTransportRemoteConnection {
     pub(crate) async fn new(
@@ -214,6 +223,7 @@ impl WebTransportRemoteConnection {
             first_ticket: Mutex::new(Some(ticket.ticket)),
             killed: AtomicBool::new(false),
             close_session: Mutex::default(),
+            process_streams: Mutex::default(),
         })
     }
 }
@@ -236,6 +246,8 @@ impl RemoteConnection for WebTransportRemoteConnection {
         let identifier = super::session_identifier(&unique_identifier);
         let (close_tx, close_rx) = oneshot::channel();
         *self.close_session.lock() = Some(close_tx);
+        let (process_streams_tx, process_streams_rx) = futures::channel::mpsc::unbounded();
+        *self.process_streams.lock() = Some(process_streams_tx);
         cx.spawn(async move |cx| {
             let ticket = match first_ticket {
                 Some(ticket) => ticket,
@@ -249,9 +261,25 @@ impl RemoteConnection for WebTransportRemoteConnection {
                 outgoing_rx,
                 connection_activity_tx,
                 close_rx,
+                process_streams_rx,
                 cx,
             )
             .await
+        })
+    }
+
+    fn open_process_stream(&self, cx: &App) -> Task<Result<ProcessStream>> {
+        let Some(process_streams) = self.process_streams.lock().clone() else {
+            return Task::ready(Err(anyhow!("the WebTransport session is not open")));
+        };
+        let (stream_tx, stream_rx) = oneshot::channel();
+        if process_streams.unbounded_send(stream_tx).is_err() {
+            return Task::ready(Err(anyhow!("the WebTransport session ended")));
+        }
+        cx.spawn(async move |_| {
+            stream_rx
+                .await
+                .map_err(|_| anyhow!("the WebTransport session ended"))?
         })
     }
 
@@ -399,6 +427,7 @@ async fn run_session(
     mut outgoing_rx: UnboundedReceiver<Envelope>,
     mut connection_activity_tx: Sender<()>,
     close_rx: oneshot::Receiver<()>,
+    mut process_streams: UnboundedReceiver<ProcessStreamRequest>,
     cx: &mut AsyncApp,
 ) -> Result<i32> {
     let executor = cx.background_executor().clone();
@@ -455,6 +484,31 @@ async fn run_session(
         decoder.finish()
     };
     let closed = JsFuture::from(transport.closed());
+    // Each terminal's stream is relayed by a task of its own, on the main thread, where the
+    // browser's objects live; it ends with its stream, or with the session.
+    let spawner = cx.clone();
+    let processes = async {
+        while let Some(reply) = process_streams.next().await {
+            // Another reference to the same browser object.
+            let transport = AsRef::<JsValue>::as_ref(transport)
+                .clone()
+                .unchecked_into::<WebTransport>();
+            spawner
+                .spawn(async move |_| match open_process_stream(&transport).await {
+                    Ok((writer, reader)) => {
+                        let (stream, io) = connect_process_stream(writer, reader);
+                        if reply.send(Ok(stream)).is_ok() {
+                            io.await;
+                        }
+                    }
+                    Err(error) => {
+                        reply.send(Err(error)).ok();
+                    }
+                })
+                .detach();
+        }
+        futures::future::pending::<()>().await
+    };
 
     let outcome = futures::select_biased! {
         // The connection asked to close, or is gone.
@@ -462,6 +516,7 @@ async fn run_session(
         closed = closed.fuse() => Err(closed),
         result = read.fuse() => Ok(result.context("reading from the control stream")),
         result = write.fuse() => Ok(result.context("writing to the control stream")),
+        () = processes.fuse() => Ok(Ok(())),
     };
     let (closed, result) = match outcome {
         Err(closed) => (closed, Err(anyhow!("the WebTransport session closed"))),
@@ -496,6 +551,97 @@ async fn run_session(
             Ok(_) => result.map(|()| 0),
         },
     }
+}
+
+/// Opens the stream of one terminal on a session, with the priority the server gives it.
+async fn open_process_stream(
+    transport: &WebTransport,
+) -> Result<(WritableStreamDefaultWriter, ReadableStreamDefaultReader)> {
+    let stream_options = Object::new();
+    set(
+        &stream_options,
+        "sendOrder",
+        &JsValue::from(StreamType::Process.send_priority()),
+    )?;
+    let opening =
+        |error: JsValue| anyhow!("opening a process stream: {}", js_error_message(&error));
+    let stream = JsFuture::from(
+        transport
+            .create_bidirectional_stream(&stream_options)
+            .map_err(opening)?,
+    )
+    .await
+    .map_err(opening)?
+    .unchecked_into::<WebTransportBidirectionalStream>();
+    let writer = stream.writable().get_writer().map_err(opening)?;
+    let reader = stream
+        .readable()
+        .get_reader()
+        .unchecked_into::<ReadableStreamDefaultReader>();
+    write_chunk(&writer, &[StreamType::Process.to_byte()])
+        .await
+        .context("opening a process stream")?;
+    Ok((writer, reader))
+}
+
+/// The frames of a terminal's stream, as channels, and the future that relays them, which ends
+/// when the server finishes the stream or either direction fails. Dropping the outgoing sender
+/// finishes the client's direction.
+fn connect_process_stream(
+    writer: WritableStreamDefaultWriter,
+    reader: ReadableStreamDefaultReader,
+) -> (ProcessStream, impl std::future::Future<Output = ()>) {
+    let (incoming_tx, incoming_rx) = futures::channel::mpsc::unbounded();
+    let (outgoing_tx, mut outgoing_rx) =
+        futures::channel::mpsc::unbounded::<proto::TerminalClientFrame>();
+    let io = async move {
+        let read = async {
+            let mut decoder = FrameDecoder::new(MAX_SERVER_FRAME_LEN);
+            let result = async {
+                while let Some(chunk) = read_chunk(&reader).await? {
+                    decoder.push(&chunk);
+                    while let Some(frame) = decoder.next_frame::<proto::TerminalServerFrame>()? {
+                        incoming_tx.unbounded_send(Ok(frame)).ok();
+                    }
+                }
+                decoder.finish()
+            }
+            .await
+            .context("reading a process stream");
+            if let Err(error) = result {
+                incoming_tx.unbounded_send(Err(error)).ok();
+            }
+        };
+        let write = async {
+            let mut buffer = Vec::new();
+            let result = async {
+                while let Some(frame) = outgoing_rx.next().await {
+                    buffer.clear();
+                    encode_frame(&frame, &mut buffer)?;
+                    write_chunk(&writer, &buffer).await?;
+                }
+                JsFuture::from(writer.close())
+                    .await
+                    .map_err(|error| anyhow!(js_error_message(&error)))?;
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                log::debug!("writing to a process stream: {error:#}");
+            }
+        };
+        futures::select_biased! {
+            () = read.fuse() => {}
+            () = write.fuse() => {}
+        }
+    };
+    (
+        ProcessStream {
+            incoming: incoming_rx,
+            outgoing: outgoing_tx,
+        },
+        io,
+    )
 }
 
 /// The session close code, when the session closed cleanly with one.
