@@ -3,6 +3,7 @@ mod undo;
 mod utils;
 
 use anyhow::{Context as _, Result};
+use web_time::Instant;
 use client::{ErrorCode, ErrorExt};
 use collections::{BTreeSet, HashMap, hash_map};
 use editor::{
@@ -15,6 +16,7 @@ use editor::{
 use file_icons::FileIcons;
 use fs::TrashId;
 use git::status::GitSummary;
+#[cfg(not(target_family = "wasm"))]
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds,
@@ -39,6 +41,7 @@ use project::{
     project_settings::GoToDiagnosticSeverityFilter,
 };
 use project_panel_settings::ProjectPanelSettings;
+#[cfg(not(target_family = "wasm"))]
 use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -48,14 +51,13 @@ use settings::{
 };
 use smallvec::SmallVec;
 use std::{
-    any::TypeId,
     cell::OnceCell,
     cmp,
     collections::HashSet,
     ops::{Neg, Range},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
@@ -598,6 +600,8 @@ pub fn init(cx: &mut App) {
         // `git_ui` when the project panel is the focused source of selection.
         // Lives here (and not in `git_ui`) so that `git_ui` does not need to
         // depend on `project_panel`, which would create a dependency cycle.
+        // A browser has no git history views yet: `git_ui_core` is native only.
+        #[cfg(not(target_family = "wasm"))]
         workspace.register_action_renderer(|div, workspace, window, cx| {
             let Some(panel) = workspace.panel::<ProjectPanel>(cx) else {
                 return div;
@@ -753,15 +757,7 @@ impl ProjectPanel {
                         }
                     }
                     project::Event::ActiveEntryChanged(None) => {
-                        let is_active_item_file_diff_view = this
-                            .workspace
-                            .upgrade()
-                            .and_then(|ws| ws.read(cx).active_item(cx))
-                            .map(|item| {
-                                item.act_as_type(TypeId::of::<FileDiffView>(), cx).is_some()
-                            })
-                            .unwrap_or(false);
-                        if !is_active_item_file_diff_view {
+                        if !this.active_item_is_file_diff_view(cx) {
                             this.marked_entries.clear();
                         }
                     }
@@ -4177,6 +4173,37 @@ impl ProjectPanel {
         Some((previous_to_last, last_path))
     }
 
+    /// Whether the active item compares two files, which the marked entries make.
+    fn active_item_is_file_diff_view(&self, cx: &App) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return self
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).active_item(cx))
+            .map(|item| {
+                item.act_as_type(std::any::TypeId::of::<FileDiffView>(), cx)
+                    .is_some()
+            })
+            .unwrap_or(false);
+        // A browser has no file diff view yet: `git_ui_core` is native only.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = cx;
+            false
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn compare_marked_files(
+        &mut self,
+        _: &CompareMarkedFiles,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        log::warn!("comparing files is not available in a browser yet");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn compare_marked_files(
         &mut self,
         _: &CompareMarkedFiles,
@@ -7329,13 +7356,7 @@ impl ProjectPanel {
             cx.notify();
             return Ok(());
         }
-        let is_active_item_file_diff_view = self
-            .workspace
-            .upgrade()
-            .and_then(|ws| ws.read(cx).active_item(cx))
-            .map(|item| item.act_as_type(TypeId::of::<FileDiffView>(), cx).is_some())
-            .unwrap_or(false);
-        if is_active_item_file_diff_view {
+        if self.active_item_is_file_diff_view(cx) {
             return Ok(());
         }
 
@@ -8450,7 +8471,12 @@ pub fn par_sort_worktree_entries(
     mode: settings::ProjectPanelSortMode,
     order: settings::ProjectPanelSortOrder,
 ) {
+    #[cfg(not(target_family = "wasm"))]
     entries.par_sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
+    // rayon's pool waits on std's primitives, which a browser's main thread may not, and the
+    // entries of a panel are the expanded ones: a plain sort.
+    #[cfg(target_family = "wasm")]
+    entries.sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
 }
 
 fn git_status_indicator(git_status: GitSummary) -> Option<(&'static str, Color)> {

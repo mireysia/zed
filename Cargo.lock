@@ -14821,6 +14821,7 @@ dependencies = [
  "theme_settings",
  "ui",
  "util",
+ "web-time",
  "workspace",
  "worktree",
  "zed_actions",
