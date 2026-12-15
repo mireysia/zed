@@ -502,6 +502,62 @@ wasm.
 By hand: Firefox and Safari, a Markdown file with long lines (its soft wrap must not flicker
 when it opens), and an input method (Japanese, Chinese) in the editor.
 
+### E18 — Zed's workspace and the terminal in the web client
+
+Once the session has the server's worktree, the web client opens Zed's workspace on the remote
+project, as desktop opens one: panes with closable tabs, docks, the status bar (the connection on
+the left, `Restricted Mode` on the right until the workspace is trusted), Zed's project panel
+(right dock, Zed's default) and file finder (Cmd-P, Ctrl-P on Linux), Zed's dialogs drawn in the
+window (closing a tab with unsaved changes asks first), `workspace::Save` (Cmd-S), and vim with
+its setting (`vim_mode`). The browser has no database: Zed's state reads as a new profile's on
+every load, and its key-value store lives in memory for the page.
+
+Zed's terminal panel (Ctrl-`) opens terminals in the server's process server, over a process
+stream of the WebTransport session. In a browser, a program copies into the clipboard (OSC 52)
+only from a terminal that a person opened and that has the focus (64 KiB at most, without the
+final line break), only `http` and `https` links open (`file://` ones are refused), and a link
+whose shown text isn't its target (OSC 8) asks first; a toast tells the user each decision.
+
+The page reflects, a little after they change (50 ms):
+
+- E17's `#editor*` lists, for the workspace's active editor, and `#worktree-trust`, whose
+  `data-asking` says whether the workspace's trust dialog is open (Enter trusts);
+- `#workspace-panes`: one `li` per tab (`data-pane`, `data-title`, `data-path`, `data-active`,
+  `data-dirty`), with `data-panes`, `data-active-pane` and `data-prompt` (a question is open);
+- `#project-panel-rows`: the rows that Zed's panel drew (`data-path`, `data-dir`,
+  `data-expanded`, `data-top`), with `data-left`, `data-row-height` and `data-viewport-width`;
+- `#file-search-results`: the file finder's matches (`data-path`), with `data-open`,
+  `data-query` and `data-count`;
+- `#terminal`: the lines that the active terminal shows (`data-row`, `data-text`: its screen,
+  never its history), with `data-title`, `data-cursor`, `data-columns`, `data-lines`, where its
+  cells are (`data-left`, `data-top`, `data-cell-width`, `data-line-height`), and
+  `data-notice`, what a policy last decided (`ClipboardCopied(5)`,
+  `ClipboardRefused(NotFocused)`, `LinkRefused("file:///etc/passwd")`).
+
+Performance marks: `zed:workspace-ready` once the workspace shows its project panel;
+`zed:terminal-output` and `zed:terminal-drawn` for the first output after a key typed in the
+terminal (its echo); `zed:terminal-watch` once the terminal shows the text that the page set in
+`data-zed-terminal-watch` on its root element. The module exports `benchmarkTerminalParse(kind,
+megabytes)`, the emulator's parse time on the calling thread.
+
+`./dev.sh e2e` runs five more tests. `e2e/tests/workspace.spec.js`: the workspace starts, two
+files in two tabs, Ctrl-S saves the modified one on the server, after which it closes without
+asking; closing a modified tab asks first; and answering that question with Escape, which fails
+as expected while Zed's dialogs don't get the keyboard in the web client (a click answers them):
+the test then reports that it passes, and its `test.fail()` goes. `e2e/tests/terminal.spec.js`:
+`echo`, `cargo build` in the demo project, Ctrl-C under `yes` followed by the next command
+within a second; OSC 52 copied from the focused terminal and refused from another focus, an
+OSC 8 link to `file://` refused. The E16 and E17 tests open files with Zed's panel and finder,
+and trust with the workspace's dialog. A click in Zed's project panel opens a file and leaves
+the focus in the panel: the tests click in the editor before typing. The `tests` service also checks that `terminal`, `terminal_view`, `project_panel`,
+`file_finder` and `vim` compile for wasm.
+
+The module is 8.59 MB with brotli (`ZED_WEB_SIZE_CHECK=report`, as since E17).
+
+By hand: Firefox and Safari (open, edit with completion, save, a terminal with `cargo build`,
+`printf '\e]52;c;aGVsbG8K\a'` from a focused terminal, then Cmd-click an OSC 8 link), and an
+input method in a terminal.
+
 ### P0 — Performance bench and native baseline
 
 What Zed desktop is worth today in a remote workspace the size of buck2, per network profile: the
