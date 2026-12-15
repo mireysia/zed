@@ -18884,6 +18884,7 @@ dependencies = [
  "theme_settings",
  "ui",
  "util",
+ "web-time",
  "workspace",
  "zed_actions",
 ]
@@ -23796,6 +23797,8 @@ dependencies = [
  "serde_json",
  "session",
  "settings",
+ "terminal",
+ "terminal_view",
  "theme",
  "theme_settings",
  "tree-sitter",

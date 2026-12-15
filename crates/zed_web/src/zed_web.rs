@@ -168,6 +168,7 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     editor::init(cx);
     project_panel::init(cx);
     file_finder::init(cx);
+    terminal_view::init(cx);
     // A browser has no dialog of its own (GPUI web's prompts return none): Zed's, in the window.
     ui_prompt::init(cx);
     gallery::init(cx);
@@ -352,6 +353,7 @@ mod tests {
             editor::EditorSettings::get_global(cx);
             workspace::WorkspaceSettings::get_global(cx);
             project_panel::project_panel_settings::ProjectPanelSettings::get_global(cx);
+            terminal::terminal_settings::TerminalSettings::get_global(cx);
             open_path_prompt::file_finder_settings::FileFinderSettings::get_global(cx);
         });
     }

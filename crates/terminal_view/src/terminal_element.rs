@@ -12,7 +12,6 @@ use gpui::{
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
 use settings::Settings;
-use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
     Range, Terminal, TerminalBounds,
@@ -24,6 +23,7 @@ use theme_settings::ThemeSettings;
 use ui::Tooltip;
 use ui::utils::ensure_minimum_contrast;
 use util::ResultExt;
+use web_time::Instant;
 use workspace::Workspace;
 
 use std::fmt::Debug;

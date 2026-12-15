@@ -1,6 +1,7 @@
 //! Zed's workspace in the browser, on the remote project, as desktop opens one: a multi-workspace
-//! window whose workspace has its panes and tabs, its docks with the project panel, the file
-//! finder, and the status bar, where the connection and the restricted mode show.
+//! window whose workspace has its panes and tabs, its docks with the project panel and the
+//! terminal panel, the file finder, and the status bar, where the connection and the restricted
+//! mode show. The terminals run on the server, in its process server.
 //!
 //! It replaces the window that showed the connection's progress, once the project has the
 //! server's worktree. The page's timeline gets `zed:workspace-ready` once the workspace shows
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use gpui::{Entity, Global};
 use project::{Project, Worktree};
 use project_panel::ProjectPanel;
+use terminal_view::terminal_panel::TerminalPanel;
 use ui::prelude::*;
 use workspace::{AppState, MultiWorkspace, Workspace};
 
@@ -66,13 +68,16 @@ fn set_up(
         });
     });
 
-    let load_panel = ProjectPanel::load(workspace.downgrade(), window.to_async(cx));
+    let load_project_panel = ProjectPanel::load(workspace.downgrade(), window.to_async(cx));
+    let load_terminal_panel = TerminalPanel::load(workspace.downgrade(), window.to_async(cx));
     let workspace = workspace.downgrade();
     window
         .spawn(cx, async move |cx| {
-            let panel = load_panel.await?;
+            let project_panel = load_project_panel.await?;
+            let terminal_panel = load_terminal_panel.await?;
             workspace.update_in(cx, |workspace, window, cx| {
-                workspace.add_panel(panel, window, cx);
+                workspace.add_panel(project_panel, window, cx);
+                workspace.add_panel(terminal_panel, window, cx);
                 workspace.open_panel::<ProjectPanel>(window, cx);
             })?;
             page::mark("zed:workspace-ready");
