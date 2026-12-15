@@ -1012,7 +1012,24 @@ impl WorktreeStore {
         let next_worktree_id = self.next_worktree_id();
 
         cx.spawn(async move |this, cx| {
-            let worktree_id = next_worktree_id.await?;
+            let mut worktree_id = next_worktree_id.await?;
+            // A project server that serves successive clients keeps the worktrees whose ids a
+            // previous client allocated, while each client counts from its own start: it asks
+            // again until the id is free, as for the worktrees that clients add.
+            let mut attempts = this.read_with(cx, |this, _| this.worktrees().count())?;
+            while this.read_with(cx, |this, cx| {
+                this.worktree_for_id(worktree_id, cx).is_some()
+            })? {
+                if attempts == 0 {
+                    return Err(Arc::new(anyhow!(
+                        "every worktree id that the client allocated is taken"
+                    )));
+                }
+                attempts -= 1;
+                worktree_id = this
+                    .read_with(cx, |this, _| this.next_worktree_id())?
+                    .await?;
+            }
             // Before the worktree starts scanning, so that neither a trust check nor a scan
             // event happens before the worktree joins the store with the corrected grants.
             let resolve_trusted_path_casing = this.update(cx, |_, cx| {
