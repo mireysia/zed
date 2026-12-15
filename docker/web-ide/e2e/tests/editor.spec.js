@@ -9,7 +9,7 @@
 // tests read. Chromium runs on Linux here: the keys are those of Zed's Linux keymap.
 const { test, expect } = require("@playwright/test");
 const { readFileSync, writeFileSync } = require("node:fs");
-const { canvasGeometry, clickRow, panelRows, report, submitToken } = require("./helpers");
+const { answerTrust, canvasGeometry, clickRow, panelRows, report, submitToken } = require("./helpers");
 
 // The workspace's volume, which this container shares with ws-demo, as compose.yml mounts it.
 const file = "/workspace/repo/src/main.rs";
@@ -49,6 +49,8 @@ async function openMainRs(page) {
     const status = await submitToken(page);
     await expect(status).toHaveAttribute("data-connection", "connected", { timeout: 90_000 });
     await expect.poll(async () => (await panelRows(page))?.rows.length ?? 0).toBeGreaterThan(2);
+    // Restricted for now: the completion test trusts the project from the status bar.
+    await answerTrust(page, false);
     await clickRow(page, "src");
     await expect
         .poll(async () => (await panelRows(page))?.rows.some((row) => row.path === "src/main.rs"))

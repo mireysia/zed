@@ -57,4 +57,29 @@ async function clickRow(page, path) {
     );
 }
 
-module.exports = { canvasGeometry, clickRow, panelRows, report, submitToken };
+/**
+ * Answers the question that the workspace asks once it opens a restricted project, as desktop
+ * does: `trust` trusts the project (its confirm key), otherwise it stays restricted (the key of
+ * `workspace::ToggleWorktreeSecurity` in the Linux keymap). The question takes the keys until it
+ * is answered. A project server keeps the trust for its life: once a page trusted the project,
+ * the next ones aren't asked.
+ */
+async function answerTrust(page, trust) {
+    const trustState = () =>
+        page.evaluate(() => ({ .../** @type {HTMLElement} */ (document.getElementById("worktree-trust"))?.dataset }));
+    await expect
+        .poll(
+            async () => {
+                const state = await trustState();
+                return state.asking === "true" || state.state === "trusted";
+            },
+            { timeout: 30_000, message: "the workspace asks whether to trust the project, or trusts it" },
+        )
+        .toBe(true);
+    if ((await trustState()).asking === "true") {
+        await page.keyboard.press(trust ? "Enter" : "Control+Alt+Shift+S");
+        await expect.poll(async () => (await trustState()).asking).toBe("false");
+    }
+}
+
+module.exports = { answerTrust, canvasGeometry, clickRow, panelRows, report, submitToken };

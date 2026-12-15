@@ -8,7 +8,7 @@
 // what a policy last decided), and marks `zed:terminal-watch` once it shows the text set in
 // `data-zed-terminal-watch`. Chromium runs on Linux here: the keys are those of Zed's Linux keymap.
 const { test, expect } = require("@playwright/test");
-const { canvasGeometry, panelRows, report, submitToken } = require("./helpers");
+const { answerTrust, canvasGeometry, panelRows, report, submitToken } = require("./helpers");
 
 async function terminal(page) {
     return page.evaluate(() => {
@@ -43,6 +43,7 @@ async function openTerminal(page) {
     const status = await submitToken(page);
     await expect(status).toHaveAttribute("data-connection", "connected", { timeout: 90_000 });
     await expect.poll(async () => (await panelRows(page))?.rows.length ?? 0).toBeGreaterThan(2);
+    await answerTrust(page, false);
     await page.keyboard.press("Control+Backquote");
     await expect.poll(async () => (await terminal(page))?.open, { timeout: 30_000 }).toBe("true");
     // The shell is ready once it echoes.

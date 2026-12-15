@@ -6,7 +6,7 @@
 // of Zed's Linux keymap.
 const { test, expect } = require("@playwright/test");
 const { readFileSync, rmSync, writeFileSync } = require("node:fs");
-const { panelRows, report, submitToken } = require("./helpers");
+const { answerTrust, panelRows, report, submitToken } = require("./helpers");
 
 // The workspace's volume, which this container shares with ws-demo, as compose.yml mounts it.
 const cargoToml = "/workspace/repo/Cargo.toml";
@@ -77,6 +77,7 @@ async function startWorkspace(page) {
         .poll(() => page.evaluate(() => performance.getEntriesByName("zed:workspace-ready").length))
         .toBe(1);
     await expect.poll(async () => (await panelRows(page))?.rows.length ?? 0).toBeGreaterThan(2);
+    await answerTrust(page, false);
     return status;
 }
 

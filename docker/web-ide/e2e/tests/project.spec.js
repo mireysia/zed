@@ -6,7 +6,7 @@
 // the reflection says a row is.
 const { test, expect } = require("@playwright/test");
 const { existsSync, rmSync, writeFileSync, statSync } = require("node:fs");
-const { clickRow, panelRows, report, submitToken } = require("./helpers");
+const { answerTrust, clickRow, panelRows, report, submitToken } = require("./helpers");
 
 // The workspace's volume, which this container shares with ws-demo, as compose.yml mounts it.
 const workspace = "/workspace/repo";
@@ -32,6 +32,7 @@ test.afterEach(() => {
 test("shows the tree of the workspace and follows its changes", async ({ page }) => {
     const status = await submitToken(page);
     await expect(status).toHaveAttribute("data-connection", "connected", { timeout: 90_000 });
+    await answerTrust(page, false);
 
     // The root unfolded, then its directories before its files.
     await expect.poll(async () => (await panelRows(page))?.rows.length ?? 0).toBeGreaterThan(2);
@@ -64,6 +65,7 @@ test("shows the tree of the workspace and follows its changes", async ({ page })
 test("finds src/main.rs first when typing main", async ({ page }) => {
     const status = await submitToken(page);
     await expect(status).toHaveAttribute("data-connection", "connected", { timeout: 90_000 });
+    await answerTrust(page, false);
     await expect.poll(async () => (await panelRows(page))?.rows.length ?? 0).toBeGreaterThan(2);
     // Zed's file finder, with the key of the Linux keymap.
     await page.keyboard.press("Control+p");
