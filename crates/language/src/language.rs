@@ -115,12 +115,12 @@ pub use diagnostic::{
     Diagnostic, DiagnosticMessage, DiagnosticSourceKind, RelatedInformation, RelatedLocation,
 };
 pub use diagnostic_set::{DiagnosticEntry, DiagnosticEntryRef, DiagnosticGroup};
+#[cfg(target_family = "wasm")]
+pub use language_registry::BundledGrammarLoader;
 pub use language_registry::{
     BinaryStatus, LanguageNotFound, LanguageQueries, LanguageRegistry, QueryFile,
     QueryFileContents, QueryFiles,
 };
-#[cfg(target_family = "wasm")]
-pub use language_registry::BundledGrammarLoader;
 pub use lsp::{LanguageServerId, LanguageServerName};
 pub use outline::*;
 pub use syntax_map::{
@@ -171,24 +171,36 @@ pub type TreeSitterGrammar = tree_sitter::Language;
 #[cfg(target_family = "wasm")]
 pub type TreeSitterGrammar = language_core::ParseableLanguage;
 
+fn new_parser() -> Parser {
+    // Natively, the grammars of extensions run in wasmtime. The browser has no wasmtime.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut parser = Parser::new();
+        parser
+            .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
+            .unwrap();
+        parser
+    }
+    #[cfg(target_family = "wasm")]
+    Parser::new()
+}
+
+/// A parser of the pool, for a parse that outlives one call (see
+/// `SyntaxSnapshot::reparse_in_slices`): its owner gives it back with [`return_pooled_parser`].
+pub(crate) fn take_pooled_parser() -> Parser {
+    take_parser().unwrap_or_else(new_parser)
+}
+
+pub(crate) fn return_pooled_parser(parser: Parser) {
+    return_parser(parser);
+}
+
 #[ztracing::instrument(skip_all)]
 pub fn with_parser<F, R>(func: F) -> R
 where
     F: FnOnce(&mut Parser) -> R,
 {
-    let mut parser = take_parser().unwrap_or_else(|| {
-        // Natively, the grammars of extensions run in wasmtime. The browser has no wasmtime.
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let mut parser = Parser::new();
-            parser
-                .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
-                .unwrap();
-            parser
-        }
-        #[cfg(target_family = "wasm")]
-        Parser::new()
-    });
+    let mut parser = take_pooled_parser();
     // Tree-sitter auto-resets the parser at the end of a successful parse,
     // but the cancellation paths (progress callback returning `Break`,
     // cancelled balancing) leave outstanding state on the parser. The next

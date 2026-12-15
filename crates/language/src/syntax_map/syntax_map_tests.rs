@@ -485,6 +485,68 @@ fn test_dynamic_language_injection(cx: &mut App) {
 }
 
 #[gpui::test]
+fn test_reparse_in_slices(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let markdown = markdown_lang();
+    registry.add(markdown.clone());
+    registry.add(Arc::new(markdown_inline_lang()));
+    registry.add(rust_lang());
+
+    // Markdown with inline content and Rust code blocks: layers of three languages.
+    let text = (0..200)
+        .map(|section| {
+            format!(
+                "# Section {section}\n\nSome *text* with `code`.\n\n```rs\nfn f{section}(x: u32) -> u32 {{\n    x + {section}\n}}\n```\n\n"
+            )
+        })
+        .collect::<String>();
+    let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), text);
+
+    let mut whole = SyntaxMap::new(&buffer);
+    whole.set_language_registry(registry.clone());
+    whole.reparse(markdown.clone(), &buffer);
+
+    let mut sliced = SyntaxMap::new(&buffer).snapshot();
+    let slices = futures::executor::block_on(sliced.reparse_in_slices(
+        &buffer.snapshot(),
+        None,
+        Some(registry.clone()),
+        markdown.clone(),
+        Duration::from_micros(20),
+    ));
+    // A slice that started its parse over would never finish in so little time.
+    assert!(slices > 10, "the parse took {slices} slices");
+    assert_same_layers(&whole.snapshot(), &sliced, &buffer);
+
+    // After an edit, the slices resume from the previous trees.
+    let edit_range = range_for_text(&buffer, "Section 100");
+    buffer.edit([(edit_range, "Edited section")]);
+    whole.interpolate(&buffer);
+    whole.reparse(markdown.clone(), &buffer);
+    sliced.interpolate(&buffer);
+    futures::executor::block_on(sliced.reparse_in_slices(
+        &buffer.snapshot(),
+        None,
+        Some(registry),
+        markdown,
+        Duration::from_micros(20),
+    ));
+    assert_same_layers(&whole.snapshot(), &sliced, &buffer);
+
+    fn assert_same_layers(expected: &SyntaxSnapshot, actual: &SyntaxSnapshot, buffer: &Buffer) {
+        let layers = |snapshot: &SyntaxSnapshot| {
+            snapshot
+                .layers_for_range(0..buffer.len(), buffer, true)
+                .map(|layer| (layer.language.name(), layer.offset, layer.node().to_sexp()))
+                .collect::<Vec<_>>()
+        };
+        let expected = layers(expected);
+        assert!(expected.len() > 200, "{} layers", expected.len());
+        assert_eq!(layers(actual), expected);
+    }
+}
+
+#[gpui::test]
 fn test_rust_json_macro_empty_string_highlighting(cx: &mut App) {
     let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
     let language = rust_lang();

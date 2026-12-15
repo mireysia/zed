@@ -61,7 +61,6 @@ use std::{
     vec,
 };
 // `std::time::Instant::now` panics in a browser: `web_time`'s is std's natively.
-use web_time::Instant;
 use sum_tree::TreeMap;
 use text::operation_queue::OperationQueue;
 use text::*;
@@ -75,6 +74,7 @@ use theme::{ActiveTheme as _, SyntaxTheme};
 #[cfg(any(test, feature = "test-support"))]
 use util::RandomCharIter;
 use util::{RangeExt, debug_panic, maybe, paths::PathStyle, rel_path::RelPath};
+use web_time::Instant;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use {tree_sitter_python, tree_sitter_rust, tree_sitter_typescript};
@@ -1914,7 +1914,21 @@ impl Buffer {
             let language = language.clone();
             let language_registry = language_registry.clone();
             async move {
-                syntax_snapshot.reparse(&text, file.as_deref(), language_registry, language);
+                // A single-threaded browser client runs background tasks on its main thread,
+                // which also draws the page: there, a long parse goes in slices.
+                if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+                    syntax_snapshot
+                        .reparse_in_slices(
+                            &text,
+                            file.as_deref(),
+                            language_registry,
+                            language,
+                            MAIN_THREAD_PARSE_SLICE,
+                        )
+                        .await;
+                } else {
+                    syntax_snapshot.reparse(&text, file.as_deref(), language_registry, language);
+                }
                 syntax_snapshot
             }
         });
@@ -6251,6 +6265,10 @@ pub(crate) fn trailing_whitespace_ranges(
     ranges
 }
 
+/// The longest slice of a parse in the background when background tasks share the main thread
+/// with the page: under a frame, which leaves the browser room to draw.
+const MAIN_THREAD_PARSE_SLICE: Duration = Duration::from_millis(4);
+
 /// Waits for `task` on the main thread, up to `budget`. A browser's main thread can't block:
 /// there, the task always comes back unfinished, to be awaited.
 fn block_with_timeout<T: 'static>(
@@ -6312,4 +6330,3 @@ mod tests {
         }
     }
 }
-

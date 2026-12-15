@@ -3,27 +3,32 @@ mod syntax_map_tests;
 
 use crate::{
     CaptureId, File, Grammar, InjectionConfig, Language, LanguageId, LanguageRegistry,
-    QUERY_CURSORS, with_parser,
+    QUERY_CURSORS, return_pooled_parser, take_pooled_parser, with_parser,
 };
 use collections::HashMap;
 use futures::FutureExt;
 use gpui::SharedString;
+use language_core::GrammarId;
 use language_core::highlight_map::HighlightCaptureRef;
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     cmp::{self, Ordering, Reverse},
     collections::BinaryHeap,
     fmt, iter,
     ops::{ControlFlow, Deref, DerefMut, Range},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{self, AtomicUsize},
+    },
     time::Duration,
 };
 use streaming_iterator::StreamingIterator;
 use sum_tree::{Bias, Dimensions, SeekTarget, SumTree};
 use text::{Anchor, BufferId, BufferSnapshot, OffsetRangeExt, Point, Rope, ToOffset, ToPoint};
 use tree_sitter::{
-    Node, Query, QueryCapture, QueryCaptures, QueryCursor, QueryMatch, QueryMatches,
+    Node, Parser, Query, QueryCapture, QueryCaptures, QueryCursor, QueryMatch, QueryMatches,
     QueryPredicateArg,
 };
 use web_time::Instant;
@@ -563,6 +568,44 @@ impl SyntaxSnapshot {
         budget: Duration,
     ) -> Result<(), ParseTimeout> {
         self.reparse_(text, file, registry, root_language, Some(budget))
+    }
+
+    /// Reparses like [`Self::reparse`], but in slices of at most `slice` each, yielding between
+    /// them, so that a long parse leaves room for other work on the same thread: a browser's
+    /// main thread, which also runs the background tasks of a single-threaded client and draws
+    /// the page. Each slice resumes the layer that the previous one interrupted where it
+    /// stopped, and reuses the layers it finished. Returns how many slices it took.
+    pub async fn reparse_in_slices(
+        &mut self,
+        text: &BufferSnapshot,
+        file: Option<&dyn File>,
+        registry: Option<Arc<LanguageRegistry>>,
+        root_language: Arc<Language>,
+        slice: Duration,
+    ) -> usize {
+        // The state between slices stays with the thread rather than in the future: in a
+        // browser, a parser is only valid on the thread whose grammar it has, and isn't `Send`.
+        let sliced = SlicedParseId::new();
+        let mut slices = 1;
+        loop {
+            CURRENT_SLICED_PARSE.set(Some(sliced.0));
+            let result = self.reparse_(
+                text,
+                file,
+                registry.clone(),
+                root_language.clone(),
+                Some(slice),
+            );
+            CURRENT_SLICED_PARSE.set(None);
+            match result {
+                Ok(()) => break,
+                Err(ParseTimeout) => {
+                    futures_lite::future::yield_now().await;
+                    slices += 1;
+                }
+            }
+        }
+        slices
     }
 
     #[ztracing::instrument(skip_all, fields(lang = root_language.config.name.0.as_str()))]
@@ -1607,6 +1650,68 @@ impl std::fmt::Display for ParseTimeout {
     }
 }
 
+thread_local! {
+    /// The parses that [`SyntaxSnapshot::reparse_in_slices`] spreads over several calls of
+    /// [`SyntaxSnapshot::reparse_`] on this thread.
+    static SLICED_PARSES: RefCell<HashMap<usize, SlicedParse>> = RefCell::new(HashMap::default());
+    /// The sliced parse whose slice runs on this thread.
+    static CURRENT_SLICED_PARSE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+static NEXT_SLICED_PARSE: AtomicUsize = AtomicUsize::new(0);
+
+/// A parse in [`SLICED_PARSES`], whose state goes when it does, finished or dropped.
+struct SlicedParseId(usize);
+
+impl SlicedParseId {
+    fn new() -> Self {
+        Self(NEXT_SLICED_PARSE.fetch_add(1, atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for SlicedParseId {
+    fn drop(&mut self) {
+        // Nothing to give back if the thread is going away.
+        _ = SLICED_PARSES.try_with(|parses| {
+            if let Some(parse) = parses.borrow_mut().remove(&self.0) {
+                parse.finish();
+            }
+        });
+    }
+}
+
+/// Runs `f` on the sliced parse whose slice runs on this thread, if any.
+fn with_sliced_parse<R>(f: impl FnOnce(&mut SlicedParse) -> R) -> Option<R> {
+    let id = CURRENT_SLICED_PARSE.get()?;
+    SLICED_PARSES.with_borrow_mut(|parses| Some(f(parses.entry(id).or_default())))
+}
+
+/// What the slices of a parse keep between them: the parser of the layer that ran out of
+/// budget, to resume, and the layers already parsed. A slice goes through the same layers in the
+/// same order as the previous one, since the snapshot only changes once a parse completes: a
+/// layer is known by what it parses, which also gives the same tree.
+#[derive(Default)]
+struct SlicedParse {
+    suspended: Option<(LayerParse, Parser)>,
+    parsed: Vec<(LayerParse, tree_sitter::Tree)>,
+}
+
+#[derive(PartialEq)]
+struct LayerParse {
+    grammar: GrammarId,
+    start_byte: usize,
+    ranges: Vec<tree_sitter::Range>,
+}
+
+impl SlicedParse {
+    fn finish(self) {
+        if let Some((_, mut parser)) = self.suspended {
+            parser.reset();
+            return_pooled_parser(parser);
+        }
+    }
+}
+
 #[ztracing::instrument(skip_all)]
 fn parse_text(
     grammar: &Grammar,
@@ -1616,7 +1721,89 @@ fn parse_text(
     old_tree: Option<&tree_sitter::Tree>,
     parse_budget: &mut Option<Duration>,
 ) -> anyhow::Result<tree_sitter::Tree> {
-    with_parser(|parser| {
+    let layer = LayerParse {
+        grammar: grammar.id(),
+        start_byte,
+        ranges: ranges.to_vec(),
+    };
+    let sliced = with_sliced_parse(|sliced| {
+        if let Some((_, tree)) = sliced.parsed.iter().find(|(parsed, _)| *parsed == layer) {
+            return Ok(tree.clone());
+        }
+        Err(sliced
+            .suspended
+            .take_if(|(suspended, _)| *suspended == layer)
+            .map(|(_, parser)| parser))
+    });
+    let resumed = match sliced {
+        None => {
+            return with_parser(|parser| {
+                parse_layer(
+                    grammar,
+                    text,
+                    start_byte,
+                    ranges,
+                    old_tree,
+                    parse_budget,
+                    parser,
+                    false,
+                )
+            });
+        }
+        Some(Ok(tree)) => return Ok(tree),
+        Some(Err(resumed)) => resumed,
+    };
+
+    // A parser interrupted by its budget keeps its state, and resumes where it stopped when
+    // given the same input again, provided that nothing resets it in between.
+    let resume = resumed.is_some();
+    let mut parser = resumed.unwrap_or_else(|| {
+        let mut parser = take_pooled_parser();
+        parser.reset();
+        parser
+    });
+    let result = parse_layer(
+        grammar,
+        text,
+        start_byte,
+        ranges,
+        old_tree,
+        parse_budget,
+        &mut parser,
+        resume,
+    );
+    let parser = with_sliced_parse(|sliced| match &result {
+        Err(error) if error.is::<ParseTimeout>() => {
+            sliced.suspended = Some((layer, parser));
+            None
+        }
+        Ok(tree) => {
+            sliced.parsed.push((layer, tree.clone()));
+            Some(parser)
+        }
+        Err(_) => Some(parser),
+    })
+    .flatten();
+    if let Some(parser) = parser {
+        return_pooled_parser(parser);
+    }
+    result
+}
+
+/// Parses one layer with `parser`. With `resume`, the parser has an interrupted parse of this
+/// layer and resumes it: it already has the layer's grammar and ranges, and setting its grammar
+/// would reset it.
+fn parse_layer(
+    grammar: &Grammar,
+    text: &Rope,
+    start_byte: usize,
+    ranges: &[tree_sitter::Range],
+    old_tree: Option<&tree_sitter::Tree>,
+    parse_budget: &mut Option<Duration>,
+    parser: &mut Parser,
+    resume: bool,
+) -> anyhow::Result<tree_sitter::Tree> {
+    {
         let mut timed_out = false;
         let now = Instant::now();
         let mut progress_callback = parse_budget.map(|budget| {
@@ -1633,8 +1820,10 @@ fn parse_text(
         });
 
         let mut chunks = text.chunks_in_range(start_byte..text.len());
-        parser.set_included_ranges(ranges)?;
-        parser.set_language(&grammar.parseable_language()?)?;
+        if !resume {
+            parser.set_included_ranges(ranges)?;
+            parser.set_language(&grammar.parseable_language()?)?;
+        }
         parser
             .parse_with_options(
                 &mut move |offset, _| {
@@ -1658,7 +1847,7 @@ fn parse_text(
                 true => anyhow::anyhow!(ParseTimeout),
                 false => anyhow::anyhow!("parsing failed"),
             })
-    })
+    }
 }
 
 #[ztracing::instrument(skip_all)]
