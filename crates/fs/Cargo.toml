@@ -37,11 +37,15 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slotmap.workspace = true
-smol.workspace = true
 telemetry.workspace = true
-tempfile.workspace = true
 text.workspace = true
 util.workspace = true
+
+# The file system of the machine, its watcher and its trash: natively only. The web client has
+# its own in-memory file system (WebFs).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+smol.workspace = true
+tempfile.workspace = true
 notify = "9.0.0-rc.4"
 trash = { git = "https://github.com/zed-industries/trash-rs", rev = "41c6c800d884a89351f3b8856d12894cccee261d" }
 
