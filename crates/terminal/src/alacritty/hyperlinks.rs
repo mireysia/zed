@@ -176,7 +176,9 @@ fn normalize_hyperlink_match(
         // handled correctly.
         // Use Url::to_file_path() to properly handle Windows drive letters
         // (e.g., file:///C:/path -> C:\path)
-        if maybe_url_or_path.starts_with("file://") {
+        // A browser keeps them links, which it doesn't open: they name files of the user's
+        // machine, or of the server outside the project.
+        if maybe_url_or_path.starts_with("file://") && cfg!(not(target_family = "wasm")) {
             if let Ok(url) = Url::parse(&maybe_url_or_path) {
                 if let Ok(path) = url.to_file_path_ext(path_style) {
                     return HyperlinkMatch {

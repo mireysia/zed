@@ -33,10 +33,10 @@ use std::{
 };
 use task::TaskId;
 use terminal::{
-    Clear, Copy, Event, HoveredWord, MaybeNavigationTarget, Modes, MouseInputMode, Paste,
-    PasteText, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp, ScrollToBottom,
-    ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus, Terminal, TerminalBounds,
-    ToggleViMode,
+    Clear, ClipboardRefusal, Copy, Event, HoveredWord, MaybeNavigationTarget, Modes,
+    MouseInputMode, Paste, PasteText, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown,
+    ScrollPageUp, ScrollToBottom, ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus,
+    Terminal, TerminalBounds, TerminalNotice, ToggleViMode,
     remote_process::RemoteProcessStatus,
     terminal_settings::{CursorShape, TerminalSettings},
 };
@@ -51,11 +51,12 @@ use ui::{
 };
 use util::ResultExt;
 use workspace::{
-    CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
+    CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane, Toast,
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
     },
+    notifications::NotificationId,
     register_serializable_item,
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
@@ -1140,6 +1141,92 @@ fn terminal_rerun_override(task: &TaskId) -> zed_actions::Rerun {
     }
 }
 
+/// Tells the user what a browser's policy decided about a program's request.
+fn show_notice(workspace: &WeakEntity<Workspace>, notice: &TerminalNotice, cx: &mut App) {
+    struct TerminalNoticeToast;
+    let message = match notice {
+        TerminalNotice::ClipboardCopied(len) => format!("The terminal copied {len} bytes"),
+        TerminalNotice::ClipboardRefused(ClipboardRefusal::NotInteractive) => {
+            "Only a terminal you opened may copy to the clipboard".to_string()
+        }
+        TerminalNotice::ClipboardRefused(ClipboardRefusal::NotFocused) => {
+            "Only the focused terminal may copy to the clipboard".to_string()
+        }
+        TerminalNotice::ClipboardRefused(ClipboardRefusal::TooLong) => {
+            "The terminal tried to copy more than the clipboard accepts from it".to_string()
+        }
+        TerminalNotice::LinkRefused(url) => {
+            format!("Only http and https links open from a terminal: {url}")
+        }
+    };
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.show_toast(
+                Toast::new(NotificationId::unique::<TerminalNoticeToast>(), message).autohide(),
+                cx,
+            )
+        })
+        .ok();
+}
+
+/// Opens a link of the terminal in a browser: only `http` and `https` ones, since a link of a
+/// program could reach `javascript:` or the user's own files; and once the user agrees when the
+/// text that the terminal shows isn't the link itself (OSC 8), as a mail client would ask.
+#[cfg(target_family = "wasm")]
+fn open_url_in_browser(
+    terminal_view: &TerminalView,
+    terminal: &Entity<Terminal>,
+    url: &str,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<TerminalView>,
+) {
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    if !matches!(scheme.as_deref(), Some("http" | "https")) {
+        let notice = TerminalNotice::LinkRefused(url.to_string());
+        log::info!("terminal link: {notice:?}");
+        show_notice(workspace, &notice, cx);
+        cx.emit(Event::Notice(notice));
+        return;
+    }
+    // The text that the terminal shows for the link (for an OSC 8 one, not the link itself), in
+    // the hovered range that the view keeps: the terminal lets go of it on the click.
+    let content = &terminal.read(cx).last_content;
+    let shown = terminal_view.hover.as_ref().map(|hover| {
+        content
+            .cells
+            .iter()
+            .filter(|cell| hover.hovered_word.word_match.contains(cell.point))
+            .map(|cell| cell.character())
+            .collect::<String>()
+            .trim()
+            .to_string()
+    });
+    if shown.as_deref().is_none_or(|shown| shown == url) {
+        cx.open_url(url);
+        return;
+    }
+    let answer = window.prompt(
+        gpui::PromptLevel::Info,
+        "Open this link?",
+        Some(&format!(
+            "The terminal shows \"{}\", which links to {url}",
+            shown.unwrap_or_default()
+        )),
+        &["Open", "Cancel"],
+        cx,
+    );
+    let url = url.to_string();
+    cx.spawn(async move |_, cx| {
+        if answer.await == Ok(0) {
+            cx.update(|cx| cx.open_url(&url));
+        }
+    })
+    .detach();
+}
+
 fn subscribe_for_terminal_events(
     terminal: &Entity<Terminal>,
     workspace: WeakEntity<Workspace>,
@@ -1159,6 +1246,10 @@ fn subscribe_for_terminal_events(
             }
 
             match event {
+                Event::Notice(notice) => {
+                    show_notice(&workspace, notice, cx);
+                    cx.emit(Event::Notice(notice.clone()));
+                }
                 Event::Wakeup => {
                     cx.notify();
                     window.invalidate_character_coordinates();
@@ -1256,7 +1347,12 @@ fn subscribe_for_terminal_events(
                 }
 
                 Event::Open(maybe_navigation_target) => match maybe_navigation_target {
+                    #[cfg(not(target_family = "wasm"))]
                     MaybeNavigationTarget::Url(url) => cx.open_url(url),
+                    #[cfg(target_family = "wasm")]
+                    MaybeNavigationTarget::Url(url) => {
+                        open_url_in_browser(terminal_view, terminal, url, &workspace, window, cx)
+                    }
                     MaybeNavigationTarget::PathLike(path_like_target) => open_path_like_target(
                         &workspace,
                         terminal_view,

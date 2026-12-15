@@ -669,6 +669,8 @@ pub fn insert_zed_terminal_env(
 ///Upward flowing events, for changing the title and such
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A policy of the browser decided about something that the program asked.
+    Notice(TerminalNotice),
     TitleChanged,
     BreadcrumbsChanged,
     OutputReplaced,
@@ -679,6 +681,28 @@ pub enum Event {
     SelectionsChanged,
     NewNavigationTarget(Option<MaybeNavigationTarget>),
     Open(MaybeNavigationTarget),
+}
+
+/// What a browser's policies decided about a program's request, for the user to be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalNotice {
+    /// The program copied text into the clipboard (OSC 52), whose length this is.
+    ClipboardCopied(usize),
+    /// The program asked to copy text into the clipboard, which the browser's policy refused.
+    ClipboardRefused(ClipboardRefusal),
+    /// A link the browser opens only for the web: not `http` nor `https`.
+    LinkRefused(String),
+}
+
+/// Why a browser refused a program's copy into the clipboard (OSC 52).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardRefusal {
+    /// Only a terminal that a person opened copies, not a task's or an agent's.
+    NotInteractive,
+    /// Only the terminal that has the focus copies.
+    NotFocused,
+    /// More than a browser accepts from a terminal.
+    TooLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1064,6 +1088,7 @@ impl TerminalBuilder {
             vi_mode_enabled: false,
             is_remote_terminal: false,
             last_mouse_move_time: Instant::now(),
+            focused: std::cell::Cell::new(false),
             last_hyperlink_search_position: None,
             mouse_down_hyperlink: None,
             #[cfg(windows)]
@@ -1355,6 +1380,7 @@ impl TerminalBuilder {
                 vi_mode_enabled: false,
                 is_remote_terminal,
                 last_mouse_move_time: Instant::now(),
+                focused: std::cell::Cell::new(false),
                 last_hyperlink_search_position: None,
                 mouse_down_hyperlink: None,
                 #[cfg(windows)]
@@ -1504,6 +1530,7 @@ impl TerminalBuilder {
             vi_mode_enabled: false,
             is_remote_terminal: true,
             last_mouse_move_time: Instant::now(),
+            focused: std::cell::Cell::new(false),
             last_hyperlink_search_position: None,
             mouse_down_hyperlink: None,
             #[cfg(windows)]
@@ -1649,8 +1676,14 @@ enum TerminalType {
     DisplayOnly,
 }
 
+/// The most text that a program may copy into a browser's clipboard (OSC 52).
+#[cfg(target_family = "wasm")]
+const BROWSER_CLIPBOARD_MAX_LEN: usize = 64 * 1024;
+
 pub struct Terminal {
     terminal_type: TerminalType,
+    /// Whether the terminal's view has the focus, where a browser lets a program copy.
+    focused: std::cell::Cell<bool>,
     /// Set for non-PTY terminals (see [`HeadlessTerminal`]); owns the spawned
     /// subprocess and the task pumping its output into the grid.
     subprocess: Option<SubprocessHandle>,
@@ -1861,9 +1894,12 @@ impl Terminal {
                 self.breadcrumb_text = String::new();
                 cx.emit(Event::BreadcrumbsChanged);
             }
+            #[cfg(not(target_family = "wasm"))]
             TerminalBackendEvent::ClipboardStore(data) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(data))
             }
+            #[cfg(target_family = "wasm")]
+            TerminalBackendEvent::ClipboardStore(data) => self.store_clipboard_in_browser(data, cx),
             TerminalBackendEvent::ClipboardLoad(format) => {
                 self.write_to_pty(
                     match &cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -2123,7 +2159,11 @@ impl Terminal {
         let working_directory = self.cwd_at_line(match_line, history_size);
 
         let target = if is_url {
-            if let Some(path) = maybe_url_or_path.strip_prefix("file://") {
+            // A browser opens no file link, see `normalize_hyperlink_match`.
+            let file_path = maybe_url_or_path
+                .strip_prefix("file://")
+                .filter(|_| cfg!(not(target_family = "wasm")));
+            if let Some(path) = file_path {
                 let decoded_path = urlencoding::decode(path)
                     .map(|decoded| decoded.into_owned())
                     .unwrap_or(path.to_owned());
@@ -2784,13 +2824,39 @@ impl Terminal {
         content_text(&term)
     }
 
+    /// A program's copy into the clipboard (OSC 52), in a browser, where the clipboard is the
+    /// user's whole session's: only for a terminal that a person opened and that has the focus,
+    /// up to `BROWSER_CLIPBOARD_MAX_LEN`, without the final line break that a shell's `printf`
+    /// or `echo` adds. The view tells the user either way.
+    #[cfg(target_family = "wasm")]
+    fn store_clipboard_in_browser(&mut self, data: String, cx: &mut Context<Self>) {
+        let notice = if self.task.is_some() {
+            TerminalNotice::ClipboardRefused(ClipboardRefusal::NotInteractive)
+        } else if !self.focused.get() {
+            TerminalNotice::ClipboardRefused(ClipboardRefusal::NotFocused)
+        } else if data.len() > BROWSER_CLIPBOARD_MAX_LEN {
+            TerminalNotice::ClipboardRefused(ClipboardRefusal::TooLong)
+        } else {
+            let text = data
+                .strip_suffix('\n')
+                .map(|text| text.strip_suffix('\r').unwrap_or(text))
+                .unwrap_or(&data);
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            TerminalNotice::ClipboardCopied(text.len())
+        };
+        log::info!("terminal clipboard request: {notice:?}");
+        cx.emit(Event::Notice(notice));
+    }
+
     pub fn focus_in(&self) {
+        self.focused.set(true);
         if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[I".as_bytes());
         }
     }
 
     pub fn focus_out(&mut self) {
+        self.focused.set(false);
         if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[O".as_bytes());
         }
