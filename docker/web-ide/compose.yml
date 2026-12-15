@@ -94,6 +94,9 @@ services:
     # The page asks for the token, as a user would type it.
     secrets:
       - zed-token
+    # The workspace that ws-demo serves: the project's tests change it and watch the page follow.
+    volumes:
+      - ws-demo-code:/workspace
     depends_on:
       ws-demo:
         condition: service_healthy
@@ -101,8 +104,8 @@ services:
   # Integration tests of the server, on Linux, and the check that the web client and the crates
   # it connects with still compile for wasm: `docker compose run --rm tests`. `remote` is checked
   # on its own too: features unify across the packages of one command, which could hide what it
-  # needs. The crates of the project only compile for wasm with the web builds' patch of lsp-types:
-  # `script/cargo-web` applies it.
+  # needs. The web client and the crates of the project only compile for wasm with the web builds'
+  # patch of lsp-types: `script/cargo-web` applies it.
   tests:
     build:
       context: ../..
@@ -127,7 +130,7 @@ services:
         && cargo test --package remote_codec
         && cargo test --package terminal --features mirror --lib -- mirror snapshot
         remote_process
-        && cargo check --target wasm32-unknown-unknown --package zed_web
+        && script/cargo-web check --package zed_web
         && cargo check --target wasm32-unknown-unknown --package remote --package remote_codec
         && script/cargo-web check --package project --package worktree --package fs
         --package fuzzy_nucleo

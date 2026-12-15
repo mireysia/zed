@@ -143,10 +143,11 @@ tickets, probe, resumption, take-over, oversized message, stream types),
 `crates/remote_server/tests/process_server.rs` (terminals, see E8 and E9), and the unit tests of
 the `web_server`, `process_server`, `web_transport` and `process_stream` modules, of the stream
 framing (`remote_codec`), of the terminal mirror and of the remote terminal of Zed. It ends with
-`cargo check --target wasm32-unknown-unknown`, for `zed_web`, then for `remote` and
-`remote_codec` on their own, then `script/cargo-web check` for `project`, `worktree`, `fs` and
-`fuzzy_nucleo` (E16), which only compile for wasm with the web builds' patch of `lsp-types`: what
-the web client compiles for wasm must not regress.
+a wasm check of `zed_web`, then of `remote` and `remote_codec` on their own
+(`cargo check --target wasm32-unknown-unknown`), then of `project`, `worktree`, `fs` and
+`fuzzy_nucleo` (E16). `zed_web` and the project's crates go through `script/cargo-web`: they
+only compile for wasm with the web builds' patch of `lsp-types`. What the web client compiles for
+wasm must not regress.
 
 ### E7 — Resumption and take-over
 
@@ -407,6 +408,46 @@ same server.
   and `data-entries` the number `wt-client` counted;
 - take-over: a second page takes the server over; the first one stops with the take-over reason,
   and the second one is still connected 5 s later.
+
+### E16 — The project in the web client
+
+The web client opens the workspace as a remote `Project`, as Zed desktop does, and shows it: a
+project panel on the left (directories first, a click folds or unfolds one) and a file search at
+the top, matched as the file finder matches (`fuzzy_nucleo`, at most 100 results, each keystroke
+cancelling the search before). `?view=gallery` shows E13's component gallery instead.
+
+The canvas draws them; the page reflects what they draw, for tests, in hidden lists:
+
+- `#project-panel-rows`: the rows the panel draws (`data-path`, `data-dir`, `data-expanded`,
+  `data-depth`, `data-top`), with the list's `data-left`, `data-width`, `data-row-height`, and
+  `data-viewport-width`, GPUI's width of the window: positions are in GPUI's logical pixels,
+  which the tests scale by the canvas's width in the page over this width;
+- `#file-search-field`: where the field is (`data-left`, `data-top`, `data-width`,
+  `data-height`, `data-viewport-width`);
+- `#file-search-results`: the query (`data-query`), its number of results (`data-count`), and each
+  result (`data-path`, `data-positions`).
+
+Performance marks: `zed:worktree` (the worktree added), `zed:tree-complete` (its first scan
+replicated, which `connected` now waits for), and, for each keystroke in the search,
+`zed:finder-query` then `zed:finder-results` once the results are drawn.
+
+By hand:
+
+- `docker compose exec ws-demo touch /workspace/repo/new.rs`: the panel shows `new.rs`, and
+  `data-entries` counts one more entry; `rm` takes both back;
+- type `main` in the search: `src/main.rs` comes first;
+- Firefox and Safari.
+
+`./dev.sh e2e` runs two more tests, in `e2e/tests/project.spec.js`. The `e2e` service mounts the
+workspace's volume (`ws-demo-code`), as `ws-demo` does:
+
+- tree: the root is unfolded, directories come before files, a click on `src` shows
+  `src/main.rs`; `/workspace/repo/nouveau.rs`, created by the test, appears in the panel and in
+  `data-entries`, then goes once deleted;
+- search: a click on the field, then `main` typed key by key: `src/main.rs` is the first result.
+
+The `tests` service checks that `project`, `worktree`, `fs` and `fuzzy_nucleo` still compile for
+wasm, with `script/cargo-web` (the web builds' patch of `lsp-types`).
 
 ### P0 — Performance bench and native baseline
 
