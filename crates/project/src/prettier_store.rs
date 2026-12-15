@@ -23,7 +23,7 @@ use managed_resources::{ManagedResourceStore, ResourceAccessError};
 use paths::default_prettier_dir;
 use prettier::Prettier;
 use settings::Settings;
-use smol::stream::StreamExt;
+use futures_lite::stream::StreamExt;
 use util::{ResultExt, TryFutureExt, rel_path::RelPath};
 
 use crate::{

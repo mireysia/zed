@@ -1,12 +1,18 @@
-use anyhow::{Context as _, bail};
 use futures::{FutureExt, StreamExt as _, channel::mpsc, future::Shared};
 use language::Buffer;
 use remote::RemoteClient;
 use rpc::proto::{self, REMOTE_SERVER_PROJECT_ID};
 use std::{collections::VecDeque, path::Path, sync::Arc};
 use task::{Shell, shell_to_proto};
-use util::{ResultExt, command::new_command};
+use util::ResultExt;
 use worktree::Worktree;
+
+// Local shells and direnv: natively only.
+#[cfg(not(target_family = "wasm"))]
+use {
+    anyhow::{Context as _, bail},
+    util::command::new_command,
+};
 
 use collections::HashMap;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity};
@@ -315,6 +321,7 @@ impl From<EnvironmentOrigin> for String {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn load_directory_shell_environment(
     shell: Shell,
     abs_path: Arc<Path>,
@@ -325,7 +332,7 @@ async fn load_directory_shell_environment(
         return Ok(HashMap::default());
     }
 
-    let meta = smol::fs::metadata(&abs_path).await.with_context(|| {
+    let meta = async_fs::metadata(&abs_path).await.with_context(|| {
         tx.unbounded_send(format!("Failed to open {}", abs_path.display()))
             .ok();
         format!("stat {abs_path:?}")
@@ -392,6 +399,18 @@ async fn load_directory_shell_environment(
     Ok(envs)
 }
 
+/// A browser has no shell: the web client's environments come from its server.
+#[cfg(target_family = "wasm")]
+async fn load_directory_shell_environment(
+    _shell: Shell,
+    abs_path: Arc<Path>,
+    _load_direnv: DirenvSettings,
+    _tx: mpsc::UnboundedSender<String>,
+) -> anyhow::Result<HashMap<String, String>> {
+    anyhow::bail!("cannot load the environment of {abs_path:?} in the browser")
+}
+
+#[cfg(not(target_family = "wasm"))]
 async fn load_direnv_environment(
     env: &HashMap<String, String>,
     dir: &Path,

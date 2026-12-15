@@ -3,7 +3,6 @@ use collections::HashMap;
 use context_server::ContextServerCommand;
 use dap::adapters::DebugAdapterName;
 use fs::Fs;
-use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
@@ -24,8 +23,11 @@ pub use settings::LspSettings;
 use settings::{
     DapSettingsContent, EditorconfigEvent, InvalidSettingsError, LocalSettingsKind,
     LocalSettingsPath, RegisterSetting, SemanticTokenRules, Settings, SettingsLocation,
-    SettingsStore, parse_json_with_comments, watch_config_file,
+    SettingsStore, parse_json_with_comments,
 };
+// The web client reads no settings file: it keeps its settings in memory.
+#[cfg(not(target_family = "wasm"))]
+use {futures::StreamExt as _, settings::watch_config_file};
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
 use util::{ResultExt, rel_path::RelPath, serde::default_true};
@@ -1322,6 +1324,8 @@ impl SettingsObserver {
                 let Some(settings_dir) = path.parent().map(Arc::from) else {
                     continue;
                 };
+                // A browser has no local worktree, whose `.editorconfig` chain this is.
+                #[cfg(not(target_family = "wasm"))]
                 if matches!(change, PathChange::Loaded) || matches!(change, PathChange::Added) {
                     let worktree_id = worktree.read(cx).id();
                     let worktree_path = worktree.read(cx).abs_path();
@@ -1572,7 +1576,8 @@ impl SettingsObserver {
         }
     }
 
-    fn subscribe_to_global_task_file_changes(
+#[cfg(not(target_family = "wasm"))]
+        fn subscribe_to_global_task_file_changes(
         fs: Arc<dyn Fs>,
         file_path: PathBuf,
         cx: &mut Context<Self>,
@@ -1612,7 +1617,18 @@ impl SettingsObserver {
         })
     }
 
-    fn subscribe_to_global_debug_scenarios_changes(
+    /// The web client reads no settings file: its tasks come with its server's.
+    #[cfg(target_family = "wasm")]
+    fn subscribe_to_global_task_file_changes(
+        _fs: Arc<dyn Fs>,
+        _file_path: PathBuf,
+        _cx: &mut Context<Self>,
+    ) -> Task<()> {
+        Task::ready(())
+    }
+
+#[cfg(not(target_family = "wasm"))]
+        fn subscribe_to_global_debug_scenarios_changes(
         fs: Arc<dyn Fs>,
         file_path: PathBuf,
         cx: &mut Context<Self>,
@@ -1652,6 +1668,16 @@ impl SettingsObserver {
                     .ok();
             }
         })
+    }
+
+    /// The web client reads no settings file: its tasks come with its server's.
+    #[cfg(target_family = "wasm")]
+    fn subscribe_to_global_debug_scenarios_changes(
+        _fs: Arc<dyn Fs>,
+        _file_path: PathBuf,
+        _cx: &mut Context<Self>,
+    ) -> Task<()> {
+        Task::ready(())
     }
 }
 

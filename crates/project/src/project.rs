@@ -18,7 +18,29 @@ pub mod search;
 pub mod task_inventory;
 pub mod task_store;
 pub mod telemetry_snapshot;
+#[cfg(not(target_family = "wasm"))]
 pub mod terminals;
+/// The web client's terminals come later: until then, its projects have none.
+#[cfg(target_family = "wasm")]
+pub mod terminals {
+    use super::*;
+
+    pub struct Terminals {
+        #[allow(dead_code)]
+        pub(crate) local_handles: Vec<()>,
+    }
+
+    impl Project {
+        /// As natively, where `terminals.rs` defines it.
+        pub fn active_project_directory(&self, cx: &App) -> Option<Arc<Path>> {
+            self.active_entry()
+                .and_then(|entry_id| self.worktree_for_entry(entry_id, cx))
+                .into_iter()
+                .chain(self.worktrees(cx))
+                .find_map(|tree| tree.read(cx).root_dir())
+        }
+    }
+}
 pub mod toolchain_store;
 pub mod trusted_worktrees;
 pub mod worktree_store;
@@ -33,7 +55,9 @@ pub mod search_history;
 pub mod yarn;
 
 use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
-use itertools::{Either, Itertools};
+#[cfg(not(target_family = "wasm"))]
+use itertools::Either;
+use itertools::Itertools;
 
 use crate::{
     bookmark_store::BookmarkStore,
@@ -242,6 +266,7 @@ pub struct Project {
     buffers_needing_diff: HashSet<WeakEntity<Buffer>>,
     git_diff_debouncer: DebouncedDelay<Self>,
     remotely_created_models: Arc<Mutex<RemotelyCreatedModels>>,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     terminals: Terminals,
     node: Option<Entity<ManagedResourceStore>>,
     search_history: SearchHistory,
@@ -3215,6 +3240,13 @@ impl Project {
     /// Whether this project is served by a WSL distribution.
     #[inline]
     pub fn is_via_wsl(&self, cx: &App) -> bool {
+        // A browser only connects to its server over WebTransport.
+        #[cfg(target_family = "wasm")]
+        return {
+            _ = cx;
+            false
+        };
+        #[cfg(not(target_family = "wasm"))]
         matches!(
             self.remote_connection_options(cx),
             Some(RemoteConnectionOptions::Wsl(_))
@@ -5057,7 +5089,8 @@ impl Project {
     }
 
     /// Attempts to convert the input path to a WSL path if this is a wsl remote project and the input path is a host windows path.
-    pub fn try_windows_path_to_wsl(
+#[cfg(not(target_family = "wasm"))]
+        pub fn try_windows_path_to_wsl(
         &self,
         abs_path: &Path,
         cx: &App,
@@ -5079,6 +5112,16 @@ impl Project {
                 Either::Right(path) => Ok(path),
             }
         }
+    }
+
+    /// A browser only connects to its server over WebTransport: no WSL path to convert.
+    #[cfg(target_family = "wasm")]
+    pub fn try_windows_path_to_wsl(
+        &self,
+        abs_path: &Path,
+        _cx: &App,
+    ) -> impl Future<Output = Result<PathBuf>> + use<> {
+        std::future::ready(Ok(abs_path.to_owned()))
     }
 
     pub fn find_or_create_worktree(
@@ -6473,7 +6516,7 @@ impl Project {
                             "handle_create_file_for_peer: writing empty file to {:?}",
                             destination
                         );
-                        match smol::fs::write(&destination, &[] as &[u8]).await {
+                        match async_fs::write(&destination, &[] as &[u8]).await {
                             Ok(_) => log::info!(
                                 "handle_create_file_for_peer: successfully wrote file to {:?}",
                                 destination
@@ -6534,7 +6577,7 @@ impl Project {
                         content.len(),
                         destination
                     );
-                    match smol::fs::write(&destination, &content).await {
+                    match async_fs::write(&destination, &content).await {
                         Ok(_) => log::info!(
                             "handle_create_file_for_peer: successfully wrote file to {:?}",
                             destination

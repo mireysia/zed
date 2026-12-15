@@ -45,7 +45,41 @@ use managed_resources::ManagedResourceStore;
 use remote::RemoteClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_family = "wasm"))]
 use smol::net::{TcpListener, TcpStream};
+#[cfg(target_family = "wasm")]
+use web_sockets::{TcpListener, TcpStream};
+
+/// A browser has no sockets: the web client's debug adapters, and their companions, run on its
+/// server. Binding and connecting fail.
+#[cfg(target_family = "wasm")]
+mod web_sockets {
+    use std::{io, net::SocketAddr};
+
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "a browser has no sockets")
+    }
+
+    pub(super) struct TcpListener(());
+
+    impl TcpListener {
+        pub(super) async fn bind(_address: &str) -> io::Result<Self> {
+            Err(unsupported())
+        }
+
+        pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+            Err(unsupported())
+        }
+    }
+
+    pub(super) struct TcpStream(());
+
+    impl TcpStream {
+        pub(super) async fn connect(_address: &str) -> io::Result<Self> {
+            Err(unsupported())
+        }
+    }
+}
 use std::any::TypeId;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
@@ -3376,7 +3410,7 @@ async fn get_or_install_companion(
                 .context("getting installed companion version")?
                 .context("companion was not installed")?;
         let version_folder = dir.join(version.to_string());
-        smol::fs::rename(temp_dir.path(), &version_folder)
+        async_fs::rename(temp_dir.path(), &version_folder)
             .await
             .context("moving companion package into place")?;
         Ok(version_folder)
@@ -3387,11 +3421,11 @@ async fn get_or_install_companion(
         .background_spawn({
             let dir = dir.clone();
             async move {
-                smol::fs::create_dir_all(&dir)
+                async_fs::create_dir_all(&dir)
                     .await
                     .context("creating companion installation directory")?;
 
-                let children = smol::fs::read_dir(&dir)
+                let children = async_fs::read_dir(&dir)
                     .await
                     .context("reading companion installation directory")?
                     .try_collect::<Vec<_>>()

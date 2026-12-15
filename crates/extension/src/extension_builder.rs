@@ -515,11 +515,13 @@ impl ExtensionBuilder {
             fs::File::create(&tar_gz_path).context("creating temporary tar.gz file")?;
         let response_body = response.body_mut();
 
-        let mut async_file = io::AllowStdIo::new(tar_gz_file);
-        io::copy(response_body, &mut async_file)
-            .await
-            .context("streaming response to file")?;
-        drop(async_file);
+        // The file closes at the end of the block, before tar reads it.
+        {
+            let mut async_file = io::AllowStdIo::new(tar_gz_file);
+            io::copy(response_body, &mut async_file)
+                .await
+                .context("streaming response to file")?;
+        }
 
         log::info!("un-tarring wasi-sdk to {tar_out_dir:?}");
 

@@ -1,15 +1,23 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use dap::{DapLocator, DebugRequest, adapters::DebugAdapterName};
 use gpui::{BackgroundExecutor, SharedString};
 use serde_json::{Value, json};
-use smol::{io::AsyncReadExt, process::Stdio as SmolStdio};
-use std::time::Duration;
-use task::{BuildTaskDefinition, DebugScenario, ShellBuilder, SpawnInTerminal, TaskTemplate};
-use util::command::{Stdio, new_command};
+use task::{BuildTaskDefinition, DebugScenario, SpawnInTerminal, TaskTemplate};
+
+// Cargo runs on the machine: natively only. The web client's debug sessions start on its server.
+#[cfg(not(target_family = "wasm"))]
+use {
+    anyhow::Context as _,
+    smol::{io::AsyncReadExt, process::Stdio as SmolStdio},
+    std::time::Duration,
+    task::ShellBuilder,
+    util::command::{Stdio, new_command},
+};
 
 pub(crate) struct CargoLocator;
 
+#[cfg(not(target_family = "wasm"))]
 async fn find_best_executable(
     executables: &[String],
     test_name: &str,
@@ -113,7 +121,8 @@ impl DapLocator for CargoLocator {
         })
     }
 
-    async fn run(
+#[cfg(not(target_family = "wasm"))]
+        async fn run(
         &self,
         build_config: SpawnInTerminal,
         executor: BackgroundExecutor,
@@ -217,8 +226,18 @@ impl DapLocator for CargoLocator {
             env: build_config.env.into_iter().collect(),
         }))
     }
+
+    #[cfg(target_family = "wasm")]
+    async fn run(
+        &self,
+        _build_config: SpawnInTerminal,
+        _executor: BackgroundExecutor,
+    ) -> Result<DebugRequest> {
+        anyhow::bail!("cannot run cargo in the browser")
+    }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn build_test_binary_args(test_name: Option<&str>, is_test: bool, is_ignored: bool) -> Vec<String> {
     let mut args: Vec<String> = test_name.map(str::to_owned).into_iter().collect();
     if is_test {

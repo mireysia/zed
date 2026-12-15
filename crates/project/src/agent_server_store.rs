@@ -23,7 +23,10 @@ use rpc::{AnyProtoClient, TypedEnvelope, proto};
 use schemars::JsonSchema;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use settings::{AgentConfigOptionValue, RegisterSetting, SettingsStore, update_settings_file};
+use settings::{AgentConfigOptionValue, RegisterSetting, SettingsStore};
+// The web client keeps its settings in memory: it doesn't write a settings file.
+#[cfg(not(target_family = "wasm"))]
+use settings::update_settings_file;
 use sha2::{Digest, Sha256};
 use url::Url;
 use util::{ResultExt as _, debug_panic};
@@ -264,6 +267,7 @@ static EXTENSION_TO_REGISTRY_IDS: LazyLock<HashMap<&'static str, &'static str>> 
     });
 
 impl AgentServerStore {
+    #[cfg(not(target_family = "wasm"))]
     pub fn migrate_agent_server_from_extensions(
         &mut self,
         id: Arc<str>,

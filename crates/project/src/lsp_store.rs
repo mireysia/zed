@@ -135,9 +135,11 @@ use std::{
         Arc,
         atomic::{self, AtomicUsize},
     },
-    time::{Duration, Instant},
+    time::Duration,
     vec,
 };
+// `std::time::Instant::now` panics in a browser: `web_time`'s is std's natively.
+use web_time::Instant;
 use sum_tree::Dimensions;
 use text::{Anchor, BufferId, LineEnding, OffsetRangeExt, ToPoint as _};
 
@@ -17569,7 +17571,7 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
 
     async fn language_server_download_dir(&self, name: &LanguageServerName) -> Option<Arc<Path>> {
         let dir = self.language_registry.language_server_download_dir(name)?;
-        smol::fs::create_dir_all(&dir)
+        async_fs::create_dir_all(&dir)
             .await
             .context("failed to create container directory")
             .log_err()?;

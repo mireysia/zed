@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_family = "wasm")]
+use worktree::ScopedExt as _;
 use anyhow::Context;
 use async_channel::{Receiver, Sender, bounded, unbounded};
 use collections::HashMap;

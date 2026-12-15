@@ -35,6 +35,7 @@ test-support = [
 [dependencies]
 aho-corasick.workspace = true
 anyhow.workspace = true
+async-fs.workspace = true
 askpass.workspace = true
 async-channel.workspace = true
 async-lock.workspace = true
@@ -53,6 +54,7 @@ fancy-regex.workspace = true
 file_content.workspace = true
 fs.workspace = true
 futures.workspace = true
+futures-lite.workspace = true
 fuzzy.workspace = true
 fuzzy_nucleo.workspace = true
 git.workspace = true
@@ -90,13 +92,11 @@ time.workspace = true
 sha2.workspace = true
 shellexpand.workspace = true
 smallvec.workspace = true
-smol.workspace = true
 snippet.workspace = true
 snippet_provider.workspace = true
 sum_tree.workspace = true
 task.workspace = true
 tempfile.workspace = true
-terminal.workspace = true
 text.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -106,12 +106,19 @@ util.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 watch.workspace = true
 wax.workspace = true
+web-time.workspace = true
 which.workspace = true
 worktree.workspace = true
 zed_credentials_provider.workspace = true
 zeroize.workspace = true
 zlog.workspace = true
 ztracing.workspace = true
+
+# Local processes, files and sockets (smol), and local terminals: natively only. A remote
+# project, the web client's, asks the server for them.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+smol.workspace = true
+terminal.workspace = true
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }

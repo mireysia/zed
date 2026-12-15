@@ -5,7 +5,7 @@ use fancy_regex::{Captures, Expander, Regex, RegexBuilder};
 use gpui::Entity;
 use itertools::Itertools as _;
 use language::{Buffer, BufferSnapshot, CharKind};
-use smol::future::yield_now;
+use futures_lite::future::yield_now;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
