@@ -17,7 +17,7 @@ use std::{
     fmt, iter,
     ops::{ControlFlow, Deref, DerefMut, Range},
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use streaming_iterator::StreamingIterator;
 use sum_tree::{Bias, Dimensions, SeekTarget, SumTree};
@@ -26,6 +26,7 @@ use tree_sitter::{
     Node, Query, QueryCapture, QueryCaptures, QueryCursor, QueryMatch, QueryMatches,
     QueryPredicateArg,
 };
+use web_time::Instant;
 
 pub const MAX_BYTES_TO_QUERY: usize = 16 * 1024;
 

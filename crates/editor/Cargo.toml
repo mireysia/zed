@@ -91,6 +91,7 @@ tree-sitter-c = { workspace = true, optional = true }
 tree-sitter-html = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
+web-time.workspace = true
 ztracing.workspace = true
 unicode-segmentation.workspace = true
 unicode-script.workspace = true

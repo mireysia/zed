@@ -5617,6 +5617,7 @@ dependencies = [
  "util",
  "uuid",
  "vim_mode_setting",
+ "web-time",
  "workspace",
  "zed_actions",
  "zlog",
@@ -18919,6 +18920,7 @@ dependencies = [
  "syntax_theme",
  "thiserror 2.0.21",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -22798,6 +22800,7 @@ dependencies = [
  "url",
  "util",
  "uuid",
+ "web-time",
  "zed_actions",
  "zlog",
 ]
@@ -23987,6 +23990,7 @@ dependencies = [
  "collections",
  "log",
  "tempfile",
+ "web-time",
 ]
 
 [[package]]
