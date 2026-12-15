@@ -137,7 +137,7 @@ services:
         --package fuzzy_nucleo
         && script/cargo-web check --package editor --package multi_buffer --package workspace
         && script/cargo-web check --package terminal --package terminal_view --package project_panel
-        --package file_finder --package vim
+        --package file_finder --package vim --package language_tools --package activity_indicator
     volumes:
       - ../..:/src:ro
       - cargo-registry:/usr/local/cargo/registry

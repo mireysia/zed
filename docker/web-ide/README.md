@@ -505,9 +505,11 @@ when it opens), and an input method (Japanese, Chinese) in the editor.
 ### E18 — Zed's workspace and the terminal in the web client
 
 Once the session has the server's worktree, the web client opens Zed's workspace on the remote
-project, as desktop opens one: panes with closable tabs, docks, the status bar (the connection on
-the left, `Restricted Mode` on the right until the workspace is trusted), Zed's project panel
-(right dock, Zed's default) and file finder (Cmd-P, Ctrl-P on Linux), Zed's dialogs drawn in the
+project, as desktop opens one, and asks whether to trust a restricted project: panes with
+closable tabs, docks, desktop's status bar (search, language servers, diagnostics, activity, then
+the connection on the left; `Restricted Mode` until the workspace is trusted, language, cursor
+position and vim's mode on the right), Zed's project panel (left dock: the web client's own
+default, with AI off) and file finder (Cmd-P, Ctrl-P on Linux), Zed's dialogs drawn in the
 window (closing a tab with unsaved changes asks first), `workspace::Save` (Cmd-S), and vim with
 its setting (`vim_mode`). The browser has no database: Zed's state reads as a new profile's on
 every load, and its key-value store lives in memory for the page.
@@ -548,11 +550,14 @@ the test then reports that it passes, and its `test.fail()` goes. `e2e/tests/ter
 `echo`, `cargo build` in the demo project, Ctrl-C under `yes` followed by the next command
 within a second; OSC 52 copied from the focused terminal and refused from another focus, an
 OSC 8 link to `file://` refused. The E16 and E17 tests open files with Zed's panel and finder,
-and trust with the workspace's dialog. A click in Zed's project panel opens a file and leaves
-the focus in the panel: the tests click in the editor before typing. The `tests` service also checks that `terminal`, `terminal_view`, `project_panel`,
-`file_finder` and `vim` compile for wasm.
+and trust with the workspace's dialog. The workspace asks about trust as it opens: the tests
+answer first (`answerTrust` in `helpers.js`), staying restricted except where they trust. A
+click in Zed's project panel opens a file and leaves the focus in the panel: the tests click in
+the editor before typing. The `tests` service also checks that `terminal`, `terminal_view`,
+`project_panel`, `file_finder`, `vim`, `language_tools` and `activity_indicator` compile for
+wasm.
 
-The module is 8.59 MB with brotli (`ZED_WEB_SIZE_CHECK=report`, as since E17).
+The module is 8.83 MB with brotli (`ZED_WEB_SIZE_CHECK=report`, as since E17).
 
 By hand: Firefox and Safari (open, edit with completion, save, a terminal with `cargo build`,
 `printf '\e]52;c;aGVsbG8K\a'` from a focused terminal, then Cmd-click an OSC 8 link), and an
