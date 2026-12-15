@@ -14,6 +14,7 @@ use crate::{
     file_search::FileSearch,
     gallery::Gallery,
     project_panel::{OpenFile, ProjectPanel},
+    trust::WorktreeTrust,
 };
 
 /// Why the connection failed, as the page reports it in `data-connection-error`.
@@ -262,6 +263,7 @@ pub struct WebClientWindow {
     panel: Option<Entity<ProjectPanel>>,
     search: Option<Entity<FileSearch>>,
     editors: Option<Entity<EditorPane>>,
+    trust: Option<Entity<WorktreeTrust>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -288,6 +290,7 @@ impl WebClientWindow {
             panel: None,
             search: None,
             editors: None,
+            trust: None,
             _subscriptions: subscriptions,
         }
     }
@@ -304,9 +307,10 @@ impl WebClientWindow {
         let Some((project, worktree)) = connection.read(cx).project().cloned() else {
             return;
         };
-        let panel = cx.new(|cx| ProjectPanel::new(worktree, cx));
+        let panel = cx.new(|cx| ProjectPanel::new(worktree.clone(), cx));
         let search = cx.new(|cx| FileSearch::new(project.clone(), window, cx));
-        let editors = cx.new(|_| EditorPane::new(project));
+        let editors = cx.new(|_| EditorPane::new(project.clone()));
+        let trust = cx.new(|cx| WorktreeTrust::new(project, worktree, cx));
         search.update(cx, |search, cx| search.focus(window, cx));
         let open = |this: &mut Self,
                     OpenFile(path): &OpenFile,
@@ -323,16 +327,23 @@ impl WebClientWindow {
             cx.subscribe_in(&search, window, move |this, _, event, window, cx| {
                 open(this, event, window, cx)
             }),
+            // For the dialog that asks for trust, drawn over the window.
+            cx.observe(&trust, |_, _, cx| cx.notify()),
         ]);
         self.panel = Some(panel);
         self.search = Some(search);
         self.editors = Some(editors);
+        self.trust = Some(trust);
         cx.notify();
     }
 }
 
 impl Render for WebClientWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let trust_dialog = self
+            .trust
+            .as_ref()
+            .and_then(|trust| trust.update(cx, |trust, cx| trust.dialog(cx)));
         let colors = cx.theme().colors();
         let main = match self.view {
             View::Gallery => div()
@@ -371,8 +382,28 @@ impl Render for WebClientWindow {
         };
         v_flex()
             .size_full()
+            .relative()
             .child(div().flex_1().min_h_0().w_full().child(main))
-            .children(self.connection.clone())
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .bg(colors.status_bar_background)
+                    .child(div().flex_1().min_w_0().children(self.connection.clone()))
+                    .children(self.trust.clone()),
+            )
+            .when_some(trust_dialog, |this, dialog| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::black().opacity(0.3))
+                        .child(dialog),
+                )
+            })
     }
 }
 

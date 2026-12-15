@@ -17,6 +17,7 @@ mod project_panel;
 #[cfg(target_family = "wasm")]
 mod session;
 mod text_field;
+mod trust;
 
 use std::rc::Rc;
 
