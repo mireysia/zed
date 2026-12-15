@@ -3,9 +3,12 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
+#[cfg(not(target_family = "wasm"))]
 use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 
 use language::language_settings::{EditPredictionProvider, all_language_settings};
@@ -68,14 +71,17 @@ impl std::fmt::Debug for LanguageServerState {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 const PROCESS_MEMORY_CACHE_DURATION: Duration = Duration::from_secs(5);
 
+#[cfg(not(target_family = "wasm"))]
 struct ProcessMemoryCache {
     system: System,
     memory_usage: HashMap<u32, u64>,
     last_refresh: Option<Instant>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl ProcessMemoryCache {
     fn new() -> Self {
         Self {
@@ -85,7 +91,7 @@ impl ProcessMemoryCache {
         }
     }
 
-    fn get_memory_usage(&mut self, process_id: u32) -> u64 {
+    fn get_memory_usage(&mut self, process_id: u32) -> Option<u64> {
         let cache_expired = self
             .last_refresh
             .map(|last| last.elapsed() >= PROCESS_MEMORY_CACHE_DURATION)
@@ -100,7 +106,7 @@ impl ProcessMemoryCache {
         }
 
         if let Some(&memory) = self.memory_usage.get(&process_id) {
-            return memory;
+            return Some(memory);
         }
 
         let root_pid = Pid::from_u32(process_id);
@@ -121,7 +127,7 @@ impl ProcessMemoryCache {
             .sum();
 
         self.memory_usage.insert(process_id, total_memory);
-        total_memory
+        Some(total_memory)
     }
 
     fn is_descendant_of(&self, pid: Pid, root_pid: Pid, parent_map: &HashMap<Pid, Pid>) -> bool {
@@ -137,6 +143,21 @@ impl ProcessMemoryCache {
             }
         }
         true
+    }
+}
+
+/// A browser sees none of the language servers' processes: they run on the server.
+#[cfg(target_family = "wasm")]
+struct ProcessMemoryCache;
+
+#[cfg(target_family = "wasm")]
+impl ProcessMemoryCache {
+    fn new() -> Self {
+        Self
+    }
+
+    fn get_memory_usage(&mut self, _: u32) -> Option<u64> {
+        None
     }
 }
 
@@ -604,7 +625,7 @@ impl LanguageServerState {
                             let server_message = server_message.clone();
                             let process_memory_cache = process_memory_cache.clone();
                             move |_, cx| {
-                                let memory_usage = process_id.map(|pid| {
+                                let memory_usage = process_id.and_then(|pid| {
                                     process_memory_cache.borrow_mut().get_memory_usage(pid)
                                 });
 

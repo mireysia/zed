@@ -1,4 +1,5 @@
 use collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_family = "wasm"))]
 use edit_prediction::EditPredictionStore;
 use editor::{Editor, EditorEvent, MultiBufferOffset, actions::MoveToEnd, scroll::Autoscroll};
 use gpui::{
@@ -390,6 +391,7 @@ impl LspLogView {
         );
         (editor, vec![editor_subscription, search_subscription])
     }
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn sync_copilot_for_project(&self, cx: &mut App) {
         let server = EditPredictionStore::try_global(cx)
             .and_then(|store| store.read(cx).copilot_for_project(&self.project))
@@ -398,6 +400,10 @@ impl LspLogView {
             log_store.sync_copilot_for_project(&self.project.downgrade(), server, cx);
         });
     }
+
+    /// A browser has no edit predictions, hence no Copilot language server.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn sync_copilot_for_project(&self, _: &mut App) {}
 
     pub(crate) fn menu_items(&self, cx: &mut App) -> Option<Vec<LogMenuItem>> {
         self.sync_copilot_for_project(cx);
