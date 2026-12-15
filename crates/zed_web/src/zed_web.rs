@@ -96,6 +96,23 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
     Ok(())
 }
 
+/// How long, in milliseconds, a remote terminal of 120 by 40 with 10,000 lines of history takes to
+/// parse `megabytes` of output of a kind (`yes`, `text`: lines of base64 like `cat` of a binary
+/// file, `color`: SGR sequences on every word), on the calling thread: the parse throughput of
+/// the browser, for the measures of the terminal's emulator (J1).
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = benchmarkTerminalParse)]
+pub fn benchmark_terminal_parse(kind: &str, megabytes: u32) -> f64 {
+    let line: &[u8] = match kind {
+        "yes" => b"y\n",
+        "color" => b"\x1b[1;32mok\x1b[0m \x1b[33mwarning\x1b[0m \x1b[38;5;208mcompiling\x1b[0m crate v1.0\r\n",
+        _ => b"VGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZyAwMTIzNDU2Nzg5Cg==\r\n",
+    };
+    let size = megabytes as usize * 1_000_000;
+    let output = line.iter().copied().cycle().take(size).collect::<Vec<_>>();
+    terminal::remote_process::time_output_parse(&output, 120, 40, 10_000).as_secs_f64() * 1000.0
+}
+
 /// Marks a step of the startup on the browser's performance timeline, next to the page's own
 /// marks and the Resource Timing of the module, where the startup measures of the bench read
 /// them.

@@ -15,8 +15,8 @@ use web_time::Instant;
 
 use crate::{
     PtyEvent, TerminalBackendEvent, TerminalBounds,
-    alacritty::{AlacrittyTermConfig, AlacrittyTermLock, OutputParser, new_term},
-    terminal_settings::AlternateScroll,
+    alacritty::{AlacrittyTermConfig, AlacrittyTermLock, OutputParser, new_term, pty_term_config},
+    terminal_settings::{AlternateScroll, CursorShape},
 };
 
 /// Changes whenever the escape sequences of a snapshot change meaning. Clients replay any
@@ -550,6 +550,28 @@ impl RemoteOutputReader {
         }
         self.events_tx.unbounded_send(PtyEvent::RemoteDetached).ok();
     }
+}
+
+/// How long a remote terminal of `columns` by `lines`, with `history` lines of scrollback, takes to
+/// parse `output`, a batch at a time as it parses a process's output: the parse throughput of
+/// the host, which the web client's benchmarks read in a browser.
+pub fn time_output_parse(output: &[u8], columns: usize, lines: usize, history: usize) -> Duration {
+    // Nothing listens to the terminal's events.
+    let (events_tx, _) = futures::channel::mpsc::unbounded();
+    let config = pty_term_config(history, CursorShape::default());
+    let term = new_term(
+        &config,
+        snapshot_bounds(columns, lines),
+        events_tx,
+        AlternateScroll::On,
+        0,
+    );
+    let mut parser = OutputParser::new();
+    let start = Instant::now();
+    for batch in output.chunks(PARSE_BATCH) {
+        parser.advance(&mut term.lock(), batch);
+    }
+    start.elapsed()
 }
 
 /// Bounds whose cells are one pixel, for a terminal of `columns` by `lines`.
