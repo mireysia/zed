@@ -320,7 +320,7 @@ impl WrapMap {
                 self.edits_since_sync = self.edits_since_sync.compose(&edits);
             } else {
                 let indent_adjustment = self.indent_adjustment(tab_snapshot.tab_size);
-                let task = cx.background_spawn(async move {
+                let task = async move {
                     let edits = new_snapshot
                         .update(
                             tab_snapshot,
@@ -332,7 +332,7 @@ impl WrapMap {
                         )
                         .await;
                     (new_snapshot, edits)
-                });
+                };
 
                 match crate::block_with_timeout(cx, Duration::from_millis(5), task) {
                     Ok((snapshot, edits)) => {
@@ -428,7 +428,7 @@ impl WrapMap {
                 self.edits_since_sync = self.edits_since_sync.compose(&wrap_edits);
             } else {
                 let soft_wrap_indent = self.soft_wrap_indent;
-                let update_task = cx.background_spawn(async move {
+                let update_task = async move {
                     let mut edits = Patch::default();
                     for (tab_snapshot, tab_edits) in pending_edits {
                         let indent_adjustment =
@@ -446,7 +446,7 @@ impl WrapMap {
                         edits = edits.compose(&wrap_edits);
                     }
                     (snapshot, edits)
-                });
+                };
 
                 match crate::block_with_timeout(cx, Duration::from_millis(1), update_task) {
                     Ok((snapshot, output_edits)) => {

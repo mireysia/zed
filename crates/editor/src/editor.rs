@@ -13446,20 +13446,27 @@ pub fn multibuffer_context_lines(cx: &App) -> u32 {
         .min(32)
 }
 
-/// Waits for `task` on the main thread, up to `budget`, so that what it computes shows in the
-/// next frame. A browser's main thread can't block: there, the task always comes back
-/// unfinished, to be awaited.
-pub(crate) fn block_with_timeout<T: 'static>(
+/// Computes `future` in the background while the main thread waits for it, up to `budget`, so
+/// that what it computes shows in the next frame; past that, the computation goes on, to be
+/// awaited.
+///
+/// A browser's main thread can't wait for a background task. There, `future`, which only yields
+/// to let other work run, runs on the main thread itself for up to `budget`, then goes on in the
+/// background: a rewrap left to the background from the start showed a frame without it.
+pub(crate) fn block_with_timeout<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
     cx: &App,
     budget: Duration,
-    task: Task<T>,
-) -> Result<T, impl Future<Output = T> + use<T>> {
+    future: F,
+) -> Result<T, impl Future<Output = T> + use<T, F>> {
     #[cfg(not(target_family = "wasm"))]
-    return cx.foreground_executor().block_with_timeout(budget, task);
+    return cx
+        .foreground_executor()
+        .block_with_timeout(budget, cx.background_spawn(future));
     #[cfg(target_family = "wasm")]
     {
-        _ = (cx, budget);
-        Err(task)
+        let started = Instant::now();
+        util::poll::poll_in_place(future, || started.elapsed() < budget)
+            .map_err(|rest| cx.background_spawn(rest))
     }
 }
 
