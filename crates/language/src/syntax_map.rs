@@ -1822,10 +1822,16 @@ fn parse_layer(
         });
 
         let mut chunks = text.chunks_in_range(start_byte..text.len());
+        let language = grammar.parseable_language()?;
         if !resume {
             parser.set_included_ranges(ranges)?;
-            parser.set_language(&grammar.parseable_language()?)?;
+            parser.set_language(&language)?;
         }
+        // In a browser with threads, each thread links a copy of the grammar of its own, and
+        // tree-sitter only reuses an old tree of the same copy: a tree that another thread
+        // parsed doesn't help, and would fail the parse.
+        #[cfg(target_family = "wasm")]
+        let old_tree = old_tree.filter(|old_tree| *old_tree.language() == language);
         parser
             .parse_with_options(
                 &mut move |offset, _| {
