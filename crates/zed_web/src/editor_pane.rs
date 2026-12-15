@@ -35,6 +35,10 @@ pub const KEY_CONTEXT: &str = "EditorPane";
 const REFLECTION_DELAY: Duration = Duration::from_millis(50);
 /// The most lines that the reflection lists: more than a window shows.
 const MAX_REFLECTED_LINES: usize = 200;
+/// How long a file waits for its language before it shows anyway: a grammar takes a download
+/// and a link the first time, about 200 ms on a nearby server.
+const LANGUAGE_WAIT_STEP: Duration = Duration::from_millis(10);
+const LANGUAGE_WAIT_STEPS: usize = 100;
 
 /// Binds Cmd-S (Ctrl-S elsewhere): `workspace::Save` needs a workspace.
 pub fn init(cx: &mut App) {
@@ -107,9 +111,23 @@ impl EditorPane {
                         return;
                     }
                 };
+                page::mark("zed:buffer-opened");
+                let opened_at = page::now_ms();
+                // A file shows once it has the language it should have: its grammar comes with
+                // it, and so do settings such as Markdown's soft wrap. Shown before, it would
+                // change under the user's eyes a few frames later.
+                for _ in 0..LANGUAGE_WAIT_STEPS {
+                    let waiting = this
+                        .update(cx, |this, cx| this.waits_for_language(&buffer, cx))
+                        .unwrap_or(false);
+                    if !waiting {
+                        break;
+                    }
+                    cx.background_executor().timer(LANGUAGE_WAIT_STEP).await;
+                }
                 this.update_in(cx, |this, window, cx| {
                     this.opening = None;
-                    this.add_tab(path, buffer, window, cx);
+                    this.add_tab(path, buffer, opened_at, window, cx);
                 })
                 .ok();
             }
@@ -117,14 +135,30 @@ impl EditorPane {
         self.opening = Some((path, task));
     }
 
+    /// Whether `buffer` has yet to get the language that its file matches.
+    fn waits_for_language(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        let buffer = buffer.read(cx);
+        if buffer.language().is_some() {
+            return false;
+        }
+        let Some(file) = buffer.file() else {
+            return false;
+        };
+        self.project
+            .read(cx)
+            .languages()
+            .language_for_file(file, Some(buffer.as_rope()), cx)
+            .is_some()
+    }
+
     fn add_tab(
         &mut self,
         path: ProjectPath,
         buffer: Entity<Buffer>,
+        opened_at: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        page::mark("zed:buffer-opened");
         let project = self.project.clone();
         let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), Some(project), window, cx));
         let subscriptions = vec![
@@ -169,7 +203,6 @@ impl EditorPane {
                 this.schedule_reflection(window, cx);
             }),
         ];
-        let opened_at = page::now_ms();
         // A buffer that the project already had, or that parsed before this tab subscribed to
         // it, sends no more `Reparsed`.
         if is_highlighted(&buffer, cx) {
