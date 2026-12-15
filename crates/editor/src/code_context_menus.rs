@@ -926,6 +926,18 @@ impl CompletionsMenu {
         self.entries.borrow().iter().any(|e| e.as_match().is_some())
     }
 
+    /// The labels of the completions that the menu lists, in its order.
+    pub fn visible_labels(&self) -> Vec<SharedString> {
+        let completions = self.completions.borrow();
+        self.entries
+            .borrow()
+            .iter()
+            .filter_map(|entry| entry.as_match())
+            .filter_map(|entry| completions.get(entry.candidate_id))
+            .map(|completion| SharedString::from(completion.label.text.clone()))
+            .collect()
+    }
+
     fn origin(&self) -> ContextMenuOrigin {
         ContextMenuOrigin::Cursor
     }

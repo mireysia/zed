@@ -4892,6 +4892,15 @@ impl Editor {
                 .is_some_and(|menu| menu.visible())
     }
 
+    /// The labels of the completions that the completion menu shows, in its order, when it
+    /// shows: for those who can't read what the editor draws, such as tests of the web client.
+    pub fn visible_completion_labels(&self) -> Option<Vec<SharedString>> {
+        match self.context_menu.borrow().as_ref()? {
+            CodeContextMenu::Completions(menu) if menu.visible() => Some(menu.visible_labels()),
+            _ => None,
+        }
+    }
+
     pub fn context_menu_origin(&self) -> Option<ContextMenuOrigin> {
         self.context_menu
             .borrow()
