@@ -119,6 +119,8 @@ pub use language_registry::{
     BinaryStatus, LanguageNotFound, LanguageQueries, LanguageRegistry, QueryFile,
     QueryFileContents, QueryFiles,
 };
+#[cfg(target_family = "wasm")]
+pub use language_registry::BundledGrammarLoader;
 pub use lsp::{LanguageServerId, LanguageServerName};
 pub use outline::*;
 pub use syntax_map::{

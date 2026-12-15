@@ -1,9 +1,9 @@
 use crate::available_languages::{AvailableLanguage, LanguageOrigin};
 use crate::{
     CachedLspAdapter, File, Language, LanguageConfig, LanguageId, LanguageMatcher,
-    LanguageServerName, LspAdapter, ManifestName, PLAIN_TEXT, ToolchainLister,
+    LanguageServerName, LspAdapter, ManifestName, PLAIN_TEXT, ToolchainLister, TreeSitterGrammar,
     available_languages::AvailableLanguages, language_settings::all_language_settings,
-    TreeSitterGrammar, load_wasm_grammar, task_context::ContextProvider,
+    load_wasm_grammar, task_context::ContextProvider,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, HashMap, HashSet, hash_map};
@@ -134,7 +134,20 @@ enum AvailableGrammar {
         Vec<oneshot::Sender<Result<TreeSitterGrammar, Arc<anyhow::Error>>>>,
     ),
     Unloaded(PathBuf),
+    /// In a browser: a grammar of the web client's bundle, which `loader` downloads and links.
+    #[cfg(target_family = "wasm")]
+    Bundled(Arc<dyn BundledGrammarLoader>),
     LoadFailed(Arc<anyhow::Error>),
+}
+
+/// Loads the grammars that the web client bundles: see
+/// [`LanguageRegistry::register_bundled_grammars`].
+#[cfg(target_family = "wasm")]
+pub trait BundledGrammarLoader: Send + Sync {
+    /// Downloads the grammar `name`, checks it, and links it on the browser's main thread,
+    /// whose WebAssembly compilations must be asynchronous. The grammar it resolves to links
+    /// itself on any other thread that parses with it.
+    fn load(&self, name: Arc<str>) -> BoxFuture<'static, Result<TreeSitterGrammar>>;
 }
 
 #[derive(Debug)]
@@ -545,6 +558,22 @@ impl LanguageRegistry {
         );
     }
 
+    /// Adds the grammars that the web client bundles, which `loader` loads when a language
+    /// first needs them. A browser links no grammar into the client's module: they are modules
+    /// of their own, downloaded when a file of their language opens.
+    #[cfg(target_family = "wasm")]
+    pub fn register_bundled_grammars(
+        &self,
+        names: impl IntoIterator<Item = Arc<str>>,
+        loader: Arc<dyn BundledGrammarLoader>,
+    ) {
+        self.state.write().grammars.extend(
+            names
+                .into_iter()
+                .map(|name| (name, AvailableGrammar::Bundled(loader.clone()))),
+        );
+    }
+
     /// Adds paths to WASM grammar files, which can be loaded if needed.
     pub fn register_wasm_grammars(&self, grammars: Vec<(Arc<str>, PathBuf)>) {
         if grammars.is_empty() {
@@ -951,12 +980,12 @@ impl LanguageRegistry {
                 }
                 AvailableGrammar::Unloaded(wasm_path) => {
                     log::trace!("start loading grammar {name:?}");
-                    let this = self.clone();
                     let wasm_path = wasm_path.clone();
                     *grammar = AvailableGrammar::Loading(wasm_path.clone(), vec![tx]);
-                    self.executor
-                        .spawn(async move {
-                            let grammar_result = maybe!({
+                    let load = {
+                        let wasm_path = wasm_path.clone();
+                        async move {
+                            maybe!({
                                 let wasm_bytes = std::fs::read(&wasm_path)?;
                                 let grammar_name = wasm_path
                                     .file_stem()
@@ -964,22 +993,18 @@ impl LanguageRegistry {
                                     .context("invalid grammar filename")?;
                                 load_wasm_grammar(grammar_name, &wasm_bytes)
                             })
-                            .map_err(Arc::new);
-
-                            let value = match &grammar_result {
-                                Ok(grammar) => AvailableGrammar::Loaded(wasm_path, grammar.clone()),
-                                Err(error) => AvailableGrammar::LoadFailed(error.clone()),
-                            };
-
-                            log::trace!("finish loading grammar {name:?}");
-                            let old_value = this.state.write().grammars.insert(name, value);
-                            if let Some(AvailableGrammar::Loading(_, txs)) = old_value {
-                                for tx in txs {
-                                    tx.send(grammar_result.clone()).ok();
-                                }
-                            }
-                        })
-                        .detach();
+                        }
+                        .boxed()
+                    };
+                    self.finish_loading_grammar(name, wasm_path, load);
+                }
+                #[cfg(target_family = "wasm")]
+                AvailableGrammar::Bundled(loader) => {
+                    log::trace!("start loading bundled grammar {name:?}");
+                    let load = loader.load(name.clone());
+                    let path = PathBuf::from(name.as_ref());
+                    *grammar = AvailableGrammar::Loading(path.clone(), vec![tx]);
+                    self.finish_loading_grammar(name, path, load);
                 }
             }
         } else {
@@ -988,6 +1013,34 @@ impl LanguageRegistry {
         }
 
         async move { rx.await?.map_err(|e| anyhow!(e)) }
+    }
+
+    /// Loads a grammar on the background executor, then answers those who wait for it.
+    fn finish_loading_grammar(
+        self: &Arc<Self>,
+        name: Arc<str>,
+        path: PathBuf,
+        load: BoxFuture<'static, Result<TreeSitterGrammar>>,
+    ) {
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                let grammar_result = load.await.map_err(Arc::new);
+
+                let value = match &grammar_result {
+                    Ok(grammar) => AvailableGrammar::Loaded(path, grammar.clone()),
+                    Err(error) => AvailableGrammar::LoadFailed(error.clone()),
+                };
+
+                log::trace!("finish loading grammar {name:?}");
+                let old_value = this.state.write().grammars.insert(name, value);
+                if let Some(AvailableGrammar::Loading(_, txs)) = old_value {
+                    for tx in txs {
+                        tx.send(grammar_result.clone()).ok();
+                    }
+                }
+            })
+            .detach();
     }
 
     pub fn to_vec(&self) -> Vec<Arc<Language>> {
