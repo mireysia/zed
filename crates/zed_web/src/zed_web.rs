@@ -343,14 +343,17 @@ mod tests {
     use settings::Settings as _;
 
     /// `inventory` registers the settings of each crate that the module links. The project's are
-    /// read as soon as the session opens it: a missing one would only show then, as a panic.
+    /// read as soon as the session opens it, the editor's when a file opens: a missing one would
+    /// only show then, as a panic.
     #[gpui::test]
-    fn the_settings_of_the_project_are_registered(cx: &mut gpui::TestAppContext) {
+    fn the_settings_of_the_project_and_the_editor_are_registered(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::init(cx).expect("the web client initializes");
             project::project_settings::ProjectSettings::get_global(cx);
             worktree::WorktreeSettings::get_global(cx);
             language::language_settings::AllLanguageSettings::get_global(cx);
+            editor::EditorSettings::get_global(cx);
+            workspace::WorkspaceSettings::get_global(cx);
         });
     }
 }
