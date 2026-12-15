@@ -19,7 +19,7 @@ use std::{
     fmt, iter,
     ops::{ControlFlow, Deref, DerefMut, Range},
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{self, AtomicUsize},
     },
     time::Duration,
@@ -51,10 +51,12 @@ pub struct SyntaxSnapshot {
 
 // Dropping deep treesitter Trees can be quite slow due to deallocating lots of memory.
 // To avoid blocking the main thread, we offload the drop operation to a background thread.
+// A browser can't start a thread of its own: there, trees are dropped in place.
+#[cfg(not(target_family = "wasm"))]
 impl Drop for SyntaxSnapshot {
     fn drop(&mut self) {
-        static DROP_TX: LazyLock<std::sync::mpsc::Sender<SumTree<SyntaxLayerEntry>>> =
-            LazyLock::new(|| {
+        static DROP_TX: std::sync::LazyLock<std::sync::mpsc::Sender<SumTree<SyntaxLayerEntry>>> =
+            std::sync::LazyLock::new(|| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::Builder::new()
                     .name("SyntaxSnapshot::drop".into())
