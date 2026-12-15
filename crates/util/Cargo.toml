@@ -23,6 +23,7 @@ debug-embed = ["rust-embed/debug-embed"]
 anyhow.workspace = true
 collections.workspace = true
 dunce.workspace = true
+futures.workspace = true
 globset.workspace = true
 itertools.workspace = true
 rand = { workspace = true, optional = true }
@@ -31,6 +32,7 @@ rust-embed.workspace = true
 schemars = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+shlex.workspace = true
 tempfile = { workspace = true, optional = true }
 unicase.workspace = true
 url.workspace = true
@@ -45,8 +47,6 @@ path = { workspace = true, features = ["serde"] }
 rust-embed = { workspace = true, features = ["compression"] }
 async_zip.workspace = true
 futures-lite.workspace = true
-futures.workspace = true
-shlex.workspace = true
 smol.workspace = true
 async-fs.workspace = true
 walkdir.workspace = true
