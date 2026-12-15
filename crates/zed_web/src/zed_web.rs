@@ -168,6 +168,8 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     editor::init(cx);
     project_panel::init(cx);
     file_finder::init(cx);
+    // A browser has no dialog of its own (GPUI web's prompts return none): Zed's, in the window.
+    ui_prompt::init(cx);
     gallery::init(cx);
     Ok(())
 }

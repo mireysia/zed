@@ -23801,6 +23801,7 @@ dependencies = [
  "tree-sitter",
  "ui",
  "ui_input",
+ "ui_prompt",
  "unicode-segmentation",
  "util",
  "wasm-bindgen",

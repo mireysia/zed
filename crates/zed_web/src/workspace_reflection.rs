@@ -79,6 +79,9 @@ impl WorkspaceReflection {
             cx.observe_in(workspace, window, |this, _, window, cx| {
                 this.schedule_reflection(window, cx)
             }),
+            // A question that a key opens or answers, such as whether to save a closing tab,
+            // changes no entity that the reflection follows.
+            cx.observe_keystrokes(|this, _, window, cx| this.schedule_reflection(window, cx)),
         ];
         Self {
             workspace: workspace.downgrade(),
@@ -212,7 +215,7 @@ impl WorkspaceReflection {
         };
         let viewport_width = format!("{:.1}", f32::from(window.viewport_size().width));
         self.reflect_editor(&viewport_width, cx);
-        reflect_panes(&workspace, cx);
+        reflect_panes(&workspace, window.has_active_prompt(), cx);
         reflect_project_panel(&workspace, &viewport_width, cx);
         reflect_file_finder(&workspace, cx);
     }
@@ -359,8 +362,9 @@ impl WorkspaceReflection {
 }
 
 /// Mirrors every tab of every pane: its pane, its title, its file, whether it is its pane's
-/// active tab, and whether it has unsaved changes.
-fn reflect_panes(workspace: &Entity<Workspace>, cx: &App) {
+/// active tab, and whether it has unsaved changes; and whether the window asks a question, such
+/// as whether to save a tab that closes.
+fn reflect_panes(workspace: &Entity<Workspace>, prompt: bool, cx: &App) {
     let workspace = workspace.read(cx);
     let active_pane = workspace.active_pane().entity_id();
     let mut tabs = Vec::new();
@@ -392,6 +396,7 @@ fn reflect_panes(workspace: &Entity<Workspace>, cx: &App) {
         &[
             ("panes", workspace.panes().len().to_string()),
             ("active-pane", active_pane_index),
+            ("prompt", prompt.to_string()),
         ],
         &tabs,
     );
