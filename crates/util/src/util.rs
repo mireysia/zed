@@ -19,6 +19,7 @@ pub mod markdown;
 pub mod once;
 pub mod path_list;
 pub mod paths;
+pub mod poll;
 pub mod redact;
 pub mod schemars;
 pub mod serde;

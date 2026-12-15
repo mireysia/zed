@@ -6288,17 +6288,9 @@ fn block_with_timeout<T: Send + 'static, F: Future<Output = T> + Send + 'static>
         .block_with_timeout(budget, cx.background_spawn(future));
     #[cfg(target_family = "wasm")]
     {
-        let mut future = Box::pin(future);
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let started = Instant::now();
-        loop {
-            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return Ok(output);
-            }
-            if started.elapsed() >= budget {
-                return Err(cx.background_spawn(future));
-            }
-        }
+        util::poll::poll_in_place(future, || started.elapsed() < budget)
+            .map_err(|rest| cx.background_spawn(rest))
     }
 }
 

@@ -13471,13 +13471,5 @@ pub(crate) fn run_until_done<F: Future>(future: F) -> F::Output {
     #[cfg(not(target_family = "wasm"))]
     return gpui::block_on(future);
     #[cfg(target_family = "wasm")]
-    {
-        let mut future = std::pin::pin!(future);
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        loop {
-            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return output;
-            }
-        }
-    }
+    util::poll::poll_until_done(future)
 }
