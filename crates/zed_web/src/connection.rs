@@ -206,19 +206,13 @@ impl Render for ServerConnection {
             }
             _ => None,
         };
-        let colors = cx.theme().colors();
-
+        // An item of the status bar, laid out like Zed's own: the bar, or the window before the
+        // workspace, draws the background and the border.
         h_flex()
             .id("connection-status")
-            .w_full()
-            .flex_none()
-            .gap_2()
-            .px_2()
-            .py_1()
+            .min_w_0()
+            .gap_1p5()
             .font(ui_font)
-            .bg(colors.status_bar_background)
-            .border_t_1()
-            .border_color(colors.border)
             .child(Indicator::dot().color(color))
             .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
             .child(
@@ -341,7 +335,11 @@ impl Render for WebClientWindow {
                 h_flex()
                     .w_full()
                     .flex_none()
+                    .px_2()
+                    .py_1()
                     .bg(colors.status_bar_background)
+                    .border_t_1()
+                    .border_color(colors.border)
                     .child(div().flex_1().min_w_0().children(self.connection.clone())),
             )
     }

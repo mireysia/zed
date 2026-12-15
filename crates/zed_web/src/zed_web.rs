@@ -198,6 +198,15 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     file_finder::init(cx);
     terminal_view::init(cx);
     vim::init(cx);
+    // What the status bar's items open, as on desktop.
+    search::init(cx);
+    diagnostics::init(cx);
+    go_to_line::init(cx);
+    encoding_selector::init(cx);
+    language_selector::init(cx);
+    line_ending_selector::init(cx);
+    language_tools::init(cx);
+    which_key::init(cx);
     // A browser has no dialog of its own (GPUI web's prompts return none): Zed's, in the window.
     ui_prompt::init(cx);
     gallery::init(cx);
