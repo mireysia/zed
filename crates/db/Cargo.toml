@@ -21,6 +21,7 @@ gpui.workspace = true
 indoc.workspace = true
 inventory.workspace = true
 log.workspace = true
+parking_lot.workspace = true
 paths.workspace = true
 release_channel.workspace = true
 sqlez.workspace = true

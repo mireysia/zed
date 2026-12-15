@@ -4764,6 +4764,7 @@ dependencies = [
  "indoc",
  "inventory",
  "log",
+ "parking_lot",
  "paths",
  "release_channel",
  "sqlez",

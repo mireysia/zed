@@ -1,10 +1,13 @@
 //! The part of SQLite's C API that `sqlez` calls, for a browser, where SQLite isn't built:
 //! `libsqlite3-sys` compiles SQLite against a C library that `wasm32-unknown-unknown` doesn't
-//! have. Opening a database fails, so a connection never exists and the other functions are
-//! never reached with one: they report a misuse.
+//! have.
 //!
-//! The web client keeps no state of its own in a database. Editors outside a workspace never
-//! query one, and the workspace's state will live on the server.
+//! It is a database that holds nothing: every database opens, every statement prepares and runs
+//! to completion without a row, every binding succeeds, and nothing is kept. Zed's code that
+//! reads and writes its state (the workspace's, the editors') runs unchanged in a browser, and
+//! finds what a new profile would: nothing. The workspace's state will live on the server; until
+//! then, the web client keeps what must outlive a write within a page (its key-value store) in
+//! memory, see the `db` crate.
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
@@ -20,7 +23,6 @@ pub type sqlite3_callback =
     Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>;
 
 pub const SQLITE_OK: c_int = 0;
-pub const SQLITE_CANTOPEN: c_int = 14;
 pub const SQLITE_MISUSE: c_int = 21;
 pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
@@ -36,7 +38,9 @@ pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 pub const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 pub const SQLITE_OPEN_NOMUTEX: c_int = 0x0000_8000;
 
-const NO_SQLITE: &std::ffi::CStr = c"SQLite is not available in the browser";
+const NOT_AN_ERROR: &std::ffi::CStr = c"not an error";
+/// What `sqlite3_sql` reports, for error messages: the statement's text isn't kept.
+const NO_TEXT: &std::ffi::CStr = c"(a statement of the browser's database, which holds nothing)";
 
 #[allow(non_snake_case)]
 pub fn SQLITE_TRANSIENT() -> sqlite3_destructor_type {
@@ -49,17 +53,18 @@ pub unsafe fn sqlite3_open_v2(
     _flags: c_int,
     _vfs: *const c_char,
 ) -> c_int {
+    // A handle that is never dereferenced: no function here reads through it.
     // SAFETY: the caller passes a valid pointer, as SQLite requires.
-    unsafe { *database = std::ptr::null_mut() };
-    SQLITE_CANTOPEN
+    unsafe { *database = std::ptr::NonNull::dangling().as_ptr() };
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_errcode(_database: *mut sqlite3) -> c_int {
-    SQLITE_CANTOPEN
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_errmsg(_database: *mut sqlite3) -> *const c_char {
-    NO_SQLITE.as_ptr()
+    NOT_AN_ERROR.as_ptr()
 }
 
 pub unsafe fn sqlite3_error_offset(_database: *mut sqlite3) -> c_int {
@@ -67,11 +72,11 @@ pub unsafe fn sqlite3_error_offset(_database: *mut sqlite3) -> c_int {
 }
 
 pub unsafe fn sqlite3_extended_result_codes(_database: *mut sqlite3, _on: c_int) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_busy_timeout(_database: *mut sqlite3, _milliseconds: c_int) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_close(_database: *mut sqlite3) -> c_int {
@@ -89,26 +94,28 @@ pub unsafe fn sqlite3_exec(
         // SAFETY: checked for null; SQLite's callers pass a valid pointer or null.
         unsafe { *error_message = std::ptr::null_mut() };
     }
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
+/// Prepares the whole text as one statement, which `sqlite3_step` then runs to completion.
 pub unsafe fn sqlite3_prepare_v2(
     _database: *mut sqlite3,
-    _sql: *const c_char,
+    sql: *const c_char,
     _length: c_int,
     statement: *mut *mut sqlite3_stmt,
     tail: *mut *const c_char,
 ) -> c_int {
-    // SAFETY: the caller passes valid pointers or null, as SQLite requires.
+    // SAFETY: the caller passes a NUL-terminated text (`sqlez` passes no length) and valid
+    // pointers or null, as SQLite requires.
     unsafe {
         if !statement.is_null() {
-            *statement = std::ptr::null_mut();
+            *statement = std::ptr::NonNull::dangling().as_ptr();
         }
         if !tail.is_null() {
-            *tail = std::ptr::null();
+            *tail = sql.add(std::ffi::CStr::from_ptr(sql).count_bytes());
         }
     }
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_finalize(_statement: *mut sqlite3_stmt) -> c_int {
@@ -116,27 +123,30 @@ pub unsafe fn sqlite3_finalize(_statement: *mut sqlite3_stmt) -> c_int {
 }
 
 pub unsafe fn sqlite3_reset(_statement: *mut sqlite3_stmt) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_step(_statement: *mut sqlite3_stmt) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_DONE
 }
 
 pub unsafe fn sqlite3_sql(_statement: *mut sqlite3_stmt) -> *const c_char {
-    std::ptr::null()
+    NO_TEXT.as_ptr()
 }
 
+/// Every statement counts as reading, so that a connection that may not write runs it too: it
+/// changes nothing either way.
 pub unsafe fn sqlite3_stmt_readonly(_statement: *mut sqlite3_stmt) -> c_int {
-    0
+    1
 }
 
+/// As many as the caller binds: the text, and so its parameters, aren't kept.
 pub unsafe fn sqlite3_bind_parameter_count(_statement: *mut sqlite3_stmt) -> c_int {
-    0
+    c_int::MAX
 }
 
 pub unsafe fn sqlite3_bind_null(_statement: *mut sqlite3_stmt, _index: c_int) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_bind_int(
@@ -144,7 +154,7 @@ pub unsafe fn sqlite3_bind_int(
     _index: c_int,
     _value: c_int,
 ) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_bind_int64(
@@ -152,7 +162,7 @@ pub unsafe fn sqlite3_bind_int64(
     _index: c_int,
     _value: sqlite3_int64,
 ) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_bind_double(
@@ -160,7 +170,7 @@ pub unsafe fn sqlite3_bind_double(
     _index: c_int,
     _value: f64,
 ) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_bind_text(
@@ -170,7 +180,7 @@ pub unsafe fn sqlite3_bind_text(
     _length: c_int,
     _destructor: sqlite3_destructor_type,
 ) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_bind_blob(
@@ -180,7 +190,7 @@ pub unsafe fn sqlite3_bind_blob(
     _length: c_int,
     _destructor: sqlite3_destructor_type,
 ) -> c_int {
-    SQLITE_MISUSE
+    SQLITE_OK
 }
 
 pub unsafe fn sqlite3_column_type(_statement: *mut sqlite3_stmt, _column: c_int) -> c_int {

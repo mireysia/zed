@@ -1,4 +1,5 @@
 pub mod kvp;
+pub mod memory_kvp;
 pub mod query;
 
 // Re-export
@@ -92,6 +93,31 @@ impl AppDatabase {
             panic!("database not initialized")
         }
     }
+}
+
+/// The name of the browser's database, in its errors.
+#[cfg(target_family = "wasm")]
+const BROWSER_DB_NAME: &str = "browser";
+
+/// Sets up the database of a browser, which holds nothing (see `sqlez`), without migrations or
+/// waiting, and the key-value store that keeps the page's keys in memory. Called on the main
+/// thread before any worker queries the database: the write queue is set up here, in a lazy
+/// static of std, which a worker must not initialize while the main thread waits for it.
+#[cfg(target_family = "wasm")]
+pub fn init_browser(cx: &mut App) {
+    use sqlez::thread_safe_connection::locking_queue;
+
+    // Writes run in place, under a `parking_lot` mutex: a browser can't start the thread of the
+    // default write queue.
+    cx.set_global(AppDatabase(ThreadSafeConnection::new(
+        BROWSER_DB_NAME,
+        false,
+        None,
+        Some(locking_queue()),
+    )));
+    cx.set_global(kvp::GlobalBrowserKeyValueStore(
+        kvp::KeyValueStore::in_memory(),
+    ));
 }
 
 fn topological_sort<'a>(registrations: &[&'a DomainMigration]) -> Vec<&'a DomainMigration> {

@@ -1,3 +1,4 @@
+#[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
 use gpui::App;
 use sqlez_macros::sql;
@@ -9,11 +10,65 @@ use crate::{
     write_and_log,
 };
 
+#[cfg(not(target_family = "wasm"))]
 pub struct KeyValueStore(crate::sqlez::thread_safe_connection::ThreadSafeConnection);
 
+/// In a browser, whose database holds nothing (see `sqlez`), the keys live in memory for the life
+/// of the page: see [`crate::memory_kvp`].
+#[cfg(target_family = "wasm")]
+#[derive(Clone)]
+pub struct KeyValueStore(crate::memory_kvp::MemoryKeyValueStore);
+
+#[cfg(not(target_family = "wasm"))]
 impl KeyValueStore {
     pub fn from_app_db(db: &crate::AppDatabase) -> Self {
         Self(db.0.clone())
+    }
+}
+
+/// The store of the page, which `crate::init_browser` sets.
+#[cfg(target_family = "wasm")]
+pub(crate) struct GlobalBrowserKeyValueStore(pub(crate) KeyValueStore);
+
+#[cfg(target_family = "wasm")]
+impl gpui::Global for GlobalBrowserKeyValueStore {}
+
+#[cfg(target_family = "wasm")]
+impl KeyValueStore {
+    pub(crate) fn in_memory() -> Self {
+        Self(crate::memory_kvp::MemoryKeyValueStore::default())
+    }
+
+    pub fn global(cx: &App) -> Self {
+        match cx.try_global::<GlobalBrowserKeyValueStore>() {
+            Some(store) => store.0.clone(),
+            None => {
+                util::debug_panic!("the browser's key-value store is not initialized");
+                // What it writes is lost with it, as with a database that holds nothing.
+                Self::in_memory()
+            }
+        }
+    }
+
+    pub fn read_kvp(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.0.read(None, key))
+    }
+
+    pub async fn write_kvp(&self, key: String, value: String) -> anyhow::Result<()> {
+        self.0.write(None, key, value);
+        Ok(())
+    }
+
+    pub async fn delete_kvp(&self, key: String) -> anyhow::Result<()> {
+        self.0.delete(None, key);
+        Ok(())
+    }
+
+    pub fn scoped<'a>(&'a self, namespace: &'a str) -> ScopedKeyValueStore<'a> {
+        ScopedKeyValueStore {
+            store: self,
+            namespace,
+        }
     }
 }
 
@@ -38,6 +93,7 @@ impl Domain for KeyValueStore {
     ];
 }
 
+#[cfg(not(target_family = "wasm"))]
 crate::static_connection!(KeyValueStore, []);
 
 pub trait Dismissable {
@@ -62,6 +118,7 @@ pub trait Dismissable {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl KeyValueStore {
     query! {
         pub fn read_kvp(key: &str) -> Result<Option<String>> {
@@ -99,6 +156,29 @@ pub struct ScopedKeyValueStore<'a> {
     namespace: &'a str,
 }
 
+#[cfg(target_family = "wasm")]
+impl ScopedKeyValueStore<'_> {
+    pub fn read(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.store.0.read(Some(self.namespace), key))
+    }
+
+    pub async fn write(&self, key: String, value: String) -> anyhow::Result<()> {
+        self.store.0.write(Some(self.namespace), key, value);
+        Ok(())
+    }
+
+    pub async fn delete(&self, key: String) -> anyhow::Result<()> {
+        self.store.0.delete(Some(self.namespace), key);
+        Ok(())
+    }
+
+    pub async fn delete_all(&self) -> anyhow::Result<()> {
+        self.store.0.delete_namespace(self.namespace);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl ScopedKeyValueStore<'_> {
     pub fn read(&self, key: &str) -> anyhow::Result<Option<String>> {
         self.store.select_row_bound::<(&str, &str), String>(
