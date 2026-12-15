@@ -306,6 +306,8 @@ impl ActiveSession {
 /// as on desktop.
 fn languages(grammars: Option<GrammarManifest>, cx: &mut App) -> Arc<LanguageRegistry> {
     let languages = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
+    #[cfg(feature = "multithreaded")]
+    language::drop_syntax_trees_in_background(cx.background_executor().clone());
     crate::languages::register(&languages);
     if let Some(grammars) = grammars {
         crate::grammar_loader::register(&languages, grammars, cx);

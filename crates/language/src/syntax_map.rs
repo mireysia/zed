@@ -51,7 +51,6 @@ pub struct SyntaxSnapshot {
 
 // Dropping deep treesitter Trees can be quite slow due to deallocating lots of memory.
 // To avoid blocking the main thread, we offload the drop operation to a background thread.
-// A browser can't start a thread of its own: there, trees are dropped in place.
 #[cfg(not(target_family = "wasm"))]
 impl Drop for SyntaxSnapshot {
     fn drop(&mut self) {
@@ -65,19 +64,80 @@ impl Drop for SyntaxSnapshot {
                 tx
             });
         // This does allocate a new Arc, but it's cheap and avoids blocking the main thread without needing to use an `Option` or `MaybeUninit`.
-        let _ = DROP_TX.send(std::mem::replace(
-            &mut self.layers,
-            SumTree::from_summary(SyntaxLayerSummary {
-                min_depth: Default::default(),
-                max_depth: Default::default(),
-                // Deliberately bogus anchors, doesn't matter in this context
-                range: Anchor::min_min_range_for_buffer(BufferId::new(1).unwrap()),
-                last_layer_range: Anchor::min_min_range_for_buffer(BufferId::new(1).unwrap()),
-                last_layer_language: Default::default(),
-                contains_unknown_injections: Default::default(),
-                contains_wrap_characters: Default::default(),
-            }),
-        ));
+        let _ = DROP_TX.send(std::mem::replace(&mut self.layers, empty_layers()));
+    }
+}
+
+/// Layers that hold nothing, to take a snapshot's layers away before it drops.
+fn empty_layers() -> SumTree<SyntaxLayerEntry> {
+    SumTree::from_summary(SyntaxLayerSummary {
+        min_depth: Default::default(),
+        max_depth: Default::default(),
+        // Deliberately bogus anchors, doesn't matter in this context
+        range: Anchor::min_min_range_for_buffer(BufferId::new(1).unwrap()),
+        last_layer_range: Anchor::min_min_range_for_buffer(BufferId::new(1).unwrap()),
+        last_layer_language: Default::default(),
+        contains_unknown_injections: Default::default(),
+        contains_wrap_characters: Default::default(),
+    })
+}
+
+/// A browser can't start a thread of its own. In one whose background tasks run on workers, trees
+/// are dropped by a background task, see [`drop_syntax_trees_in_background`]; otherwise, in
+/// place.
+#[cfg(target_family = "wasm")]
+impl Drop for SyntaxSnapshot {
+    fn drop(&mut self) {
+        if let Some(queue) = DROP_QUEUE.get() {
+            queue.push(std::mem::replace(&mut self.layers, empty_layers()));
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+static DROP_QUEUE: util::once::OnceLock<DropQueue> = util::once::OnceLock::new();
+
+/// The layers waiting to be dropped, and the executor whose task drops them, one task for every
+/// batch.
+#[cfg(target_family = "wasm")]
+struct DropQueue {
+    executor: gpui::BackgroundExecutor,
+    pending: parking_lot::Mutex<Vec<SumTree<SyntaxLayerEntry>>>,
+}
+
+#[cfg(target_family = "wasm")]
+impl DropQueue {
+    fn push(&self, layers: SumTree<SyntaxLayerEntry>) {
+        let mut pending = self.pending.lock();
+        let first = pending.is_empty();
+        pending.push(layers);
+        drop(pending);
+        if first {
+            self.executor
+                .spawn(async {
+                    if let Some(queue) = DROP_QUEUE.get() {
+                        let layers = std::mem::take(&mut *queue.pending.lock());
+                        drop(layers);
+                    }
+                })
+                .detach();
+        }
+    }
+}
+
+/// Drops the syntax trees that snapshots release on `executor`'s background tasks, which a
+/// multithreaded web client runs on workers. A reparse on another worker than the previous one
+/// can't reuse the old tree, which language bindings tie to the thread that loaded the grammar:
+/// the main thread would then free the whole previous tree at every keystroke (about 10 ms for
+/// the biggest files of a large repository), under the allocator's global lock.
+#[cfg(target_family = "wasm")]
+pub fn drop_syntax_trees_in_background(executor: gpui::BackgroundExecutor) {
+    let queue = DropQueue {
+        executor,
+        pending: parking_lot::Mutex::default(),
+    };
+    if DROP_QUEUE.set(queue).is_err() {
+        log::warn!("syntax trees are already dropped in the background");
     }
 }
 
