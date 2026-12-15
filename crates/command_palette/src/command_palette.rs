@@ -690,11 +690,22 @@ impl PickerDelegate for CommandPaletteDelegate {
             return true;
         };
 
-        match cx
+        #[cfg(not(target_family = "wasm"))]
+        let matches = cx
             .foreground_executor()
             .block_with_timeout(duration, rx.clone().recv())
-        {
-            Ok(Some((commands, matches, interceptor_result))) => {
+            .ok()
+            .flatten();
+        // A browser's main thread can't wait: the matches are taken if they are already there,
+        // and otherwise arrive with the task of `update_matches`, as they do here after the
+        // timeout.
+        #[cfg(target_family = "wasm")]
+        let matches = {
+            let _ = duration;
+            futures::FutureExt::now_or_never(rx.clone().recv()).flatten()
+        };
+        match matches {
+            Some((commands, matches, interceptor_result)) => {
                 self.matches_updated(query, commands, matches, interceptor_result, cx);
                 true
             }

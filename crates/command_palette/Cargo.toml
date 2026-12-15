@@ -36,6 +36,10 @@ telemetry.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 
+# Takes the matches in a browser if they are already there: see `finalize_update_matches`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+futures.workspace = true
+
 [dev-dependencies]
 
 db = { workspace = true, features = ["test-support"] }
