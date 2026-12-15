@@ -1966,6 +1966,7 @@ impl Workspace {
 
                 project::Event::ResourceApproval(request) => {
                     let host = match this.project.read(cx).remote_connection_options(cx) {
+                        #[cfg(not(target_family = "wasm"))]
                         Some(RemoteConnectionOptions::Ssh(options)) => {
                             Some(options.connection_string().into())
                         }
@@ -11589,13 +11590,16 @@ fn matches_remote_location(
     requested: &RemoteConnectionOptions,
 ) -> bool {
     match (connection, requested) {
+        #[cfg(not(target_family = "wasm"))]
         (RemoteConnectionOptions::Ssh(_), RemoteConnectionOptions::Ssh(_)) => {
             connection.identity() == requested.identity()
         }
+        #[cfg(not(target_family = "wasm"))]
         (RemoteConnectionOptions::Wsl(connection), RemoteConnectionOptions::Wsl(requested)) => {
             // The WSL username is not consistently populated in the workspace location, so ignore it for now.
             connection.distro_name == requested.distro_name
         }
+        #[cfg(not(target_family = "wasm"))]
         (
             RemoteConnectionOptions::Docker(connection),
             RemoteConnectionOptions::Docker(requested),
@@ -11608,6 +11612,8 @@ fn matches_remote_location(
         (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
             connection.id == requested.id
         }
+        // A browser only has WebTransport connections.
+        #[cfg_attr(target_family = "wasm", allow(unreachable_patterns))]
         _ => false,
     }
 }
@@ -11625,6 +11631,7 @@ fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &A
             }
 
             match (connection, *requested) {
+                #[cfg(not(target_family = "wasm"))]
                 (
                     RemoteConnectionOptions::Ssh(options),
                     RemoteConnectionOptions::Ssh(requested_options),
@@ -11634,6 +11641,7 @@ fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &A
                     options.args.as_deref().unwrap_or_default()
                         == requested_options.args.as_deref().unwrap_or_default()
                 }
+                #[cfg(not(target_family = "wasm"))]
                 (
                     RemoteConnectionOptions::Docker(options),
                     RemoteConnectionOptions::Docker(requested_options),

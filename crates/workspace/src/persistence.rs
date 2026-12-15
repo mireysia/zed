@@ -28,10 +28,9 @@ use project::{
 };
 
 use language::{LanguageName, Toolchain, ToolchainScope};
-use remote::{
-    DockerConnectionOptions, RemoteConnectionIdentity, RemoteConnectionOptions,
-    SshConnectionOptions, WebTransportConnectionOptions, WslConnectionOptions,
-};
+#[cfg(not(target_family = "wasm"))]
+use remote::{DockerConnectionOptions, SshConnectionOptions, WslConnectionOptions};
+use remote::{RemoteConnectionIdentity, RemoteConnectionOptions, WebTransportConnectionOptions};
 use serde::{Deserialize, Serialize};
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
@@ -1764,6 +1763,9 @@ impl WorkspaceDb {
             .await
     }
 
+    // In a browser, only WebTransport connections exist: the fields that SSH, WSL and Docker
+    // connections set stay empty.
+    #[cfg_attr(target_family = "wasm", allow(unused_mut, unused_assignments))]
     fn get_or_create_remote_connection_internal(
         this: &Connection,
         options: &RemoteConnectionOptions,
@@ -1776,20 +1778,23 @@ impl WorkspaceDb {
         let mut name = None;
         let mut container_id = None;
         let mut use_podman = None;
-        let mut remote_env = None;
+        let mut remote_env: Option<String> = None;
 
         match options {
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Ssh(options) => {
                 kind = RemoteConnectionKind::Ssh;
                 host = Some(options.host.to_cow());
                 port = options.port;
                 user = options.username.as_deref().map(Cow::Borrowed);
             }
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Wsl(options) => {
                 kind = RemoteConnectionKind::Wsl;
                 distro = Some(options.distro_name.as_str());
                 user = options.user.as_deref().map(Cow::Borrowed);
             }
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionOptions::Docker(options) => {
                 kind = RemoteConnectionKind::Docker;
                 container_id = Some(options.container_id.as_str());
@@ -2052,6 +2057,9 @@ impl WorkspaceDb {
         .context("invalid remote_connection row")
     }
 
+    // In a browser, only WebTransport connections exist, which don't read the fields of SSH, WSL
+    // and Docker connections.
+    #[cfg_attr(target_family = "wasm", allow(unused_variables))]
     fn remote_connection_from_row(
         kind: String,
         host: Option<String>,
@@ -2064,16 +2072,24 @@ impl WorkspaceDb {
         remote_env: Option<String>,
     ) -> Option<RemoteConnectionOptions> {
         match RemoteConnectionKind::deserialize(&kind)? {
+            // A browser only connects over WebTransport.
+            #[cfg(target_family = "wasm")]
+            RemoteConnectionKind::Wsl
+            | RemoteConnectionKind::Ssh
+            | RemoteConnectionKind::Docker => None,
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionKind::Wsl => Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
                 distro_name: distro?,
                 user: user,
             })),
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionKind::Ssh => Some(RemoteConnectionOptions::Ssh(SshConnectionOptions {
                 host: host?.into(),
                 port,
                 username: user,
                 ..Default::default()
             })),
+            #[cfg(not(target_family = "wasm"))]
             RemoteConnectionKind::Docker => {
                 let remote_env: BTreeMap<String, String> =
                     serde_json::from_str(&remote_env?).ok()?;
