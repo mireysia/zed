@@ -198,6 +198,7 @@ dependencies = [
  "smallvec",
  "ui",
  "util",
+ "web-time",
  "workspace",
 ]
 

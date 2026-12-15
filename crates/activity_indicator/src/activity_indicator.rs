@@ -1,5 +1,8 @@
+#[cfg(not(target_family = "wasm"))]
 use auto_update::DismissMessage;
+// The clock of the project's jobs: std's natively, the browser's in wasm, where std's panics.
 use editor::Editor;
+#[cfg(not(target_family = "wasm"))]
 use extension_host::{ExtensionOperation, ExtensionStore};
 use futures::StreamExt;
 use gpui::{
@@ -14,15 +17,10 @@ use project::{
     git_store::{GitStoreEvent, Repository},
 };
 use smallvec::SmallVec;
-use std::{
-    cmp::Reverse,
-    collections::HashSet,
-    fmt::Write,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cmp::Reverse, collections::HashSet, fmt::Write, sync::Arc, time::Duration};
 use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::truncate_and_trailoff;
+use web_time::Instant;
 use workspace::{StatusItemView, Workspace, item::ItemHandle};
 
 const GIT_OPERATION_DELAY: Duration = Duration::from_millis(0);
@@ -33,6 +31,17 @@ actions!(
     [
         /// Displays error messages from language servers in the status bar.
         ShowErrorMessage
+    ]
+);
+
+// Desktop dismisses the indicator's message with auto-update's action, which a browser doesn't
+// have: the same action, here.
+#[cfg(target_family = "wasm")]
+actions!(
+    auto_update,
+    [
+        /// Dismisses the message shown in the status bar.
+        DismissMessage
     ]
 );
 
@@ -474,7 +483,7 @@ impl ActivityIndicator {
 
         // Show any long-running fs command
         for fs_job in &self.fs_jobs {
-            if Instant::now().duration_since(fs_job.start) >= GIT_OPERATION_DELAY {
+            if fs_job.start.elapsed() >= GIT_OPERATION_DELAY {
                 return Some(Content {
                     icon: ActivityIcon::LoadingSpinner,
                     message: fs_job.message.clone().into(),
@@ -662,37 +671,7 @@ impl ActivityIndicator {
         }
 
         // Show any extension installation info.
-        if let Some(extension_store) =
-            ExtensionStore::try_global(cx).map(|extension_store| extension_store.read(cx))
-            && let Some((extension_id, operation)) =
-                extension_store.outstanding_operations().iter().next()
-        {
-            let (message, icon) = match operation {
-                ExtensionOperation::Install => (
-                    format!("Installing {extension_id} extension…"),
-                    ActivityIcon::LoadingSpinner,
-                ),
-                ExtensionOperation::Upgrade => (
-                    format!("Updating {extension_id} extension…"),
-                    ActivityIcon::Icon(IconName::Download),
-                ),
-                ExtensionOperation::Remove => (
-                    format!("Removing {extension_id} extension…"),
-                    ActivityIcon::LoadingSpinner,
-                ),
-            };
-
-            return Some(Content {
-                icon,
-                message,
-                on_click: Some(Arc::new(|this, window, cx| {
-                    this.dismiss_message(&Default::default(), window, cx)
-                })),
-                tooltip_message: None,
-            });
-        }
-
-        None
+        extension_operation_content(cx)
     }
 
     fn deferred_scan_content(&mut self, cx: &mut Context<Self>) -> Option<Content> {
@@ -865,4 +844,45 @@ impl StatusItemView for ActivityIndicator {
         // Activity indicator auto-hides when there's no work to display.
         None
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn extension_operation_content(cx: &App) -> Option<Content> {
+    if let Some(extension_store) =
+        ExtensionStore::try_global(cx).map(|extension_store| extension_store.read(cx))
+        && let Some((extension_id, operation)) =
+            extension_store.outstanding_operations().iter().next()
+    {
+        let (message, icon) = match operation {
+            ExtensionOperation::Install => (
+                format!("Installing {extension_id} extension…"),
+                ActivityIcon::LoadingSpinner,
+            ),
+            ExtensionOperation::Upgrade => (
+                format!("Updating {extension_id} extension…"),
+                ActivityIcon::Icon(IconName::Download),
+            ),
+            ExtensionOperation::Remove => (
+                format!("Removing {extension_id} extension…"),
+                ActivityIcon::LoadingSpinner,
+            ),
+        };
+
+        return Some(Content {
+            icon,
+            message,
+            on_click: Some(Arc::new(|this, window, cx| {
+                this.dismiss_message(&Default::default(), window, cx)
+            })),
+            tooltip_message: None,
+        });
+    }
+
+    None
+}
+
+/// A browser installs no extension: the server's extension host does.
+#[cfg(target_family = "wasm")]
+fn extension_operation_content(_: &App) -> Option<Content> {
+    None
 }
