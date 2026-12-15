@@ -25,7 +25,8 @@ pub use path::PathStyle;
 /// client's virtual file system, which starts at the root.
 #[cfg(target_family = "wasm")]
 pub fn home_dir() -> &'static PathBuf {
-    static HOME_DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| PathBuf::from("/"));
+    static HOME_DIR: crate::once::LazyLock<PathBuf> =
+        crate::once::LazyLock::new(|| PathBuf::from("/"));
     &HOME_DIR
 }
 

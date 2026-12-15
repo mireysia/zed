@@ -2,8 +2,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
-
+use util::once::{LazyLock, OnceLock};
 use util::paths::SanitizedPath;
 pub use util::paths::home_dir;
 use util::rel_path::RelPath;

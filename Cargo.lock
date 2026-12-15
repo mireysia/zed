@@ -20296,6 +20296,7 @@ dependencies = [
  "log",
  "mach2 0.6.0",
  "nix 0.30.1",
+ "once_cell",
  "path",
  "percent-encoding",
  "rand 0.9.4",
