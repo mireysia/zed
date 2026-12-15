@@ -10,8 +10,13 @@
 
 <bundle> is a directory that script/build-web wrote, such as target/web/release. The budget
 counts the module as browsers download it: compressed with brotli.
+
+ZED_WEB_SIZE_CHECK=report turns the failures of `check` into warnings, for a bundle known to be
+over its budget that must still be built and tested, as while the web client is ported ahead of
+the work that will bring it back under its budget. Nothing changes without it.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -97,6 +102,10 @@ def check(bundle):
             f"note: the module shrank by {1 - size / reference:.1%}: lower its reference to "
             f"{size} to keep the guard tight"
         )
+    if failures and os.environ.get("ZED_WEB_SIZE_CHECK") == "report":
+        for failure in failures:
+            print(f"warning: {failure} (ZED_WEB_SIZE_CHECK=report)", file=sys.stderr)
+        return True
     for failure in failures:
         print(f"error: {failure}", file=sys.stderr)
     return not failures

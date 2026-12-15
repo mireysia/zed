@@ -22,7 +22,7 @@
 #
 # A release build fails when its module, compressed with brotli, is over the budget of
 # crates/zed_web/size-budget.toml, or grew past its reference: script/web-size then prints what
-# the module is made of.
+# the module is made of. ZED_WEB_SIZE_CHECK=report only warns (see script/web-size).
 #
 # Needs wasm-bindgen-cli at the exact version of the wasm-bindgen crate in Cargo.lock
 # (`cargo install wasm-bindgen-cli --version <version> --locked`), and in release binaryen,
