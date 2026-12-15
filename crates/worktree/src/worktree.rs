@@ -1,5 +1,10 @@
 mod ignore;
+#[cfg(target_family = "wasm")]
+mod scoped_web;
 mod worktree_settings;
+
+#[cfg(target_family = "wasm")]
+pub use scoped_web::{Scope, ScopedExt};
 
 use ::ignore::gitignore::{Gitignore, GitignoreBuilder};
 use anyhow::{Context as _, Result, anyhow};
@@ -507,6 +512,10 @@ impl Worktree {
         worktree_id: WorktreeId,
         cx: &mut AsyncApp,
     ) -> Result<Entity<Self>> {
+        // The web client's worktrees are its server's, which it replicates.
+        if cfg!(target_family = "wasm") {
+            anyhow::bail!("a browser has no local file system to scan");
+        }
         let abs_path = path.into();
         let metadata = fs
             .metadata(&abs_path)
@@ -602,8 +611,12 @@ impl Worktree {
                         entry.is_hidden = settings.is_path_hidden(path);
                     }
                 }
+                // Never reached in a browser, where `local` returns at once.
+                #[cfg(not(target_family = "wasm"))]
                 cx.foreground_executor()
                     .block_on(snapshot.insert_entry(entry, fs.as_ref()));
+                #[cfg(target_family = "wasm")]
+                drop(entry);
             }
 
             let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
@@ -6035,8 +6048,9 @@ impl BackgroundScanner {
         let (ignore_queue_tx, ignore_queue_rx) = async_channel::unbounded();
         {
             for (parent_abs_path, ignore_stack) in ignores_to_update {
+                // The queue is unbounded: this only fails once it is closed, as `send_blocking`.
                 ignore_queue_tx
-                    .send_blocking(UpdateIgnoreStatusJob {
+                    .try_send(UpdateIgnoreStatusJob {
                         abs_path: parent_abs_path,
                         ignore_stack,
                         ignore_queue: ignore_queue_tx.clone(),
