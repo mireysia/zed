@@ -34,6 +34,7 @@ use futures::{
     future::{self, BoxFuture, Shared},
     stream::{self, FuturesOrdered, FuturesUnordered},
 };
+use futures_lite::future::yield_now;
 use git::{
     BuildPermalinkParams, GitHostingProviderRegistry, Oid, RunHook,
     blame::Blame,
@@ -70,7 +71,6 @@ use rpc::{
 use serde::Deserialize;
 use settings::{GitDiffBaseSetting, Settings, SettingsLocation, SettingsStore, WorktreeId};
 use smallvec::SmallVec;
-use futures_lite::future::yield_now;
 use std::{
     cell::RefCell,
     cmp::Ordering,
@@ -86,7 +86,7 @@ use std::{
         Arc,
         atomic::{self, AtomicU64},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use sum_tree::{Edit, SumTree, TreeMap};
 use task::Shell;
@@ -97,6 +97,7 @@ use util::{
     post_inc,
     rel_path::RelPath,
 };
+use web_time::Instant;
 pub use worktree::is_submodule_git_dir;
 use worktree::{
     File, PathChange, PathKey, PathProgress, PathSummary, PathTarget, ProjectEntryId,
