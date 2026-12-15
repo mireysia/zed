@@ -41,7 +41,7 @@ use picker::{Picker, PickerDelegate};
 use project::{Project, ProjectPath, Search};
 use project::{SearchResults, search::SearchQuery, search::SearchResult};
 use settings::Settings;
-use smol::future::yield_now;
+use futures_lite::future::yield_now;
 use text::Anchor;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -1312,7 +1312,7 @@ async fn stream_results_to_picker(
             return Some(search_results);
         }
 
-        smol::future::yield_now().await;
+        futures_lite::future::yield_now().await;
     }
 
     // An empty stream never enters the loop above, leaving the previous results
