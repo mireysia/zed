@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 use futures::{AsyncWriteExt, TryFutureExt, try_join};
 use serde::{Deserialize, Serialize};
-use smol::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use std::ops::Range;
 use text::{LineEnding, Rope};
 use time::OffsetDateTime;
@@ -155,7 +155,7 @@ async fn run_git_blame(
             lines_read += 1;
 
             if lines_read % BLAME_PARSE_YIELD_INTERVAL == 0 {
-                smol::future::yield_now().await;
+                futures_lite::future::yield_now().await;
             }
         }
 

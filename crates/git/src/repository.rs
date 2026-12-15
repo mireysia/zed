@@ -11,14 +11,16 @@ use file_content::{ByteContent, decode_byte_header};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::io::BufWriter;
-use futures::{AsyncWriteExt, FutureExt as _, select_biased};
+#[cfg(not(target_family = "wasm"))]
+use futures::select_biased;
+use futures::{AsyncWriteExt, FutureExt as _};
 use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, SharedString, Task};
 use parking_lot::Mutex;
 use rope::Rope;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use smallvec::SmallVec;
-use smol::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use text::LineEnding;
 
 use std::borrow::Cow;
@@ -40,7 +42,9 @@ use util::rel_path::RelPath;
 use util::{ResultExt, paths};
 use uuid::Uuid;
 
-pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
+pub use askpass::{AskPassDelegate, AskPassResult};
+#[cfg(not(target_family = "wasm"))]
+pub use askpass::AskPassSession;
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 
@@ -159,7 +163,7 @@ impl CommitDataReader {
         executor: BackgroundExecutor,
         resolve: impl 'static + Send + Sync + Fn(Oid) -> Result<CommitData>,
     ) -> Self {
-        let (request_tx, request_rx) = smol::channel::bounded::<CommitDataRequest>(64);
+        let (request_tx, request_rx) = async_channel::bounded::<CommitDataRequest>(64);
         let resolve = Arc::new(resolve);
         let delay_executor = executor.clone();
         let task = executor.spawn(async move {
@@ -567,7 +571,7 @@ struct LoadedCommitObject {
     is_binary: bool,
 }
 
-async fn read_commit_blob<R: smol::io::AsyncBufRead + Unpin>(
+async fn read_commit_blob<R: futures_lite::io::AsyncBufRead + Unpin>(
     stdout: &mut R,
     info_line: &mut String,
     newline: &mut [u8; 1],
@@ -592,7 +596,7 @@ async fn read_commit_blob<R: smol::io::AsyncBufRead + Unpin>(
     })
 }
 
-async fn load_commit_object<R: smol::io::AsyncBufRead + Unpin>(
+async fn load_commit_object<R: futures_lite::io::AsyncBufRead + Unpin>(
     object: Option<CommitDiffObject<'_>>,
     stdout: &mut R,
     info_line: &mut String,
@@ -611,7 +615,7 @@ async fn load_commit_object<R: smol::io::AsyncBufRead + Unpin>(
 }
 
 async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
-    match smol::fs::read_to_string(shallow_file_path).await {
+    match async_fs::read_to_string(shallow_file_path).await {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("reading shallow file"),
@@ -2100,7 +2104,7 @@ impl GitRepository for RealGitRepository {
 
                 for (path, old) in recreated {
                     let full_path = working_directory.join(path.as_std_path());
-                    let metadata = match smol::fs::symlink_metadata(&full_path).await {
+                    let metadata = match async_fs::symlink_metadata(&full_path).await {
                         Ok(metadata) => metadata,
                         Err(_) => continue,
                     };
@@ -2142,7 +2146,7 @@ impl GitRepository for RealGitRepository {
                     }
 
                     let hash_output = if metadata.file_type().is_symlink() {
-                        let target = smol::fs::read_link(&full_path).await?;
+                        let target = async_fs::read_link(&full_path).await?;
                         let mut child = git
                             .build_command(&["hash-object", "--stdin"])
                             .stdin(Stdio::piped())
@@ -3630,7 +3634,7 @@ async fn run_commit_data_reader(
     Ok(())
 }
 
-async fn read_single_commit_response<R: smol::io::AsyncBufRead + Unpin>(
+async fn read_single_commit_response<R: futures_lite::io::AsyncBufRead + Unpin>(
     stdout: &mut R,
     sha: &Oid,
 ) -> Result<CommitData> {
@@ -3822,7 +3826,7 @@ impl GitBinary {
             move || {
                 executor
                     .spawn(async move {
-                        smol::fs::remove_file(index_file_path).await.log_err();
+                        async_fs::remove_file(index_file_path).await.log_err();
                     })
                     .detach();
             }
@@ -3830,7 +3834,7 @@ impl GitBinary {
 
         // Copy the default index file so that Git doesn't have to rebuild the
         // whole index from scratch. This might fail if this is an empty repository.
-        smol::fs::copy(self.git_directory.join("index"), &index_file_path)
+        async_fs::copy(self.git_directory.join("index"), &index_file_path)
             .await
             .ok();
 
@@ -3839,7 +3843,7 @@ impl GitBinary {
         self.index_file_path = None;
         let result = result?;
 
-        smol::fs::remove_file(index_file_path).await.ok();
+        async_fs::remove_file(index_file_path).await.ok();
         delete_temp_index.abort();
 
         Ok(result)
@@ -4021,6 +4025,7 @@ impl GitBinary {
         )
     }
 
+    #[cfg(not(target_family = "wasm"))]
     async fn run_with_askpass(
         &self,
         delegate: AskPassDelegate,
@@ -4052,6 +4057,17 @@ impl GitBinary {
         let git_process = command.spawn()?;
 
         run_askpass_command(ask_pass, git_process).await
+    }
+
+    /// A browser runs no process: spawning git fails there, before any password prompt.
+    #[cfg(target_family = "wasm")]
+    async fn run_with_askpass(
+        &self,
+        _delegate: AskPassDelegate,
+        _env: &HashMap<String, String>,
+        mut command: util::command::Command,
+    ) -> Result<RemoteCommandOutput> {
+        remote_command_output(command.spawn()?.output().await?)
     }
 
     async fn check_access(&self) -> Result<GitAccess> {
@@ -4121,6 +4137,7 @@ struct GitBinaryCommandError {
     status: ExitStatus,
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn run_askpass_command(
     mut ask_pass: AskPassSession,
     git_process: util::command::Child,
