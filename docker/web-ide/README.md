@@ -449,6 +449,59 @@ workspace's volume (`ws-demo-code`), as `ws-demo` does:
 The `tests` service checks that `project`, `worktree`, `fs` and `fuzzy_nucleo` still compile for
 wasm, with `script/cargo-web` (the web builds' patch of `lsp-types`).
 
+### E17 — The editor in the web client
+
+A click on a file in the panel, or Enter (or a click) in the search, opens it in Zed's editor,
+right of the panel, one tab per open file. The file's grammar arrives with it: grammars are
+WebAssembly modules of their own next to the client's (`script/build-web-grammars`, the 19
+grammars that Zed ships, 0.89 MB with brotli), which the client downloads when a file of their
+language first opens, checks against the SHA-256 that `boot.js` lists, and links into its memory
+with tree-sitter's loader for the browser. The editor edits with the default keymap (several
+cursors, undo, clipboard, input methods); Cmd-S (Ctrl-S on Linux) saves the file on the server.
+
+The status bar shows `Restricted Mode` until the user trusts the workspace from its dialog:
+until then, the server starts no language server for it. Once trusted, rust-analyzer starts on
+the server, and its completions, diagnostics and hovers reach the editor.
+
+The page reflects what the editor shows, a little after it changes (50 ms):
+
+- `#editor`: the file (`data-path`), `data-dirty`, `data-language`, `data-highlighted` (its
+  grammar loaded and its text parsed), `data-cursor` (`row:column`, from 1), `data-selections`,
+  `data-lines`, `data-first-row`, `data-line-height`, where the editor is (`data-left`,
+  `data-top`, `data-width`, `data-height`, `data-viewport-width`), `data-first-highlight-ms` (from
+  the opening to the colored text drawn) and `data-last-reparse-ms` (from an edit to its parse);
+- `#editor-lines`: the lines on screen (`data-row`, `data-text`, `data-highlights`: the
+  highlight names of their tokens, such as `keyword,function`);
+- `#editor-completions`: the completion menu (`data-visible`, and `data-label` per entry);
+- `#editor-diagnostics`: the diagnostics on screen (`data-row`, `data-column`, `data-severity`,
+  `data-message`);
+- `#worktree-trust`: `data-state` (`restricted` or `trusted`), `data-asking`, and where the
+  status bar's button and the dialog's `Trust Workspace` button are (`data-button`,
+  `data-trust-button`: `left,top,width,height`, in GPUI's logical pixels).
+
+Performance marks: `zed:buffer-opened` when a buffer opens, `zed:grammar-loaded:<name>` when a
+grammar is linked, `zed:buffer-highlighted` once the colored text is drawn.
+
+`./dev.sh e2e` runs two more tests, in `e2e/tests/editor.spec.js`, on `/workspace/repo/src/main.rs`:
+
+- open, edit: the file opens from the panel, colored (`fn` a keyword, `greeting` a function);
+  typing at the end of the file, accents included; two cursors on the first two lines, typing
+  on both, then undo;
+- complete, save: trust from the status bar, `text.le` completed by rust-analyzer with `len()`,
+  Ctrl-S, and the file in the workspace's volume has the edit. rust-analyzer loads the standard
+  library first: up to a few minutes on a cold project server.
+
+Both undo their edits and save, and put the file back in any case: the project server outlives
+the page and keeps its buffers, which a later client would otherwise open modified.
+
+The module is over its size budget since E17 (7.84 MB with brotli): `ZED_WEB_SIZE_CHECK=report`
+lets `./dev.sh e2e` and `./dev.sh perf web` serve it anyway, with a warning, until the module is
+split. The `tests` service also checks that `editor`, `multi_buffer` and `workspace` compile for
+wasm.
+
+By hand: Firefox and Safari, a Markdown file with long lines (its soft wrap must not flicker
+when it opens), and an input method (Japanese, Chinese) in the editor.
+
 ### P0 — Performance bench and native baseline
 
 What Zed desktop is worth today in a remote workspace the size of buck2, per network profile: the
