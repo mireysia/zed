@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Runs cargo for wasm32-unknown-unknown with the patches of the web client's builds
+# (script/lib/wasm-patches.sh), in the single-threaded build's target directory:
+#
+#   script/cargo-web check --package project --package zed_web
+#   script/cargo-web clippy --package zed_web -- --deny warnings
+#
+# Some crates of the web client only compile for wasm with those patches: lsp-types, for one,
+# converts file paths with url, which has none on wasm32-unknown-unknown. A plain `cargo check
+# --target wasm32-unknown-unknown` of those crates fails.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+source script/lib/wasm-toolchain.sh
+source script/lib/wasm-patches.sh
+
+if [[ $# -eq 0 ]]; then
+    echo "usage: script/cargo-web <cargo command> [arguments...]" >&2
+    exit 1
+fi
+command=$1
+shift
+target_dir="$(web_absolute_path "${CARGO_TARGET_DIR:-target}")/wasm-web"
+web_patches_config "$target_dir/build" 0
+exec cargo "$command" --target wasm32-unknown-unknown --target-dir "$target_dir" \
+    --config "$target_dir/build/config.toml" "$@"

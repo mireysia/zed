@@ -69,10 +69,10 @@ if ((threads)); then
     suffix=-threads
     threads_feature=(--enable-threads)
 else
-    web_target_dir="$target_dir/wasm-web"
-    web_patches_config "$PWD/$web_target_dir/build" 0
+    web_target_dir="$(web_absolute_path "$target_dir")/wasm-web"
+    web_patches_config "$web_target_dir/build" 0
     cargo build --package zed_web --lib --target wasm32-unknown-unknown --profile "$profile" \
-        --target-dir "$web_target_dir" --config "$PWD/$web_target_dir/build/config.toml"
+        --target-dir "$web_target_dir" --config "$web_target_dir/build/config.toml"
     cargo_output="$web_target_dir/wasm32-unknown-unknown"
     suffix=
     threads_feature=()

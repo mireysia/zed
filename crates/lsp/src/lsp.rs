@@ -91,7 +91,9 @@ pub enum IoKind {
 
 /// Represents a launchable language server. This can either be a standalone binary or the path
 /// to a runtime with arguments to instruct it to launch the actual language server file.
-#[derive(Clone, Serialize)]
+// serde serializes an `OsString` only on unix and windows.
+#[derive(Clone)]
+#[cfg_attr(not(target_family = "wasm"), derive(Serialize))]
 pub struct LanguageServerBinary {
     pub path: PathBuf,
     pub arguments: Vec<OsString>,
@@ -1694,7 +1696,10 @@ impl LanguageServer {
             .unwrap()
         }));
 
-        outbound_tx.send_blocking(message)?;
+        // The channel is unbounded: like `send_blocking`, this only fails once it is closed.
+        outbound_tx
+            .try_send(message)
+            .map_err(|_| anyhow!("the language server's input is closed"))?;
         Ok(())
     }
 

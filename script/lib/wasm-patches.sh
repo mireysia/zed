@@ -12,8 +12,9 @@
 #
 # - "# <crate> <version>": a crate of the registry, replaced with [patch.crates-io]. Only the
 #   multithreaded build takes those (wasm_thread, parking_lot_core);
-# - "# gpui <revision>": GPUI at the revision Cargo.lock pins, replaced package by package with
-#   [patch."<GPUI's repository>"]. Every build takes it.
+# - "# <package> <revision>": a git dependency at the revision Cargo.lock pins, whose repository
+#   is replaced package by package with [patch."<repository>"]. Every web build takes those
+#   (GPUI, lsp-types), plain checks for wasm included: script/cargo-web.
 #
 # Each copy is made again only when its source or its patch changed. A copy's files get new
 # modification times, and cargo rebuilds a path dependency, and everything that depends on it,
@@ -24,7 +25,14 @@
 # measure the web client without GPUI's patch.
 
 web_patches_directory=crates/zed_web/patches
-web_gpui_repository=https://github.com/zed-industries/gpui
+
+# `path`, made absolute: CARGO_TARGET_DIR may be either.
+web_absolute_path() {
+    case "$1" in
+        /*) echo "$1" ;;
+        *) echo "$PWD/$1" ;;
+    esac
+}
 
 web_patch_skipped() {
     [[ " ${ZED_WEB_WITHOUT_PATCHES:-} " == *" $1 "* ]]
@@ -71,37 +79,55 @@ web_registry_source() {
     echo "$source"
 }
 
-# Writes the [patch] section that replaces every GPUI package with a patched copy of GPUI.
-web_patch_gpui() {
-    local config=$1 patch=$2
-    local revision patched_revision checkout copy manifest name
-    revision=$(grep -m 1 -o "git+$web_gpui_repository?rev=[0-9a-f]*" Cargo.lock | sed 's/.*rev=//')
-    patched_revision=$(awk 'NR == 1 { print $3 }' "$patch")
-    if [[ "$revision" != "$patched_revision" ]]; then
-        echo "error: $patch is for GPUI $patched_revision, Cargo.lock pins $revision:" \
-            "update the patch" >&2
+# The name of the package a manifest describes, if it describes one.
+web_manifest_package() {
+    awk '/^\[package\]/ { in_package = 1; next } /^\[/ { in_package = 0 }
+        in_package && /^name *=/ { gsub(/^name *= *"|".*$/, ""); print; exit }' "$1"
+}
+
+# Writes the [patch] section that replaces every package of the repository of `package`, a git
+# dependency, with those of a patched copy of the repository.
+web_patch_git() {
+    local config=$1 patch=$2 package=$3 revision=$4
+    local source repository checkout copy used manifest name
+    source=$(awk -v name="$package" '$0 == "name = \"" name "\"" { found = 1; next }
+        found && /^source = / { print; exit }' Cargo.lock)
+    repository=$(echo "$source" | sed -n 's/^source = "git+\([^?]*\)?rev=\([0-9a-f]*\)#.*/\1/p')
+    if [[ -z "$repository" ]]; then
+        echo "error: $package is not a git dependency in Cargo.lock" >&2
+        return 1
+    fi
+    if [[ "$source" != *"rev=$revision#"* ]]; then
+        echo "error: $patch is for $package $revision, Cargo.lock pins $source: update the" \
+            "patch" >&2
         return 1
     fi
     checkout=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -maxdepth 2 -type d \
-        -path "*/gpui-*/${revision:0:7}" | head -n 1)
+        -path "*/$(basename "$repository")-*/${revision:0:7}" | head -n 1)
     if [[ -z "$checkout" ]]; then
         cargo fetch --quiet --target wasm32-unknown-unknown
         checkout=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -maxdepth 2 -type d \
-            -path "*/gpui-*/${revision:0:7}" | head -n 1)
+            -path "*/$(basename "$repository")-*/${revision:0:7}" | head -n 1)
     fi
     if [[ -z "$checkout" ]]; then
-        echo "error: GPUI $revision is not in cargo's git checkouts" >&2
+        echo "error: $package $revision is not in cargo's git checkouts" >&2
         return 1
     fi
-    # Outside the repository: under Zed's workspace, cargo would take GPUI's packages for members
-    # of Zed's workspace and miss GPUI's own workspace settings. One copy per checkout, so that
-    # two checkouts never rebuild each other's.
-    copy="${TMPDIR:-/tmp}/zed-web-gpui-$(echo "$PWD" | web_content_hash)"
+    # Outside the repository: under Zed's workspace, cargo would take the copy's packages for
+    # members of Zed's workspace, and miss the copy's own workspace settings. One copy per
+    # checkout, so that two checkouts never rebuild each other's.
+    copy="${TMPDIR:-/tmp}"
+    copy="${copy%/}/zed-web-$package-$(echo "$PWD" | web_content_hash)"
     web_patched_copy "$checkout" "$copy" "$patch"
-    echo "[patch.\"$web_gpui_repository\"]" >> "$config"
-    find "$copy/crates" -name Cargo.toml -not -path "*/examples/*" | sort | while read -r manifest; do
-        name=$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")
-        echo "\"$name\" = { path = \"$(dirname "$manifest")\" }" >> "$config"
+    # Only the packages that Cargo.lock takes from this repository: cargo warns about the others.
+    used=$(awk -v source="${source#source = }" '/^name = / { name = $3 }
+        $0 == "source = " source { gsub(/"/, "", name); print name }' Cargo.lock)
+    echo "[patch.\"$repository\"]" >> "$config"
+    find "$copy" -name Cargo.toml -not -path "*/target/*" | sort | while read -r manifest; do
+        name=$(web_manifest_package "$manifest")
+        if [[ -n "$name" ]] && grep -qx "$name" <<< "$used"; then
+            echo "\"$name\" = { path = \"$(dirname "$manifest")\" }" >> "$config"
+        fi
     done
 }
 
@@ -123,8 +149,8 @@ web_patches_config() {
             echo "warning: building without the patch of $crate" >&2
             continue
         fi
-        if [[ "$crate" == gpui ]]; then
-            web_patch_gpui "$config" "$patch"
+        if [[ "$version" =~ ^[0-9a-f]{40}$ ]]; then
+            web_patch_git "$config" "$patch" "$crate" "$version"
         elif ((registry_patches)); then
             web_patched_copy "$(web_registry_source "$crate" "$version")" \
                 "$state/patched/$crate" "$patch"

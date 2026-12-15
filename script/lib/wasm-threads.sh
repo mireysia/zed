@@ -16,7 +16,7 @@
 
 threads_toolchain=nightly-2026-11-30
 threads_max_memory=$((4 * 1024 * 1024 * 1024))
-threads_target_dir="${CARGO_TARGET_DIR:-target}/wasm-threads"
+threads_target_dir="$(web_absolute_path "${CARGO_TARGET_DIR:-target}")/wasm-threads"
 
 if ! rustup run "$threads_toolchain" rustc --version > /dev/null 2>&1; then
     echo "error: the multithreaded build needs $threads_toolchain:" >&2
@@ -28,7 +28,7 @@ fi
 export CFLAGS_wasm32_unknown_unknown="${CFLAGS_wasm32_unknown_unknown:-} -matomics -mbulk-memory"
 
 threads_cargo() {
-    local state="$PWD/$threads_target_dir/build"
+    local state="$threads_target_dir/build"
     local config="$state/config.toml"
     web_patches_config "$state" 1
 

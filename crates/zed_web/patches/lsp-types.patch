@@ -1,0 +1,79 @@
+# lsp-types 82d7fc66ebdfabcfeb26ba16bbed9f3d26211fc3
+#
+# url only converts file paths on targets with a file system: Uri::from_file_path, which calls
+# url::Url::from_file_path, does not compile on wasm32-unknown-unknown, nor does
+# Url::to_file_path, which Zed calls through Deref. There, paths name files of the server the
+# web client edits, as POSIX paths: Uri converts them itself, with the inherent methods that
+# Zed's calls then resolve to. Applied by script/lib/wasm-patches.sh to the web builds only. To
+# propose to zed-industries/lsp-types.
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -20,6 +20,9 @@
+ serde_json = "1.0.50"
+ url = {version = "2.0.0", features = ["serde"]}
+ 
++[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
++percent-encoding = "2.0.0"
++
+ [features]
+ default = []
+ # Enables proposed LSP extensions.
+--- a/src/uri.rs
++++ b/src/uri.rs
+@@ -72,9 +72,56 @@
+     /// let uri = Uri::from_file_path("/Users/test/file.txt").unwrap();
+     /// assert_eq!(uri.scheme(), "file");
+     /// ```
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     pub fn from_file_path<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ()> {
+         url::Url::from_file_path(path).map(Self)
+     }
++
++    /// Create a URI from an absolute file path.
++    ///
++    /// `url` has no file paths on wasm32-unknown-unknown, which has no file system of its own:
++    /// there, paths name files of another machine, and are POSIX paths. Each component is
++    /// percent-encoded as `url` encodes path segments.
++    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
++    pub fn from_file_path<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ()> {
++        let path = path.as_ref().to_str().ok_or(())?;
++        let relative = path.strip_prefix('/').ok_or(())?;
++        let mut url = url::Url::parse("file:///").map_err(|_| ())?;
++        {
++            let mut segments = url.path_segments_mut()?;
++            segments.clear();
++            for component in relative.split('/') {
++                segments.push(component);
++            }
++        }
++        Ok(Self(url))
++    }
++
++    /// The file path of a `file:` URI, as a POSIX path: see [`Uri::from_file_path`].
++    ///
++    /// Elsewhere, `url::Url::to_file_path` answers, through `Deref`.
++    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
++    pub fn to_file_path(&self) -> Result<std::path::PathBuf, ()> {
++        if self.0.scheme() != "file" {
++            return Err(());
++        }
++        match self.0.host_str() {
++            None | Some("") | Some("localhost") => {}
++            Some(_) => return Err(()),
++        }
++        let mut path = String::new();
++        for segment in self.0.path_segments().ok_or(())? {
++            let segment = percent_encoding::percent_decode_str(segment)
++                .decode_utf8()
++                .map_err(|_| ())?;
++            path.push('/');
++            path.push_str(&segment);
++        }
++        if path.is_empty() {
++            path.push('/');
++        }
++        Ok(std::path::PathBuf::from(path))
++    }
+ }
+ 
+ impl Deref for Uri {
