@@ -18,7 +18,6 @@ test-support = ["clock/test-support", "collections/test-support", "gpui/test-sup
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
-async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots"] }
 chrono.workspace = true
 clock.workspace = true
 cloud_api_client.workspace = true
@@ -30,15 +29,13 @@ derive_more.workspace = true
 feature_flags.workspace = true
 fs.workspace = true
 futures.workspace = true
+futures-lite.workspace = true
 gpui.workspace = true
-gpui_tokio.workspace = true
 http_client.workspace = true
-http_client_tls.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
 postage.workspace = true
-proxy_handshake = { workspace = true, features = ["tokio"] }
 rand.workspace = true
 regex.workspace = true
 release_channel.workspace = true
@@ -48,18 +45,25 @@ serde_json.workspace = true
 serde_urlencoded.workspace = true
 settings.workspace = true
 sha2.workspace = true
-smol.workspace = true
 telemetry.workspace = true
 telemetry_events.workspace = true
 text.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tiny_http.workspace = true
-tokio.workspace = true
 url.workspace = true
 util.workspace = true
 worktree.workspace = true
 zed_credentials_provider.workspace = true
+
+# The connection to zed.dev: websockets over Tokio and native TLS, and the local server of the
+# sign-in. The web client never connects to zed.dev.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots"] }
+gpui_tokio.workspace = true
+http_client_tls.workspace = true
+proxy_handshake = { workspace = true, features = ["tokio"] }
+tiny_http.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 clock = { workspace = true, features = ["test-support"] }
@@ -81,6 +85,6 @@ objc2-foundation.workspace = true
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tokio-native-tls = "0.3"
 
-[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+[target.'cfg(not(any(target_os = "windows", target_os = "macos", target_family = "wasm")))'.dependencies]
 rustls-pki-types = "1.12"
 tokio-rustls = { workspace = true, features = ["tls12", "ring"] }

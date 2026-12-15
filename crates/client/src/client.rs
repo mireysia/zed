@@ -2,17 +2,14 @@
 pub mod test;
 
 mod llm_token;
+// The connection to zed.dev: natively only. The web client never connects to it.
+#[cfg(not(target_family = "wasm"))]
 mod proxy;
 pub mod telemetry;
 pub mod user;
 pub mod zed_urls;
 
 use anyhow::{Context as _, Result, anyhow};
-use async_tungstenite::tungstenite::{
-    client::IntoClientRequest,
-    error::Error as WebsocketError,
-    http::{HeaderValue, Request, StatusCode},
-};
 use clock::SystemClock;
 use cloud_api_client::LlmApiToken;
 use cloud_api_client::websocket_protocol::MessageToClient;
@@ -21,24 +18,21 @@ use cloud_api_types::OrganizationId;
 use credentials_provider::CredentialsProvider;
 use feature_flags::FeatureFlagAppExt as _;
 use futures::{
-    AsyncReadExt, FutureExt, SinkExt, Stream, StreamExt, TryFutureExt as _, TryStreamExt,
+    FutureExt, Stream, StreamExt, TryFutureExt as _,
     channel::{mpsc, oneshot},
     future::BoxFuture,
     stream::BoxStream,
 };
 use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity, actions};
-use http_client::{HttpClient, HttpClientWithUrl, http, read_proxy_from_env};
+use http_client::{HttpClient, HttpClientWithUrl, read_proxy_from_env};
 use parking_lot::{Mutex, RwLock};
 use postage::watch;
-use proxy::{connect_proxy_stream, excluded_from_proxy};
 use rand::prelude::*;
-use release_channel::{AppVersion, ReleaseChannel};
 use rpc::proto::{AnyTypedEnvelope, EnvelopedMessage, PeerId, RequestMessage};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use settings::{RegisterSetting, Settings, SettingsContent};
 use std::{
     any::TypeId,
-    convert::TryFrom,
     future::Future,
     marker::PhantomData,
     sync::{
@@ -50,7 +44,22 @@ use std::{
 use std::{cmp, pin::Pin};
 use telemetry::Telemetry;
 use thiserror::Error;
-use tokio::net::TcpStream;
+
+#[cfg(not(target_family = "wasm"))]
+use {
+    async_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        error::Error as WebsocketError,
+        http::{HeaderValue, Request, StatusCode},
+    },
+    futures::{AsyncReadExt, SinkExt, TryStreamExt},
+    http_client::http,
+    proxy::{connect_proxy_stream, excluded_from_proxy},
+    release_channel::{AppVersion, ReleaseChannel},
+    serde::Serialize,
+    std::convert::TryFrom,
+    tokio::net::TcpStream,
+};
 use url::Url;
 use util::{ConnectionResult, ResultExt};
 
@@ -61,6 +70,7 @@ pub use user::*;
 
 static ZED_SERVER_URL: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("ZED_SERVER_URL").ok());
+#[cfg(not(target_family = "wasm"))]
 static ZED_RPC_URL: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("ZED_RPC_URL").ok());
 
 pub static IMPERSONATE_LOGIN: LazyLock<Option<String>> = LazyLock::new(|| {
@@ -243,14 +253,17 @@ pub enum EstablishConnectionError {
     Unauthorized,
     #[error("{0}")]
     Other(#[from] anyhow::Error),
+    #[cfg(not(target_family = "wasm"))]
     #[error("{0}")]
     InvalidHeaderValue(#[from] async_tungstenite::tungstenite::http::header::InvalidHeaderValue),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    #[cfg(not(target_family = "wasm"))]
     #[error("{0}")]
     Websocket(#[from] async_tungstenite::tungstenite::http::Error),
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<WebsocketError> for EstablishConnectionError {
     fn from(error: WebsocketError) -> Self {
         if let WebsocketError::Http(response) = &error {
@@ -1216,7 +1229,7 @@ impl Client {
                 while let Some(message) = incoming.next().await {
                     this.handle_message(message, cx);
                     // Don't starve the main thread when receiving lots of messages at once.
-                    smol::future::yield_now().await;
+                    futures_lite::future::yield_now().await;
                 }
             }
         })
@@ -1268,6 +1281,7 @@ impl Client {
         self.establish_websocket_connection(credentials, cx)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn rpc_url(
         &self,
         http: Arc<HttpClientWithUrl>,
@@ -1311,6 +1325,7 @@ impl Client {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn establish_websocket_connection(
         self: &Arc<Self>,
         credentials: &Credentials,
@@ -1415,6 +1430,19 @@ impl Client {
         })
     }
 
+    /// The web client never connects to zed.dev: its page may only reach its own server.
+    #[cfg(target_family = "wasm")]
+    fn establish_websocket_connection(
+        self: &Arc<Self>,
+        _credentials: &Credentials,
+        _cx: &AsyncApp,
+    ) -> Task<Result<Connection, EstablishConnectionError>> {
+        Task::ready(Err(EstablishConnectionError::Other(anyhow!(
+            "the web client does not connect to zed.dev"
+        ))))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn authenticate_with_browser(self: &Arc<Self>, cx: &AsyncApp) -> Task<Result<Credentials>> {
         let http = self.http.clone();
         let this = self.clone();
@@ -1546,6 +1574,13 @@ impl Client {
         })
     }
 
+    /// Signing in to zed.dev receives the token on a loopback port, which a browser can't open.
+    #[cfg(target_family = "wasm")]
+    pub fn authenticate_with_browser(self: &Arc<Self>, _cx: &AsyncApp) -> Task<Result<Credentials>> {
+        Task::ready(Err(anyhow!("the web client does not sign in to zed.dev")))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     async fn authenticate_as_admin(
         self: &Arc<Self>,
         http: Arc<HttpClientWithUrl>,
