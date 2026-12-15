@@ -77,7 +77,10 @@ impl FileSearch {
                 ("top", format!("{:.1}", f32::from(bounds.top()))),
                 ("width", format!("{:.1}", f32::from(bounds.size.width))),
                 ("height", format!("{:.1}", f32::from(bounds.size.height))),
-                ("viewport-width", format!("{:.1}", f32::from(self.viewport_width))),
+                (
+                    "viewport-width",
+                    format!("{:.1}", f32::from(self.viewport_width)),
+                ),
             ],
             &[],
         );
@@ -105,7 +108,11 @@ impl FileSearch {
         }
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = cancel_flag.clone();
-        let worktrees = self.project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        let worktrees = self
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .collect::<Vec<_>>();
         let include_root_name = worktrees.len() > 1;
         let candidate_sets = worktrees
             .into_iter()
@@ -113,9 +120,7 @@ impl FileSearch {
                 let worktree = worktree.read(cx);
                 PathMatchCandidateSet {
                     snapshot: worktree.snapshot(),
-                    include_ignored: worktree
-                        .root_entry()
-                        .is_some_and(|entry| entry.is_ignored),
+                    include_ignored: worktree.root_entry().is_some_and(|entry| entry.is_ignored),
                     include_root_name,
                     candidates: Candidates::Files,
                 }
@@ -138,7 +143,8 @@ impl FileSearch {
             if cancel_flag.load(atomic::Ordering::Acquire) {
                 return;
             }
-            this.update(cx, |this, cx| this.set_results(matches, cx)).ok();
+            this.update(cx, |this, cx| this.set_results(matches, cx))
+                .ok();
         }));
     }
 

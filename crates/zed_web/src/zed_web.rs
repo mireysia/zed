@@ -8,6 +8,9 @@
 mod connection;
 mod file_search;
 mod gallery;
+#[cfg(target_family = "wasm")]
+mod grammar_loader;
+pub mod languages;
 mod page;
 mod project_panel;
 #[cfg(target_family = "wasm")]

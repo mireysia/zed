@@ -26,8 +26,10 @@ anyhow.workspace = true
 assets.workspace = true
 component.workspace = true
 file_icons.workspace = true
+futures.workspace = true
 fuzzy_nucleo.workspace = true
 gpui.workspace = true
+grammars.workspace = true
 language.workspace = true
 log.workspace = true
 menu.workspace = true
@@ -45,6 +47,9 @@ worktree.workspace = true
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+# The tests check the languages against the grammars linked natively, whose sources are those of
+# the web client's grammars.
+grammars = { workspace = true, features = ["load-grammars"] }
 project = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 
@@ -52,7 +57,6 @@ serde_json.workspace = true
 client.workspace = true
 clock.workspace = true
 fs.workspace = true
-futures.workspace = true
 gpui_platform.workspace = true
 gpui_platform_web.workspace = true
 http_client.workspace = true
@@ -62,11 +66,15 @@ release_channel.workspace = true
 remote.workspace = true
 rpc.workspace = true
 semver.workspace = true
+# The loader of grammars for the browser: see src/grammar_loader.rs.
+tree-sitter = { workspace = true, features = ["js-loader"] }
 # The browser has no checkout to read the assets from: they are embedded even in dev builds.
 # Declared for wasm only, so that the feature doesn't reach native builds of the workspace.
 util = { workspace = true, features = ["debug-embed"] }
 wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
 wasm_thread = { workspace = true, optional = true }
+web-time.workspace = true
 web-sys = { workspace = true, features = [
     "Crypto",
     "Document",
@@ -74,7 +82,9 @@ web-sys = { workspace = true, features = [
     "HtmlElement",
     "Location",
     "Performance",
+    "Response",
     "Storage",
+    "SubtleCrypto",
     "Window",
     "console",
 ] }

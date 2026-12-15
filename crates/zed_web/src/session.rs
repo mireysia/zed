@@ -26,10 +26,14 @@ use remote::{
 };
 use semver::Version;
 use settings::Settings as _;
+use theme::{ActiveTheme as _, GlobalTheme};
 use util::ResultExt as _;
 use wasm_bindgen::{JsCast as _, JsValue};
 
-use crate::connection::{FailureKind, Link, ServerConnection, Snapshot, Tree};
+use crate::{
+    connection::{FailureKind, Link, ServerConnection, Snapshot, Tree},
+    grammar_loader::GrammarManifest,
+};
 
 /// Where the browser keeps its session identifier, see [`browser_identifier`].
 const IDENTIFIER_KEY: &str = "zed-session-id";
@@ -52,6 +56,8 @@ pub struct StartOptions {
     worker_script_url: Option<String>,
     /// The font files, which the page downloads next to the module.
     fonts: Vec<Cow<'static, [u8]>>,
+    /// The grammars of the bundle, which the client downloads when a file needs them.
+    grammars: Option<GrammarManifest>,
 }
 
 impl StartOptions {
@@ -75,6 +81,7 @@ impl StartOptions {
             #[cfg(feature = "multithreaded")]
             worker_script_url: get("workerScriptUrl")?.as_string(),
             fonts: fonts_from_js(&get("fonts")?)?,
+            grammars: Some(GrammarManifest::from_js(&get("grammars")?)?),
         })
     }
 
@@ -154,10 +161,11 @@ pub fn connect(options: StartOptions, cx: &mut App) -> Entity<ServerConnection> 
         options.session_close_code,
     ));
     let connection_options = WebTransportConnectionOptions::new(&url, options.certificate_hash);
+    let languages = languages(options.grammars, cx);
     let session = connection.clone();
     cx.spawn(async move |cx| {
         let result = match connection_options {
-            Ok(options) => open(options, session.clone(), cx).await,
+            Ok(options) => open(options, session.clone(), languages, cx).await,
             Err(error) => Err((FailureKind::SessionFailed, error)),
         };
         if let Err((kind, error)) = result {
@@ -176,6 +184,7 @@ pub fn connect(options: StartOptions, cx: &mut App) -> Entity<ServerConnection> 
 async fn open(
     options: WebTransportConnectionOptions,
     connection: Entity<ServerConnection>,
+    languages: Arc<LanguageRegistry>,
     cx: &mut AsyncApp,
 ) -> Result<(), (FailureKind, anyhow::Error)> {
     let delegate: Arc<dyn RemoteClientDelegate> = Arc::new(Delegate {
@@ -265,7 +274,7 @@ async fn open(
         .update(|cx| WebClientPage::workspace(cx))
         .context("the server did not report its workspace")
         .map_err(|error| (FailureKind::SessionFailed, error))?;
-    let project = cx.update(|cx| open_project(client, cx));
+    let project = cx.update(|cx| open_project(client, languages, cx));
     cx.update(|cx| ActiveSession::global_mut(cx).project = Some(project.clone()));
     let (worktree, _) = project
         .update(cx, |project, cx| {
@@ -293,10 +302,31 @@ impl ActiveSession {
     }
 }
 
+/// The languages that Zed ships, with the grammars of the bundle, colored by the current theme
+/// as on desktop.
+fn languages(grammars: Option<GrammarManifest>, cx: &mut App) -> Arc<LanguageRegistry> {
+    let languages = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
+    crate::languages::register(&languages);
+    if let Some(grammars) = grammars {
+        crate::grammar_loader::register(&languages, grammars, cx);
+    }
+    languages.set_theme(cx.theme().clone());
+    cx.observe_global::<GlobalTheme>({
+        let languages = languages.clone();
+        move |cx| languages.set_theme(cx.theme().clone())
+    })
+    .detach();
+    languages
+}
+
 /// A remote project on the session, as Zed desktop opens one, with what a browser has: no
 /// connection to zed.dev (its HTTP client refuses every request, and the page's content security
-/// policy would block them anyway), an empty file system in memory, and no grammars yet.
-fn open_project(remote_client: Entity<RemoteClient>, cx: &mut App) -> Entity<Project> {
+/// policy would block them anyway), and an empty file system in memory.
+fn open_project(
+    remote_client: Entity<RemoteClient>,
+    languages: Arc<LanguageRegistry>,
+    cx: &mut App,
+) -> Entity<Project> {
     let http = Arc::new(HttpClientWithUrl::new_url(
         Arc::new(BlockedHttpClient),
         &client::ClientSettings::get_global(cx).server_url,
@@ -310,9 +340,17 @@ fn open_project(remote_client: Entity<RemoteClient>, cx: &mut App) -> Entity<Pro
     project::trusted_worktrees::init(Default::default(), cx);
     let node = cx.new(|_| ManagedResourceStore::default());
     let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
-    let languages = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
     let fs: Arc<dyn Fs> = Arc::new(WebFs::new());
-    Project::remote(remote_client, client, node, user_store, languages, fs, true, cx)
+    Project::remote(
+        remote_client,
+        client,
+        node,
+        user_store,
+        languages,
+        fs,
+        true,
+        cx,
+    )
 }
 
 /// Follows the worktree of the server's workspace in the status bar: its counts, and whether
@@ -335,8 +373,10 @@ fn follow_tree(worktree: &Entity<Worktree>, connection: &Entity<ServerConnection
     }
     update(worktree, connection, cx);
     let connection = connection.clone();
-    cx.observe(worktree, move |worktree, cx| update(&worktree, &connection, cx))
-        .detach();
+    cx.observe(worktree, move |worktree, cx| {
+        update(&worktree, &connection, cx)
+    })
+    .detach();
 }
 
 /// Reports the connection's progress in the status bar.

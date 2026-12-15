@@ -6,9 +6,7 @@
 use std::{collections::HashSet, ops::Range, path::Path, sync::Arc};
 
 use file_icons::FileIcons;
-use gpui::{
-    Entity, ListSizingBehavior, Subscription, UniformListScrollHandle, px, uniform_list,
-};
+use gpui::{Entity, ListSizingBehavior, Subscription, UniformListScrollHandle, px, uniform_list};
 use project::{ProjectEntryId, Worktree};
 use ui::{Icon, prelude::*};
 use util::{
@@ -121,7 +119,10 @@ impl ProjectPanel {
                 ("row-height", format!("{:.1}", f32::from(ROW_HEIGHT))),
                 ("left", format!("{:.1}", f32::from(bounds.left()))),
                 ("width", format!("{:.1}", f32::from(bounds.size.width))),
-                ("viewport-width", format!("{:.1}", f32::from(self.viewport_width))),
+                (
+                    "viewport-width",
+                    format!("{:.1}", f32::from(self.viewport_width)),
+                ),
             ],
             &rows,
         );
@@ -157,9 +158,17 @@ impl ProjectPanel {
                 )
             }))
             .when_some(icon, |this, icon| {
-                this.child(Icon::from_path(icon).size(IconSize::Small).color(Color::Muted))
+                this.child(
+                    Icon::from_path(icon)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
             })
-            .child(Label::new(row.name.clone()).size(LabelSize::Small).truncate())
+            .child(
+                Label::new(row.name.clone())
+                    .size(LabelSize::Small)
+                    .truncate(),
+            )
             .when(is_dir, |this| {
                 this.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)))
@@ -296,12 +305,21 @@ mod tests {
         .await;
         let project = Project::test(fs.clone(), [std::path::Path::new("/repo")], cx).await;
         let worktree = project.read_with(cx, |project, cx| {
-            project.worktrees(cx).next().expect("the project has a worktree")
+            project
+                .worktrees(cx)
+                .next()
+                .expect("the project has a worktree")
         });
         let (panel, cx) = cx.add_window_view(|_, cx| ProjectPanel::new(worktree, cx));
         assert_eq!(
             rows(&panel, cx),
-            ["v repo", "  > assets", "  > src", "    Cargo.toml", "    README.md"]
+            [
+                "v repo",
+                "  > assets",
+                "  > src",
+                "    Cargo.toml",
+                "    README.md"
+            ]
         );
 
         let src = panel.read_with(cx, |panel, _| panel.rows()[2].id);
