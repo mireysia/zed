@@ -1229,7 +1229,7 @@ impl Buffer {
             let mut syntax = SyntaxMap::new(&text).snapshot();
             if let Some(language) = language.clone() {
                 let language_registry = language_registry.clone();
-                syntax.reparse(&text, None, language_registry, language);
+                reparse_in_background(&mut syntax, &text, None, language_registry, language).await;
             }
             let tree_sitter_data = TreeSitterData::new(&text);
             BufferSnapshot {
@@ -1321,12 +1321,14 @@ impl Buffer {
         cx.background_spawn(async move {
             if !edits.is_empty() {
                 if let Some(language) = language.clone() {
-                    syntax_snapshot.reparse(
+                    reparse_in_background(
+                        &mut syntax_snapshot,
                         &old_snapshot,
                         file.as_deref(),
                         registry.clone(),
                         language,
-                    );
+                    )
+                    .await;
                 }
 
                 branch_buffer.edit(edits.iter().cloned());
@@ -1334,7 +1336,14 @@ impl Buffer {
                 syntax_snapshot.interpolate(&snapshot);
 
                 if let Some(language) = language {
-                    syntax_snapshot.reparse(&snapshot, file.as_deref(), registry, language);
+                    reparse_in_background(
+                        &mut syntax_snapshot,
+                        &snapshot,
+                        file.as_deref(),
+                        registry,
+                        language,
+                    )
+                    .await;
                 }
             }
             EditPreview {
@@ -1914,21 +1923,14 @@ impl Buffer {
             let language = language.clone();
             let language_registry = language_registry.clone();
             async move {
-                // A single-threaded browser client runs background tasks on its main thread,
-                // which also draws the page: there, a long parse goes in slices.
-                if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
-                    syntax_snapshot
-                        .reparse_in_slices(
-                            &text,
-                            file.as_deref(),
-                            language_registry,
-                            language,
-                            MAIN_THREAD_PARSE_SLICE,
-                        )
-                        .await;
-                } else {
-                    syntax_snapshot.reparse(&text, file.as_deref(), language_registry, language);
-                }
+                reparse_in_background(
+                    &mut syntax_snapshot,
+                    &text,
+                    file.as_deref(),
+                    language_registry,
+                    language,
+                )
+                .await;
                 syntax_snapshot
             }
         });
@@ -3519,18 +3521,27 @@ impl Buffer {
         let new_text = self.text.snapshot_with_edits(edits);
         cx.background_spawn(async move {
             if let Some(language) = language.clone() {
-                syntax.reparse(&text, snapshot.file.as_deref(), registry.clone(), language);
+                reparse_in_background(
+                    &mut syntax,
+                    &text,
+                    snapshot.file.as_deref(),
+                    registry.clone(),
+                    language,
+                )
+                .await;
             }
 
             syntax.interpolate(&new_text.snapshot);
 
             if let Some(language) = language {
-                syntax.reparse(
+                reparse_in_background(
+                    &mut syntax,
                     &new_text.snapshot,
                     snapshot.file.as_deref(),
                     registry,
                     language,
-                );
+                )
+                .await;
             }
 
             snapshot.text = new_text.snapshot.clone();
@@ -6268,6 +6279,24 @@ pub(crate) fn trailing_whitespace_ranges(
 /// The longest slice of a parse in the background when background tasks share the main thread
 /// with the page: under a frame, which leaves the browser room to draw.
 const MAIN_THREAD_PARSE_SLICE: Duration = Duration::from_millis(4);
+
+/// Reparses `syntax` on a background task. A single-threaded browser client runs background
+/// tasks on its main thread, which also draws the page: there, a long parse goes in slices.
+async fn reparse_in_background(
+    syntax: &mut SyntaxSnapshot,
+    text: &text::BufferSnapshot,
+    file: Option<&dyn File>,
+    registry: Option<Arc<LanguageRegistry>>,
+    language: Arc<Language>,
+) {
+    if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+        syntax
+            .reparse_in_slices(text, file, registry, language, MAIN_THREAD_PARSE_SLICE)
+            .await;
+    } else {
+        syntax.reparse(text, file, registry, language);
+    }
+}
 
 /// Computes `future` in the background while the main thread waits for it, up to `budget`; past
 /// that, the computation goes on, to be awaited.
