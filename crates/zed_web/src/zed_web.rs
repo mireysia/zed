@@ -13,11 +13,10 @@ mod text_field;
 
 use std::rc::Rc;
 
-use anyhow::Context as _;
 use assets::Assets;
 use gpui::{
-    Action, App, AssetSource as _, Entity, Focusable, Global, KeyBinding,
-    KeyBindingContextPredicate, OperatingSystem, UpdateGlobal as _, WindowOptions,
+    Action, App, Entity, Focusable, Global, KeyBinding, KeyBindingContextPredicate,
+    OperatingSystem, UpdateGlobal as _, WindowOptions,
 };
 use settings::{KeymapFile, SettingsContent, SettingsStore, UserSettingsContent};
 use theme::ActiveTheme;
@@ -38,7 +37,8 @@ unsafe extern "C" {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue> {
     mark_startup("zed:start");
-    let options = session::StartOptions::from_js(&options)?;
+    let mut options = session::StartOptions::from_js(&options)?;
+    let fonts = options.take_fonts();
     // SAFETY: called before any registry is read. The constructors only link `inventory` nodes
     // and are idempotent.
     unsafe { __wasm_call_ctors() };
@@ -65,6 +65,9 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
     gpui::Application::with_platform(std::rc::Rc::new(platform))
         .with_assets(Assets)
         .run(move |cx| {
+            if let Err(error) = cx.text_system().add_fonts(fonts) {
+                log::error!("failed to load the fonts that the page downloaded: {error:#}");
+            }
             if let Err(error) = init(cx) {
                 log::error!("failed to initialize Zed: {error:#}");
                 return;
@@ -115,8 +118,10 @@ fn requested_backend() -> gpui_platform::WebBackendPreference {
 }
 
 /// Sets up what the views need: fonts, settings, themes, key bindings and the editor behind
-/// `ui_input` fields. Settings and themes are initialized as on desktop.
+/// `ui_input` fields. Settings and themes are initialized as on desktop. In a browser, the module
+/// embeds no font: `start` adds those that the page downloaded.
 pub fn init(cx: &mut App) -> anyhow::Result<()> {
+    #[cfg(not(target_family = "wasm"))]
     load_fonts(cx)?;
     settings::init(cx);
     theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
@@ -168,9 +173,12 @@ fn bind_keys(bindings: Vec<(&str, Box<dyn Action>, Option<&str>)>, cx: &mut App)
     cx.bind_keys(bindings);
 }
 
-/// The web platform starts without any font. They are read one after the other: desktop Zed
-/// loads them in parallel with `BackgroundExecutor::scoped`, which doesn't exist on wasm.
+/// The fonts that Zed embeds, for the tests: the web client's module embeds none.
+#[cfg(not(target_family = "wasm"))]
 fn load_fonts(cx: &App) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use gpui::AssetSource as _;
+
     let mut fonts = Vec::new();
     for path in Assets.list("fonts")? {
         if path.ends_with(".ttf") {

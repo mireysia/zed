@@ -20,6 +20,9 @@ performance.mark("zed:boot");
 // --threads): its module needs shared memory, so a page that isn't cross-origin isolated can't
 // run it.
 const WORKER_SCRIPT = "@WORKER@";
+// The fonts, files of their own next to the module (script/build-web): the browser keeps them
+// cached when a new build changes the module.
+const FONTS = "@FONTS@".split(",").filter((name) => name !== "");
 
 const panel = document.getElementById("preflight");
 const status = document.getElementById("status");
@@ -70,9 +73,9 @@ function requestToken(refusal) {
 }
 
 /**
- * Starts downloading and compiling the module, and importing its glue, as soon as the server gave
- * a ticket: TCP and the token work, and the download covers the probe session and its round
- * trips. Nothing starts before: a browser without the token would download Zed for nothing.
+ * Starts downloading and compiling the module, importing its glue and downloading the fonts, as
+ * soon as the server gave a ticket: TCP and the token work, and the download covers the probe
+ * session and its round trips. Nothing starts before: a browser without the token would download Zed for nothing.
  * Aborted if the pre-test fails, when UDP is blocked for instance. The module is public, so
  * fetching it before the session reveals nothing.
  */
@@ -85,10 +88,25 @@ function downloadModule() {
         return compiled;
     });
     const glue = import("./@SCRIPT@");
+    const fonts = Promise.all(
+        FONTS.map(async (name) => {
+            const response = await fetch(new URL(`./${name}`, import.meta.url), {
+                signal: controller.signal,
+            });
+            if (!response.ok) {
+                throw new Error(`the font ${name} did not download: HTTP ${response.status}`);
+            }
+            return response.arrayBuffer();
+        }),
+    ).then((fonts) => {
+        performance.mark("zed:fonts-downloaded");
+        return fonts;
+    });
     // Awaited only once the pre-test passed: until then, a failure would be reported as unhandled.
     compiled.catch(() => {});
     glue.catch(() => {});
-    return { abort: () => controller.abort(), compiled, glue };
+    fonts.catch(() => {});
+    return { abort: () => controller.abort(), compiled, glue, fonts };
 }
 
 /**
@@ -188,6 +206,7 @@ async function start() {
             rttMs: result.rttMs,
             tokenWaitMs,
             workerScriptUrl,
+            fonts: await download.fonts,
         });
     } catch (error) {
         console.error(error);

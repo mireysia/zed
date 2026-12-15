@@ -5,12 +5,12 @@
 //! port of the WebTransport endpoint. The session opens through `RemoteClient`, as on desktop,
 //! then adds the server's workspace as a worktree and counts its entries.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot;
 use gpui::{App, AppContext as _, AsyncApp, Entity, Global, Subscription, Task, WeakEntity};
-use js_sys::{Function, Reflect};
+use js_sys::{Array, Function, Reflect, Uint8Array};
 use release_channel::ReleaseChannel;
 use remote::{
     ConnectionIdentifier, ConnectionState, RemoteClient, RemoteClientDelegate, RemoteClientEvent,
@@ -46,6 +46,8 @@ pub struct StartOptions {
     /// The script that web workers start from.
     #[cfg(feature = "multithreaded")]
     worker_script_url: Option<String>,
+    /// The font files, which the page downloads next to the module.
+    fonts: Vec<Cow<'static, [u8]>>,
 }
 
 impl StartOptions {
@@ -68,7 +70,13 @@ impl StartOptions {
             token_wait_ms: get("tokenWaitMs")?.as_f64().unwrap_or(0.0),
             #[cfg(feature = "multithreaded")]
             worker_script_url: get("workerScriptUrl")?.as_string(),
+            fonts: fonts_from_js(&get("fonts")?)?,
         })
+    }
+
+    /// The font files, to give to the text system once.
+    pub fn take_fonts(&mut self) -> Vec<Cow<'static, [u8]>> {
+        std::mem::take(&mut self.fonts)
     }
 
     #[cfg(feature = "multithreaded")]
@@ -84,6 +92,18 @@ impl StartOptions {
         };
         Some(format!("RTT {rtt_ms:.1} ms {via}").into())
     }
+}
+
+/// The font files that the page passes to `start`: an array of `ArrayBuffer`s, copied into the
+/// module's memory.
+fn fonts_from_js(fonts: &JsValue) -> Result<Vec<Cow<'static, [u8]>>, JsValue> {
+    let fonts = fonts
+        .dyn_ref::<Array>()
+        .ok_or_else(|| JsValue::from_str("start: fonts must be an array of font files"))?;
+    Ok(fonts
+        .iter()
+        .map(|font| Cow::Owned(Uint8Array::new(&font).to_vec()))
+        .collect())
 }
 
 /// Keeps the session alive for the life of the page.

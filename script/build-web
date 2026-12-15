@@ -123,6 +123,21 @@ cp crates/zed_web/web/style.css "$staging/style.css"
 style_name=$(add_asset "$staging/style.css" style css)
 cp crates/zed_web/web/preflight.js "$staging/preflight.js"
 preflight_name=$(add_asset "$staging/preflight.js" preflight js)
+# The fonts are files of their own rather than part of the module: boot.js downloads them next to
+# it, and the browser keeps them cached when a new build changes the module. Their licenses travel
+# with them.
+font_names=()
+for font in assets/fonts/*/*.ttf; do
+    stem=$(basename "$font" .ttf)
+    cp "$font" "$staging/$stem.ttf"
+    font_names+=("$(add_asset "$staging/$stem.ttf" "$stem" ttf)")
+done
+for license in assets/fonts/*/*.txt; do
+    family=$(basename "$(dirname "$license")")
+    mkdir -p "$staging/assets/fonts/$family"
+    cp "$license" "$staging/assets/fonts/$family/"
+done
+fonts=$(IFS=,; echo "${font_names[*]}")
 worker_name=""
 if ((threads)); then
     sed -e "s/@SCRIPT@/$script_name/g" crates/zed_web/web/worker.js > "$staging/worker.js"
@@ -130,6 +145,7 @@ if ((threads)); then
 fi
 sed -e "s/@SCRIPT@/$script_name/g" -e "s/@WASM@/$wasm_name/g" \
     -e "s/@PREFLIGHT@/$preflight_name/g" -e "s/@WORKER@/$worker_name/g" \
+    -e "s/@FONTS@/$fonts/g" \
     crates/zed_web/web/boot.js > "$staging/boot.js"
 boot_name=$(add_asset "$staging/boot.js" boot js)
 sed -e "s/@STYLE@/$style_name/g" -e "s/@PREFLIGHT@/$preflight_name/g" \
@@ -139,6 +155,8 @@ sed -e "s/@STYLE@/$style_name/g" -e "s/@PREFLIGHT@/$preflight_name/g" \
 if [[ $profile == release-web ]]; then
     # Served in place of the originals to browsers that accept brotli.
     for file in "$staging/index.html" "$staging"/assets/*; do
+        # The fonts' licenses, in a directory of their own, are not downloaded.
+        [[ -f "$file" ]] || continue
         brotli --best --keep --force "$file"
     done
 fi
@@ -158,6 +176,15 @@ for file in "$output/assets/$wasm_name" "$output/assets/$script_name"; do
         echo "  $(basename "$file"): $(file_size "$file") bytes"
     fi
 done
+fonts_size=0
+fonts_compressed=0
+for name in "${font_names[@]}"; do
+    fonts_size=$((fonts_size + $(file_size "$output/assets/$name")))
+    if [[ -f "$output/assets/$name.br" ]]; then
+        fonts_compressed=$((fonts_compressed + $(file_size "$output/assets/$name.br")))
+    fi
+done
+echo "  ${#font_names[@]} fonts: $fonts_size bytes, $fonts_compressed with brotli"
 
 if [[ $profile == release-web ]] && ! script/web-size check "$output"; then
     # What the module is made of tells where the bytes went.

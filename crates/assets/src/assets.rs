@@ -23,14 +23,15 @@ util::fs_embed! {
     exclude = ["themes/src/*", "*.DS_Store"],
 }
 
-// The web client plays no sounds: they would only make its module larger.
+// The web client plays no sounds, and downloads its fonts as files of their own next to its
+// module (`script/build-web`), which keeps them cached when a new build changes the module: both
+// would only make the module larger.
 #[cfg(target_family = "wasm")]
 util::fs_embed! {
     pub struct Assets,
     crate_relative = "../../assets",
     root_relative = "assets",
     include = [
-        "fonts/**/*",
         "icons/**/*",
         "images/**/*",
         "themes/**/*",

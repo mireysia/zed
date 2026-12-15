@@ -15,5 +15,5 @@ budget = 6_000_000
 # The size of the module when this file last changed. A module more than `growth` larger fails the
 # check: if the growth is expected, the commit that brings it sets `reference` to the new size and
 # says why in its message.
-reference = 3_642_558
+reference = 3_176_668
 growth = 0.05
