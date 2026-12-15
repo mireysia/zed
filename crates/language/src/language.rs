@@ -1296,23 +1296,28 @@ impl Language {
         if let Some(grammar) = self.grammar.take() {
             let grammar =
                 Arc::try_unwrap(grammar).map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
-            let language = grammar.parseable_language()?;
             let mut pending = queries.pending();
             #[cfg(not(target_family = "wasm"))]
-            executor
-                .scoped(|scope| {
-                    for query in &mut pending {
-                        let language = &language;
-                        scope.spawn(async move { query.compile(language) });
-                    }
-                })
-                .await;
-            // A browser has no `scoped`, and the grammar is only valid on this thread there.
+            {
+                let language = grammar.parseable_language()?;
+                executor
+                    .scoped(|scope| {
+                        for query in &mut pending {
+                            let language = &language;
+                            scope.spawn(async move { query.compile(language) });
+                        }
+                    })
+                    .await;
+            }
+            // A browser has no `scoped`, and the grammar is only valid on the thread that resolves
+            // it there. Each query compiles in a task slice of its own: a single-threaded client
+            // runs this on the page's main thread, where Rust's queries took 118 ms at once.
             #[cfg(target_family = "wasm")]
             {
                 _ = executor;
                 for query in &mut pending {
-                    query.compile(&language);
+                    query.compile(&grammar.parseable_language()?);
+                    futures_lite::future::yield_now().await;
                 }
             }
             let grammar = grammar.with_pending_queries(pending, &mut self.config)?;
