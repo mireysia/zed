@@ -28,6 +28,7 @@ thread-cache-allocator = []
 [dependencies]
 anyhow.workspace = true
 fuzzy.workspace = true
+fuzzy_nucleo.workspace = true
 path.workspace = true
 proto.workspace = true
 

@@ -21271,6 +21271,7 @@ dependencies = [
  "anyhow",
  "futures 0.3.34",
  "fuzzy",
+ "fuzzy_nucleo",
  "gpui",
  "gpui_platform",
  "gpui_platform_web",

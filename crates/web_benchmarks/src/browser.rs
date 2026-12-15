@@ -162,6 +162,14 @@ enum Benchmark {
     /// The same, split into `tasks` tasks, then merged. On the main thread, these are slices that
     /// let the browser draw in between.
     FuzzySplit { query: &'static str, tasks: usize },
+    /// Matches all the paths with the file finder's matcher (nucleo), in one task.
+    Nucleo { query: &'static str },
+    /// The same, through `fuzzy_nucleo::match_path_sets`: in batches of `fuzzy::batches::BATCH_SIZE`
+    /// in a browser, one after the other without workers, in parallel with them.
+    NucleoBatched { query: &'static str },
+    /// Each batch of `match_path_sets` as a task of its own: the longest is the longest that the
+    /// main thread is held, without workers.
+    NucleoSlices { query: &'static str },
     /// Decodes one `UpdateWorktree` of 256 entries.
     DecodeBatch,
     /// Decodes every update that replicates buck2's tree.
@@ -190,6 +198,13 @@ impl Benchmark {
                     "fuzzy-split-{tasks}/{}-chars/{query}",
                     query.chars().count()
                 )
+            }
+            Self::Nucleo { query } => format!("nucleo/{}-chars/{query}", query.chars().count()),
+            Self::NucleoBatched { query } => {
+                format!("nucleo-batched/{}-chars/{query}", query.chars().count())
+            }
+            Self::NucleoSlices { query } => {
+                format!("nucleo-slices/{}-chars/{query}", query.chars().count())
             }
             Self::DecodeBatch => "decode/update-worktree-256".to_string(),
             Self::DecodeTree => format!("decode/whole-tree-{}", data.tree.len()),
@@ -281,6 +296,9 @@ async fn run_benchmarks(options: Options, cx: &mut AsyncApp) -> Result<Value> {
             query,
             tasks: parallelism,
         });
+        benchmarks.push(Benchmark::Nucleo { query });
+        benchmarks.push(Benchmark::NucleoBatched { query });
+        benchmarks.push(Benchmark::NucleoSlices { query });
     }
     benchmarks.extend([Benchmark::DecodeBatch, Benchmark::DecodeTree]);
     // How the allocator's lock scales: one task, a few, then one per worker.
@@ -398,6 +416,61 @@ async fn run_once(
                 matches.extend(segment_matches);
                 sample.work_ms += segment_sample.work_ms;
                 sample.longest_task_ms = sample.longest_task_ms.max(segment_sample.work_ms);
+            }
+            matches.sort_unstable_by(|a, b| b.cmp(a));
+            matches.truncate(MAX_PATH_MATCHES);
+            sample.check = matches.len() as u64;
+            Ok(sample)
+        }
+        Benchmark::Nucleo { query } => {
+            let data = data.clone();
+            let (matches, sample) = executor
+                .spawn(async move { nucleo_match_paths(&data.tree, query) })
+                .await;
+            Ok(Sample {
+                check: matches.len() as u64,
+                ..sample
+            })
+        }
+        Benchmark::NucleoBatched { query } => {
+            let started = Instant::now();
+            let candidate_sets = [TreeCandidates(data.clone())];
+            let matches = fuzzy_nucleo::match_path_sets(
+                &candidate_sets,
+                query,
+                &None,
+                fuzzy_nucleo::PathMatchOptions {
+                    max_results: fuzzy_nucleo::MaxResults::limit::<MAX_PATH_MATCHES>(),
+                    ..Default::default()
+                },
+                executor.clone(),
+            )
+            .await;
+            let work_ms = milliseconds(started.elapsed());
+            Ok(Sample {
+                work_ms,
+                check: matches.len() as u64,
+                ..Sample::default()
+            })
+        }
+        Benchmark::NucleoSlices { query } => {
+            let batches = data.tree.len().div_ceil(fuzzy::batches::BATCH_SIZE);
+            let tasks = (0..batches)
+                .map(|batch| {
+                    let data = data.clone();
+                    executor.spawn(async move {
+                        let start = batch * fuzzy::batches::BATCH_SIZE;
+                        let end = (start + fuzzy::batches::BATCH_SIZE).min(data.tree.len());
+                        nucleo_match_paths(&data.tree[start..end], query)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut sample = Sample::default();
+            let mut matches = Vec::new();
+            for (batch_matches, batch_sample) in futures::future::join_all(tasks).await {
+                matches.extend(batch_matches);
+                sample.work_ms += batch_sample.work_ms;
+                sample.longest_task_ms = sample.longest_task_ms.max(batch_sample.work_ms);
             }
             matches.sort_unstable_by(|a, b| b.cmp(a));
             matches.truncate(MAX_PATH_MATCHES);
@@ -565,6 +638,72 @@ fn match_paths(entries: &[TreeEntry], query: &str) -> (Vec<PathMatch>, Sample) {
             ..Sample::default()
         },
     )
+}
+
+fn nucleo_match_paths(entries: &[TreeEntry], query: &str) -> (Vec<fuzzy_nucleo::PathMatch>, Sample) {
+    let started = Instant::now();
+    let candidates = entries
+        .iter()
+        .map(|entry| fuzzy_nucleo::PathMatchCandidate::new(&entry.path, entry.is_dir, None))
+        .collect();
+    let matches = fuzzy_nucleo::match_fixed_path_set(
+        candidates,
+        0,
+        None,
+        query,
+        fuzzy_nucleo::PathMatchOptions {
+            max_results: fuzzy_nucleo::MaxResults::limit::<MAX_PATH_MATCHES>(),
+            ..Default::default()
+        },
+        PathStyle::Unix,
+    );
+    let work_ms = milliseconds(started.elapsed());
+    (
+        matches,
+        Sample {
+            work_ms,
+            longest_task_ms: work_ms,
+            ..Sample::default()
+        },
+    )
+}
+
+/// buck2's paths as one worktree, for `fuzzy_nucleo::match_path_sets`: cloning it only clones
+/// the `Arc` of the data, as cloning a worktree's snapshot clones its trees' `Arc`s.
+#[derive(Clone)]
+struct TreeCandidates(Arc<Data>);
+
+impl<'a> fuzzy_nucleo::PathMatchCandidateSet<'a> for TreeCandidates {
+    type Candidates = std::iter::Map<
+        std::slice::Iter<'a, TreeEntry>,
+        fn(&'a TreeEntry) -> fuzzy_nucleo::PathMatchCandidate<'a>,
+    >;
+
+    fn id(&self) -> usize {
+        0
+    }
+
+    fn len(&self) -> usize {
+        self.0.tree.len()
+    }
+
+    fn root_is_file(&self) -> bool {
+        false
+    }
+
+    fn prefix(&self) -> Arc<path::rel_path::RelPath> {
+        path::rel_path::RelPath::empty_arc()
+    }
+
+    fn candidates(&'a self, start: usize) -> Self::Candidates {
+        self.0.tree[start.min(self.0.tree.len())..]
+            .iter()
+            .map(|entry| fuzzy_nucleo::PathMatchCandidate::new(&entry.path, entry.is_dir, None))
+    }
+
+    fn path_style(&self) -> PathStyle {
+        PathStyle::Unix
+    }
 }
 
 fn decode<'a>(updates: impl Iterator<Item = &'a Vec<u8>>) -> Result<Sample> {
