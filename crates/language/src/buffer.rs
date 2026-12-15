@@ -2037,8 +2037,8 @@ impl Buffer {
 
     fn request_autoindent(&mut self, cx: &mut Context<Self>, block_budget: Option<Duration>) {
         if let Some(indent_sizes) = self.compute_autoindents() {
-            let indent_sizes = cx.background_spawn(indent_sizes);
             let Some(block_budget) = block_budget else {
+                let indent_sizes = cx.background_spawn(indent_sizes);
                 self.pending_autoindent = Some(cx.spawn(async move |this, cx| {
                     let indent_sizes = indent_sizes.await;
                     this.update(cx, |this, cx| {
@@ -6269,19 +6269,36 @@ pub(crate) fn trailing_whitespace_ranges(
 /// with the page: under a frame, which leaves the browser room to draw.
 const MAIN_THREAD_PARSE_SLICE: Duration = Duration::from_millis(4);
 
-/// Waits for `task` on the main thread, up to `budget`. A browser's main thread can't block:
-/// there, the task always comes back unfinished, to be awaited.
-fn block_with_timeout<T: 'static>(
+/// Computes `future` in the background while the main thread waits for it, up to `budget`; past
+/// that, the computation goes on, to be awaited.
+///
+/// A browser's main thread can't wait for a background task. There, `future` runs on the main
+/// thread itself for up to `budget`: an autoindent only yields to let other work run, so it
+/// progresses each time it is polled again. Leaving it to the background instead would apply the
+/// indentation after the keystrokes that follow, which other requests, such as a completion,
+/// would then race.
+fn block_with_timeout<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
     cx: &App,
     budget: Duration,
-    task: Task<T>,
-) -> Result<T, impl Future<Output = T> + use<T>> {
+    future: F,
+) -> Result<T, impl Future<Output = T> + use<T, F>> {
     #[cfg(not(target_family = "wasm"))]
-    return cx.foreground_executor().block_with_timeout(budget, task);
+    return cx
+        .foreground_executor()
+        .block_with_timeout(budget, cx.background_spawn(future));
     #[cfg(target_family = "wasm")]
     {
-        _ = (cx, budget);
-        Err(task)
+        let mut future = Box::pin(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let started = Instant::now();
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return Ok(output);
+            }
+            if started.elapsed() >= budget {
+                return Err(cx.background_spawn(future));
+            }
+        }
     }
 }
 
