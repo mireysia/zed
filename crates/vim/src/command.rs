@@ -6,36 +6,39 @@ use editor::{
     actions::{SortLinesCaseInsensitive, SortLinesCaseSensitive},
     display_map::ToDisplayPoint,
 };
+#[cfg(not(target_family = "wasm"))]
 use futures::AsyncWriteExt as _;
 use gpui::{
-    Action, App, AppContext as _, Context, Global, Keystroke, Task, TaskExt, WeakEntity, Window,
-    actions,
+    Action, App, AppContext as _, Context, Entity, Global, Keystroke, Task, TaskExt, WeakEntity,
+    Window, actions,
 };
 use itertools::Itertools;
 use language::Point;
 use multi_buffer::MultiBufferRow;
-use project::ProjectPath;
+use project::{Project, ProjectPath};
 use regex::Regex;
 use schemars::JsonSchema;
 use search::{BufferSearchBar, SearchOptions};
 use serde::Deserialize;
 use settings::{Settings, SettingsStore};
+#[cfg(not(target_family = "wasm"))]
+use std::process::Stdio;
 use std::{
     iter::Peekable,
     ops::{Deref, Range},
     path::{Path, PathBuf},
-    process::Stdio,
     str::Chars,
     sync::OnceLock,
-    time::Instant,
 };
 use task::{HideStrategy, RevealStrategy, SaveStrategy, Shell, SpawnInTerminal, TaskId};
+#[cfg(not(target_family = "wasm"))]
 use ui::ActiveTheme;
 use util::{
     ResultExt,
     paths::PathStyle,
     rel_path::{RelPath, RelPathBuf},
 };
+use web_time::Instant;
 use workspace::{Item, SaveIntent, Workspace, notifications::NotifyResultExt};
 use workspace::{SplitDirection, notifications::DetachAndPromptErr};
 use zed_actions::{OpenDocs, RevealTarget};
@@ -2492,6 +2495,20 @@ impl ShellExec {
             return;
         };
 
+        self.filter(project, command, vim, window, cx);
+    }
+
+    /// Runs the command as a local process, with the lines of the range as its input, and puts
+    /// its output in their place, or after them for `:r !`.
+    #[cfg(not(target_family = "wasm"))]
+    fn filter(
+        &self,
+        project: Entity<Project>,
+        command: String,
+        vim: &mut Vim,
+        window: &mut Window,
+        cx: &mut Context<Vim>,
+    ) {
         let mut input_snapshot = None;
         let mut input_range = None;
         let mut needs_newline_prefix = false;
@@ -2615,6 +2632,20 @@ impl ShellExec {
             .log_err();
         });
         vim.running_command.replace(task);
+    }
+
+    /// A browser can't start a process: commands in a terminal of the server work (`:!cmd`), not
+    /// filters, which would need the server's process server to run them without a terminal.
+    #[cfg(target_family = "wasm")]
+    fn filter(
+        &self,
+        _project: Entity<Project>,
+        command: String,
+        _vim: &mut Vim,
+        _window: &mut Window,
+        _cx: &mut Context<Vim>,
+    ) {
+        log::warn!("filtering text through `{command}` is not available in a browser yet");
     }
 }
 

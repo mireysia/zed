@@ -20482,6 +20482,7 @@ dependencies = [
  "util",
  "util_macros",
  "vim_mode_setting",
+ "web-time",
  "workspace",
  "zed_actions",
 ]
