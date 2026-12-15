@@ -5,45 +5,11 @@
 // lists that these tests read. They click the canvas where the reflection says a row is.
 const { test, expect } = require("@playwright/test");
 const { existsSync, rmSync, writeFileSync, statSync } = require("node:fs");
-const { report, submitToken } = require("./helpers");
+const { canvasGeometry, clickRow, panelRows, report, submitToken } = require("./helpers");
 
 // The workspace's volume, which this container shares with ws-demo, as compose.yml mounts it.
 const workspace = "/workspace/repo";
 const newFile = `${workspace}/nouveau.rs`;
-
-/** The rows the panel draws, with the list's geometry, in GPUI's logical pixels. */
-async function panelRows(page) {
-    return page.evaluate(() => {
-        const list = document.getElementById("project-panel-rows");
-        if (!list) {
-            return null;
-        }
-        return {
-            ...list.dataset,
-            rows: [...list.children].map((row) => ({ ...(/** @type {HTMLElement} */ (row)).dataset })),
-        };
-    });
-}
-
-/** Scales GPUI's logical pixels to the page's, from the canvas's size. */
-async function canvasGeometry(page, viewportWidth) {
-    const rect = await page.locator("canvas").boundingBox();
-    if (!rect) {
-        throw new Error("no canvas");
-    }
-    return { left: rect.x, top: rect.y, scale: rect.width / Number(viewportWidth) };
-}
-
-async function clickRow(page, path) {
-    const panel = await panelRows(page);
-    const row = panel?.rows.find((candidate) => candidate.path === path);
-    expect(row, `a row for ${path}`).toBeTruthy();
-    const canvas = await canvasGeometry(page, panel.viewportWidth);
-    await page.mouse.click(
-        canvas.left + (Number(panel.left) + 40) * canvas.scale,
-        canvas.top + (Number(row.top) + Number(panel.rowHeight) / 2) * canvas.scale,
-    );
-}
 
 async function expectRow(page, path, shown = true) {
     await expect
