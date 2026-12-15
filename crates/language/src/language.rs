@@ -102,7 +102,9 @@ pub use toolchain::{
     LanguageToolchainStore, LocalLanguageToolchainStore, Toolchain, ToolchainList, ToolchainLister,
     ToolchainMetadata, ToolchainScope,
 };
-use tree_sitter::{self, QueryCursor, WasmStore, wasmtime};
+use tree_sitter::{self, QueryCursor};
+#[cfg(not(target_family = "wasm"))]
+use tree_sitter::{WasmStore, wasmtime};
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 
@@ -143,11 +145,17 @@ where
     F: FnOnce(&mut Parser) -> R,
 {
     let mut parser = PARSERS.lock().pop().unwrap_or_else(|| {
-        let mut parser = Parser::new();
-        parser
-            .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
-            .unwrap();
-        parser
+        // Natively, the grammars of extensions run in wasmtime. The browser has no wasmtime.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut parser = Parser::new();
+            parser
+                .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
+                .unwrap();
+            parser
+        }
+        #[cfg(target_family = "wasm")]
+        Parser::new()
     });
     // Tree-sitter auto-resets the parser at the end of a successful parse,
     // but the cancellation paths (progress callback returning `Break`,
@@ -169,9 +177,27 @@ where
     func(cursor.deref_mut())
 }
 
+#[cfg(not(target_family = "wasm"))]
 static WASM_ENGINE: LazyLock<wasmtime::Engine> = LazyLock::new(|| {
     wasmtime::Engine::new(&wasmtime::Config::new()).expect("Failed to create Wasmtime engine")
 });
+
+/// Loads a grammar compiled to WebAssembly, as extensions ship them.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn load_wasm_grammar(name: &str, wasm_bytes: &[u8]) -> Result<tree_sitter::Language> {
+    Ok(with_parser(|parser| {
+        let mut store = parser.take_wasm_store().unwrap();
+        let grammar = store.load_language(name, wasm_bytes);
+        parser.set_wasm_store(store).unwrap();
+        grammar
+    })?)
+}
+
+/// The web client will load grammars with tree-sitter's loader for the browser.
+#[cfg(target_family = "wasm")]
+pub(crate) fn load_wasm_grammar(name: &str, _wasm_bytes: &[u8]) -> Result<tree_sitter::Language> {
+    anyhow::bail!("cannot load the grammar {name}: the web client does not load grammars yet")
+}
 
 /// A shared grammar for plain text, exposed for reuse by downstream crates.
 pub static PLAIN_TEXT: LazyLock<Arc<Language>> = LazyLock::new(|| {

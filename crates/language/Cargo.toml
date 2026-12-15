@@ -73,12 +73,17 @@ tree-sitter-md = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
-tree-sitter = { workspace = true, features = ["wasm"] }
+tree-sitter.workspace = true
 unicase.workspace = true
 util.workspace = true
 watch.workspace = true
 zlog.workspace = true
 ztracing.workspace = true
+
+# The `wasm` feature runs the grammars of extensions in wasmtime, which only builds natively. The web
+# client will load grammars with tree-sitter's own loader for the browser.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tree-sitter = { workspace = true, features = ["wasm"] }
 
 [dev-dependencies]
 collections = { workspace = true, features = ["test-support"] }
