@@ -139,9 +139,9 @@ use std::{
     vec,
 };
 // `std::time::Instant::now` panics in a browser: `web_time`'s is std's natively.
-use web_time::Instant;
 use sum_tree::Dimensions;
 use text::{Anchor, BufferId, LineEnding, OffsetRangeExt, ToPoint as _};
+use web_time::Instant;
 
 use util::{
     ConnectionResult, ResultExt as _, debug_panic, defer, maybe, merge_json_value_into,
@@ -6286,18 +6286,21 @@ impl LspStore {
         let Some(language) = buffer.read(cx).language().cloned() else {
             return HashSet::default();
         };
+        let language_name = language.name();
         let registered_language_servers = self
             .languages
-            .lsp_adapters(&language.name())
+            .lsp_adapters(&language_name)
             .into_iter()
             .map(|lsp_adapter| lsp_adapter.name())
             .collect::<HashSet<_>>();
         self.language_server_statuses
             .iter()
             .filter_map(|(server_id, server_status)| {
-                registered_language_servers
-                    .contains(&server_status.name)
-                    .then_some(*server_id)
+                // The host says which language each of its servers serves, so a client that
+                // lacks a server's adapter, as the web client lacks them all, still uses it.
+                (registered_language_servers.contains(&server_status.name)
+                    || server_status.language_name.as_ref() == Some(&language_name))
+                .then_some(*server_id)
             })
             .collect()
     }
