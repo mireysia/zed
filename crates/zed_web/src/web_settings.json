@@ -1,0 +1,10 @@
+// The web client's own defaults, between Zed's and the user's settings (the layer of Zed's
+// system-wide settings): the user's settings still override them.
+{
+  // The project panel on the left, where the web client's users expect it.
+  "project_panel": {
+    "dock": "left"
+  },
+  // The web client has no agent yet: no threads sidebar, agent panel or edit predictions.
+  "disable_ai": true
+}

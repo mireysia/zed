@@ -168,6 +168,12 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     #[cfg(not(target_family = "wasm"))]
     load_fonts(cx)?;
     settings::init(cx);
+    let result = SettingsStore::update_global(cx, |store, cx| {
+        store.set_global_settings(include_str!("web_settings.json"), cx)
+    });
+    if let Err(error) = result.result() {
+        log::error!("invalid web client settings: {error:#}");
+    }
     // Telemetry goes to zed.dev, which the web client never reaches.
     UserSettings::update(cx, |settings| {
         settings.telemetry = Some(settings::TelemetrySettingsContent {
