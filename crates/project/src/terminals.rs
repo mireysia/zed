@@ -16,15 +16,16 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
+#[cfg(not(target_family = "wasm"))]
+use task::ShellBuilder;
+use task::{Shell, ShellKind, SpawnInTerminal};
 use terminal::{
     Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
     terminal_settings::TerminalSettings,
 };
-use util::{
-    command::new_std_command, get_default_system_shell, get_system_shell, maybe, paths::PathStyle,
-    rel_path::RelPath,
-};
+#[cfg(not(target_family = "wasm"))]
+use util::{command::new_std_command, get_default_system_shell, get_system_shell};
+use util::{maybe, paths::PathStyle, rel_path::RelPath};
 use worktree::WorktreeId;
 
 use crate::{Project, ProjectPath};
@@ -32,6 +33,18 @@ use crate::{Project, ProjectPath};
 pub use process_server::{
     ProcessServerTerminal, ProcessServerTerminalRequest, open_process_server_terminal,
 };
+
+/// A browser has no shell of its own: its terminals run on the server, which announces its shell.
+/// Without that, a POSIX shell of the server.
+#[cfg(target_family = "wasm")]
+fn get_default_system_shell() -> String {
+    "/bin/sh".to_string()
+}
+
+#[cfg(target_family = "wasm")]
+fn get_system_shell() -> String {
+    get_default_system_shell()
+}
 
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
@@ -672,6 +685,9 @@ impl Project {
         TerminalSettings::get(settings_location, cx)
     }
 
+    /// Runs a command in a shell of the project's host, as a local process: natively only. A
+    /// browser can't start one; its commands would run in the server's process server.
+    #[cfg(not(target_family = "wasm"))]
     pub fn exec_in_shell(
         &self,
         command: String,

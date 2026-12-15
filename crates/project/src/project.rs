@@ -18,29 +18,7 @@ pub mod search;
 pub mod task_inventory;
 pub mod task_store;
 pub mod telemetry_snapshot;
-#[cfg(not(target_family = "wasm"))]
 pub mod terminals;
-/// The web client's terminals come later: until then, its projects have none.
-#[cfg(target_family = "wasm")]
-pub mod terminals {
-    use super::*;
-
-    pub struct Terminals {
-        #[allow(dead_code)]
-        pub(crate) local_handles: Vec<()>,
-    }
-
-    impl Project {
-        /// As natively, where `terminals.rs` defines it.
-        pub fn active_project_directory(&self, cx: &App) -> Option<Arc<Path>> {
-            self.active_entry()
-                .and_then(|entry_id| self.worktree_for_entry(entry_id, cx))
-                .into_iter()
-                .chain(self.worktrees(cx))
-                .find_map(|tree| tree.read(cx).root_dir())
-        }
-    }
-}
 pub mod toolchain_store;
 pub mod trusted_worktrees;
 pub mod worktree_store;

@@ -108,17 +108,17 @@ watch.workspace = true
 wax.workspace = true
 web-time.workspace = true
 which.workspace = true
+terminal.workspace = true
 worktree.workspace = true
 zed_credentials_provider.workspace = true
 zeroize.workspace = true
 zlog.workspace = true
 ztracing.workspace = true
 
-# Local processes, files and sockets (smol), and local terminals: natively only. A remote
-# project, the web client's, asks the server for them.
+# Local processes, files and sockets (smol): natively only. A remote project, the web client's,
+# asks the server for them, and its terminals run in the server's process server.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 smol.workspace = true
-terminal.workspace = true
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
