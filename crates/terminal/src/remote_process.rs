@@ -28,6 +28,13 @@ const ACK_THRESHOLD: u64 = 32 * 1024;
 /// How often parsed output is acknowledged at most once the output pauses, so that outputs in
 /// quick succession share one acknowledgment.
 const ACK_INTERVAL: Duration = Duration::from_millis(5);
+/// How much output is parsed under one hold of the terminal's lock. The main thread takes the
+/// lock to draw: while a worker parses, it waits for at most one batch (tens of microseconds).
+const PARSE_BATCH: usize = 4 * 1024;
+/// How long the parse runs before it yields. A single-threaded browser parses on its main
+/// thread, which then draws between two slices; elsewhere, the background executor's other
+/// tasks get their turn.
+const PARSE_SLICE: Duration = Duration::from_millis(4);
 const DEFAULT_DETACH_REASON: &str = "Detached from the process";
 
 /// A process to attach a terminal to.
@@ -307,6 +314,8 @@ pub(crate) struct RemoteOutputReader {
     echo_timer: EchoTimer,
     /// Its clock times the acknowledgments, so that tests control it.
     executor: BackgroundExecutor,
+    /// When the current slice of parsing started, on the system's clock.
+    slice_start: Instant,
 }
 
 impl RemoteOutputReader {
@@ -334,6 +343,7 @@ impl RemoteOutputReader {
             events_tx,
             echo_timer,
             executor: executor.clone(),
+            slice_start: Instant::now(),
         }
     }
 
@@ -375,13 +385,14 @@ impl RemoteOutputReader {
             };
             // Everything already received is parsed before acknowledging, so that one
             // acknowledgment covers it all.
+            self.slice_start = Instant::now();
             let mut event = event;
             loop {
                 let Some(current) = event else {
                     self.detach(None);
                     return;
                 };
-                if !self.handle(current) {
+                if !self.handle(current).await {
                     return;
                 }
                 match events.next().now_or_never() {
@@ -394,7 +405,7 @@ impl RemoteOutputReader {
     }
 
     /// Returns whether more events may follow.
-    fn handle(&mut self, event: RemoteProcessEvent) -> bool {
+    async fn handle(&mut self, event: RemoteProcessEvent) -> bool {
         match event {
             RemoteProcessEvent::Output { offset, data } => {
                 if offset != self.next_offset {
@@ -404,7 +415,7 @@ impl RemoteOutputReader {
                     )));
                     return false;
                 }
-                self.parse(&data);
+                self.parse(&data).await;
                 self.echo_timer.output_parsed();
                 self.next_offset += data.len() as u64;
                 log::trace!(
@@ -433,7 +444,7 @@ impl RemoteOutputReader {
                     self.generation,
                 );
                 self.parser = OutputParser::new();
-                self.parse(&vt);
+                self.parse(&vt).await;
                 self.events_tx
                     .unbounded_send(PtyEvent::AdoptTerm(self.term.clone(), self.generation))
                     .ok();
@@ -444,7 +455,7 @@ impl RemoteOutputReader {
                 // The output before the snapshot may end inside a sequence, which the snapshot
                 // already accounts for: a new parser starts it from a clean state.
                 self.parser = OutputParser::new();
-                self.parse(&vt);
+                self.parse(&vt).await;
                 self.next_offset = offset;
                 self.acknowledge();
             }
@@ -472,10 +483,20 @@ impl RemoteOutputReader {
         true
     }
 
-    fn parse(&mut self, bytes: &[u8]) {
-        let mut term = self.term.lock();
-        self.parser.advance(&mut term, bytes);
-        drop(term);
+    /// Parses `bytes` a batch at a time, each under its own hold of the terminal's lock, and
+    /// yields once a slice of parsing is over, after showing what it parsed.
+    async fn parse(&mut self, bytes: &[u8]) {
+        for batch in bytes.chunks(PARSE_BATCH) {
+            {
+                let mut term = self.term.lock();
+                self.parser.advance(&mut term, batch);
+            }
+            if self.slice_start.elapsed() >= PARSE_SLICE {
+                self.wake_up();
+                futures_lite::future::yield_now().await;
+                self.slice_start = Instant::now();
+            }
+        }
         self.wake_up();
     }
 
