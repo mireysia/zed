@@ -6,7 +6,10 @@
 //! natively too.
 
 mod connection;
+mod file_search;
 mod gallery;
+mod page;
+mod project_panel;
 #[cfg(target_family = "wasm")]
 mod session;
 mod text_field;
@@ -82,7 +85,7 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
             })
             .detach();
             let connection = session::connect(options, cx);
-            open_window(Some(connection), cx);
+            open_window(requested_view(), Some(connection), cx);
         });
     Ok(())
 }
@@ -117,6 +120,23 @@ fn requested_backend() -> gpui_platform::WebBackendPreference {
     }
 }
 
+/// `?view=gallery` shows the gallery of Zed's components instead of the project.
+#[cfg(target_family = "wasm")]
+fn requested_view() -> connection::View {
+    let search = web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default();
+    let gallery = search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|parameter| parameter == "view=gallery");
+    if gallery {
+        connection::View::Gallery
+    } else {
+        connection::View::Project
+    }
+}
+
 /// Sets up what the views need: fonts, settings, themes, key bindings and the editor behind
 /// `ui_input` fields. Settings and themes are initialized as on desktop. In a browser, the module
 /// embeds no font: `start` adds those that the page downloaded.
@@ -124,6 +144,14 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     #[cfg(not(target_family = "wasm"))]
     load_fonts(cx)?;
     settings::init(cx);
+    // Telemetry goes to zed.dev, which the web client never reaches.
+    UserSettings::update(cx, |settings| {
+        settings.telemetry = Some(settings::TelemetrySettingsContent {
+            diagnostics: Some(false),
+            metrics: Some(false),
+            ..Default::default()
+        });
+    });
     theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
     component::init();
     load_default_keymap(cx);
@@ -191,11 +219,15 @@ fn load_fonts(cx: &App) -> anyhow::Result<()> {
     cx.text_system().add_fonts(fonts)
 }
 
-pub fn open_window(connection: Option<Entity<connection::ServerConnection>>, cx: &mut App) {
-    cx.open_window(WindowOptions::default(), |window, cx| {
+pub fn open_window(
+    view: connection::View,
+    connection: Option<Entity<connection::ServerConnection>>,
+    cx: &mut App,
+) {
+    cx.open_window(WindowOptions::default(), move |window, cx| {
         #[cfg(target_family = "wasm")]
         window.on_next_frame(|_, _| mark_startup("zed:first-frame"));
-        cx.new(|cx| connection::WebClientWindow::new(connection, window, cx))
+        cx.new(|cx| connection::WebClientWindow::new(view, connection, window, cx))
     })
     .detach_and_log_err(cx);
 }
@@ -287,5 +319,22 @@ impl Render for HelloZed {
                     .child(Label::new("Emoji 🦀 🎉 👩‍💻 and CJK 漢字 かな カナ 한글"))
                     .child(self.input.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use settings::Settings as _;
+
+    /// `inventory` registers the settings of each crate that the module links. The project's are
+    /// read as soon as the session opens it: a missing one would only show then, as a panic.
+    #[gpui::test]
+    fn the_settings_of_the_project_are_registered(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx).expect("the web client initializes");
+            project::project_settings::ProjectSettings::get_global(cx);
+            worktree::WorktreeSettings::get_global(cx);
+            language::language_settings::AllLanguageSettings::get_global(cx);
+        });
     }
 }

@@ -3,29 +3,33 @@
 //! The page starts the module once its pre-test passed, with what the session needs: a function
 //! that requests tickets, which keeps the access token out of the module, and the certificate and
 //! port of the WebTransport endpoint. The session opens through `RemoteClient`, as on desktop,
-//! then adds the server's workspace as a worktree and counts its entries.
+//! then opens a remote project on it, adds the server's workspace as its worktree, and follows
+//! the worktree as the server replicates it.
 
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
+use client::{Client, UserStore};
+use fs::{Fs, WebFs};
 use futures::channel::oneshot;
 use gpui::{App, AppContext as _, AsyncApp, Entity, Global, Subscription, Task, WeakEntity};
+use http_client::{BlockedHttpClient, HttpClientWithUrl};
 use js_sys::{Array, Function, Reflect, Uint8Array};
+use language::LanguageRegistry;
+use managed_resources::ManagedResourceStore;
+use project::{Project, Worktree};
 use release_channel::ReleaseChannel;
 use remote::{
     ConnectionIdentifier, ConnectionState, RemoteClient, RemoteClientDelegate, RemoteClientEvent,
     RemoteConnectionOptions, RemotePlatform,
     web_transport::{SessionCloseReason, WebClientPage, WebTransportConnectionOptions},
 };
-use rpc::{
-    TypedEnvelope,
-    proto::{self, REMOTE_SERVER_PROJECT_ID},
-};
 use semver::Version;
+use settings::Settings as _;
 use util::ResultExt as _;
 use wasm_bindgen::{JsCast as _, JsValue};
 
-use crate::connection::{FailureKind, Link, ServerConnection, Snapshot};
+use crate::connection::{FailureKind, Link, ServerConnection, Snapshot, Tree};
 
 /// Where the browser keeps its session identifier, see [`browser_identifier`].
 const IDENTIFIER_KEY: &str = "zed-session-id";
@@ -106,9 +110,10 @@ fn fonts_from_js(fonts: &JsValue) -> Result<Vec<Cow<'static, [u8]>>, JsValue> {
         .collect())
 }
 
-/// Keeps the session alive for the life of the page.
+/// Keeps the session and its project alive for the life of the page.
 struct ActiveSession {
     _client: Entity<RemoteClient>,
+    project: Option<Entity<Project>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -210,7 +215,7 @@ async fn open(
     crate::mark_startup("zed:session");
     connection.update(cx, |connection, cx| connection.set_link(Link::Up, cx));
 
-    let proto_client = cx.update(|cx| {
+    cx.update(|cx| {
         let subscriptions = vec![
             cx.observe(&client, {
                 let connection = connection.downgrade();
@@ -249,28 +254,22 @@ async fn open(
                 }
             }),
         ];
-        let proto_client = client.read(cx).proto_client();
         cx.set_global(ActiveSession {
             _client: client.clone(),
+            project: None,
             _subscriptions: subscriptions,
         });
-        proto_client
     });
 
-    proto_client.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &connection);
-    proto_client.add_entity_request_handler(handle_allocate_worktree_id);
-    proto_client.add_entity_message_handler(handle_update_worktree);
-    proto_client.add_entity_request_handler(handle_update_project);
-    proto_client.add_entity_message_handler(handle_external_agents_updated);
     let workspace = cx
         .update(|cx| WebClientPage::workspace(cx))
         .context("the server did not report its workspace")
         .map_err(|error| (FailureKind::SessionFailed, error))?;
-    let response = proto_client
-        .request(proto::AddWorktree {
-            path: workspace,
-            project_id: REMOTE_SERVER_PROJECT_ID,
-            visible: true,
+    let project = cx.update(|cx| open_project(client, cx));
+    cx.update(|cx| ActiveSession::global_mut(cx).project = Some(project.clone()));
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(&workspace, true, cx)
         })
         .await
         .context("adding the workspace as a worktree")
@@ -278,59 +277,66 @@ async fn open(
     crate::mark_startup("zed:worktree");
     log::info!(
         "worktree {} added: {}",
-        response.worktree_id,
-        response.canonicalized_path
+        worktree.read_with(cx, |worktree, _| worktree.id().to_proto()),
+        workspace
     );
-    Ok(())
-}
-
-async fn handle_allocate_worktree_id(
-    connection: Entity<ServerConnection>,
-    _: TypedEnvelope<proto::AllocateWorktreeId>,
-    mut cx: AsyncApp,
-) -> Result<proto::AllocateWorktreeIdResponse> {
-    let worktree_id = connection.update(&mut cx, |connection, _| connection.allocate_worktree_id());
-    Ok(proto::AllocateWorktreeIdResponse { worktree_id })
-}
-
-async fn handle_update_worktree(
-    connection: Entity<ServerConnection>,
-    envelope: TypedEnvelope<proto::UpdateWorktree>,
-    mut cx: AsyncApp,
-) -> Result<()> {
-    let update = envelope.payload;
-    connection.update(&mut cx, |connection, cx| {
-        connection.update_worktree(
-            update.worktree_id,
-            update.root_name.into(),
-            update
-                .updated_entries
-                .iter()
-                .map(|entry| (entry.id, entry.is_dir)),
-            update.removed_entries.iter().copied(),
-            update.is_last_update,
-            cx,
-        )
+    cx.update(|cx| follow_tree(&worktree, &connection, cx));
+    connection.update(cx, |connection, cx| {
+        connection.set_project(project, worktree, cx)
     });
     Ok(())
 }
 
-/// The project's worktrees and agents only matter to a project, which the web client does not
-/// have yet. Answered all the same: an unhandled message is logged as an error.
-async fn handle_update_project(
-    _: Entity<ServerConnection>,
-    _: TypedEnvelope<proto::UpdateProject>,
-    _: AsyncApp,
-) -> Result<proto::Ack> {
-    Ok(proto::Ack {})
+impl ActiveSession {
+    fn global_mut(cx: &mut App) -> &mut Self {
+        cx.global_mut::<Self>()
+    }
 }
 
-async fn handle_external_agents_updated(
-    _: Entity<ServerConnection>,
-    _: TypedEnvelope<proto::ExternalAgentsUpdated>,
-    _: AsyncApp,
-) -> Result<()> {
-    Ok(())
+/// A remote project on the session, as Zed desktop opens one, with what a browser has: no
+/// connection to zed.dev (its HTTP client refuses every request, and the page's content security
+/// policy would block them anyway), an empty file system in memory, and no grammars yet.
+fn open_project(remote_client: Entity<RemoteClient>, cx: &mut App) -> Entity<Project> {
+    let http = Arc::new(HttpClientWithUrl::new_url(
+        Arc::new(BlockedHttpClient),
+        &client::ClientSettings::get_global(cx).server_url,
+        None,
+    ));
+    let client = Client::new(Arc::new(clock::RealSystemClock), http, cx);
+    Project::init(&client, cx);
+    // As on desktop, the client tracks which worktrees the user trusts, and trusts none until the
+    // user says so: the server then starts no language server, nor runs anything of the
+    // repository's. The web client opens no file yet, and asks nothing.
+    project::trusted_worktrees::init(Default::default(), cx);
+    let node = cx.new(|_| ManagedResourceStore::default());
+    let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
+    let languages = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
+    let fs: Arc<dyn Fs> = Arc::new(WebFs::new());
+    Project::remote(remote_client, client, node, user_store, languages, fs, true, cx)
+}
+
+/// Follows the worktree of the server's workspace in the status bar: its counts, and whether
+/// the client has its whole first scan, which the server marks with its last update of it.
+fn follow_tree(worktree: &Entity<Worktree>, connection: &Entity<ServerConnection>, cx: &mut App) {
+    fn update(worktree: &Entity<Worktree>, connection: &Entity<ServerConnection>, cx: &mut App) {
+        let worktree = worktree.read(cx);
+        let tree = Tree {
+            root_name: worktree.root_name_str().to_string().into(),
+            entries: worktree.entry_count(),
+            files: worktree.file_count(),
+            complete: worktree.completed_scan_id() > 0,
+        };
+        let complete = tree.complete;
+        let was_complete = connection.read(cx).tree_complete();
+        connection.update(cx, |connection, cx| connection.set_tree(tree, cx));
+        if complete && !was_complete {
+            crate::mark_startup("zed:tree-complete");
+        }
+    }
+    update(worktree, connection, cx);
+    let connection = connection.clone();
+    cx.observe(worktree, move |worktree, cx| update(&worktree, &connection, cx))
+        .detach();
 }
 
 /// Reports the connection's progress in the status bar.

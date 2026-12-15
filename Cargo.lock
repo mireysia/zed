@@ -23755,14 +23755,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "client",
+ "clock",
  "component",
+ "file_icons",
+ "fs",
  "futures 0.3.34",
+ "fuzzy_nucleo",
  "gpui",
+ "gpui_http_client",
  "gpui_platform",
  "gpui_platform_web",
  "js-sys",
+ "language",
  "log",
+ "managed_resources",
  "menu",
+ "project",
  "release_channel",
  "remote",
  "rpc",
@@ -23778,6 +23787,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm_thread",
  "web-sys",
+ "worktree",
 ]
 
 [[package]]

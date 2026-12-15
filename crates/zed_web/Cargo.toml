@@ -25,9 +25,13 @@ multithreaded = ["gpui_platform_web/multithreaded", "dep:wasm_thread"]
 anyhow.workspace = true
 assets.workspace = true
 component.workspace = true
+file_icons.workspace = true
+fuzzy_nucleo.workspace = true
 gpui.workspace = true
+language.workspace = true
 log.workspace = true
 menu.workspace = true
+project.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 theme.workspace = true
@@ -35,15 +39,25 @@ theme_settings.workspace = true
 ui.workspace = true
 ui_input.workspace = true
 unicode-segmentation.workspace = true
+util.workspace = true
+worktree.workspace = true
 
 [dev-dependencies]
+fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+project = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+client.workspace = true
+clock.workspace = true
+fs.workspace = true
 futures.workspace = true
 gpui_platform.workspace = true
 gpui_platform_web.workspace = true
+http_client.workspace = true
 js-sys.workspace = true
+managed_resources.workspace = true
 release_channel.workspace = true
 remote.workspace = true
 rpc.workspace = true
@@ -57,6 +71,7 @@ web-sys = { workspace = true, features = [
     "Crypto",
     "Document",
     "Element",
+    "HtmlElement",
     "Location",
     "Performance",
     "Storage",

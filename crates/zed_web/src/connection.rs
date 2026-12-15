@@ -1,17 +1,15 @@
 //! The web client's connection to its server, as the status bar shows it.
 //!
-//! Until the web client has a project, it adds the server's workspace as a worktree and counts
-//! its entries, like `zed-web-server debug-client handshake`. This model holds what the status
-//! bar draws. On wasm, the `session` module drives it and mirrors it in the page, where tests
-//! read it.
-
-use std::collections::HashMap;
+//! The session opens a remote project on the server's workspace. This model holds what the
+//! status bar draws, the state of the workspace's worktree included, and hands the project to the
+//! window. On wasm, the `session` module drives it and mirrors it in the page, where tests read it.
 
 use gpui::{Entity, SharedString};
+use project::{Project, Worktree};
 use theme::ActiveTheme;
 use ui::{Indicator, prelude::*};
 
-use crate::gallery::Gallery;
+use crate::{file_search::FileSearch, gallery::Gallery, project_panel::ProjectPanel};
 
 /// Why the connection failed, as the page reports it in `data-connection-error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,30 +48,34 @@ pub enum Link {
     Reconnecting,
 }
 
+/// The worktree of the server's workspace, as the client replicates it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tree {
+    pub root_name: SharedString,
+    /// Files and directories, the root included.
+    pub entries: usize,
+    pub files: usize,
+    /// Whether the client has the whole first scan: the server's last update of it came.
+    pub complete: bool,
+}
+
 pub struct ServerConnection {
     server: SharedString,
     link: Link,
     /// What the connection is doing while it connects.
     progress: Option<SharedString>,
     failure: Option<(FailureKind, SharedString)>,
-    worktree: Option<WorktreeEntries>,
-    next_worktree_id: u64,
+    tree: Option<Tree>,
+    project: Option<(Entity<Project>, Entity<Worktree>)>,
     /// What the page's pre-test measured.
     preflight: Option<SharedString>,
-}
-
-struct WorktreeEntries {
-    id: u64,
-    root_name: SharedString,
-    /// Whether each entry is a directory. An update can repeat an entry, which it then replaces.
-    is_dir_by_id: HashMap<u64, bool>,
-    scanned: bool,
 }
 
 /// The connection as the page exposes it to tests, in the data attributes of `#status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    /// `connecting`, `connected` once the session is up and the worktree scanned, or `failed`.
+    /// `connecting`, `connected` once the session is up and the worktree replicated, or
+    /// `failed`.
     pub connection: &'static str,
     pub worktree: Option<SharedString>,
     /// Files and directories, the worktree's root included.
@@ -89,8 +91,8 @@ impl ServerConnection {
             link: Link::Connecting,
             progress: None,
             failure: None,
-            worktree: None,
-            next_worktree_id: 1,
+            tree: None,
+            project: None,
             preflight,
         }
     }
@@ -113,57 +115,45 @@ impl ServerConnection {
         cx.notify();
     }
 
-    /// The client numbers the worktrees of a remote project, as the project would on desktop.
-    pub fn allocate_worktree_id(&mut self) -> u64 {
-        let id = self.next_worktree_id;
-        self.next_worktree_id += 1;
-        id
-    }
-
-    /// Applies an `UpdateWorktree` from the server: the entries it adds or changes, with
-    /// whether they are directories, and the ids of those it removes. Only the first worktree
-    /// counts, the one of the server's workspace.
-    pub fn update_worktree(
+    /// The remote project, and the worktree of the server's workspace in it.
+    pub fn set_project(
         &mut self,
-        worktree_id: u64,
-        root_name: SharedString,
-        updated: impl IntoIterator<Item = (u64, bool)>,
-        removed: impl IntoIterator<Item = u64>,
-        is_last_update: bool,
+        project: Entity<Project>,
+        worktree: Entity<Worktree>,
         cx: &mut Context<Self>,
     ) {
-        let worktree = self.worktree.get_or_insert_with(|| WorktreeEntries {
-            id: worktree_id,
-            root_name: root_name.clone(),
-            is_dir_by_id: HashMap::default(),
-            scanned: false,
-        });
-        if worktree.id != worktree_id {
-            return;
-        }
-        worktree.root_name = root_name;
-        worktree.is_dir_by_id.extend(updated);
-        for id in removed {
-            worktree.is_dir_by_id.remove(&id);
-        }
-        worktree.scanned |= is_last_update;
+        self.project = Some((project, worktree));
         cx.notify();
     }
 
+    pub fn project(&self) -> Option<&(Entity<Project>, Entity<Worktree>)> {
+        self.project.as_ref()
+    }
+
+    pub fn tree_complete(&self) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.complete)
+    }
+
+    pub fn set_tree(&mut self, tree: Tree, cx: &mut Context<Self>) {
+        if self.tree.as_ref() != Some(&tree) {
+            self.tree = Some(tree);
+            cx.notify();
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        let (entries, files) = self.counts();
         let connection = if self.failure.is_some() {
             "failed"
-        } else if self.link == Link::Up && self.worktree.as_ref().is_some_and(|tree| tree.scanned) {
+        } else if self.link == Link::Up && self.tree.as_ref().is_some_and(|tree| tree.complete) {
             "connected"
         } else {
             "connecting"
         };
         Snapshot {
             connection,
-            worktree: self.worktree.as_ref().map(|tree| tree.root_name.clone()),
-            entries,
-            files,
+            worktree: self.tree.as_ref().map(|tree| tree.root_name.clone()),
+            entries: self.tree.as_ref().map_or(0, |tree| tree.entries),
+            files: self.tree.as_ref().map_or(0, |tree| tree.files),
             failure: self.failure.clone(),
         }
     }
@@ -182,7 +172,7 @@ impl ServerConnection {
                 format!("Reconnecting to {}…", self.server).into()
             }
             (Some(worktree), _) => format!(
-                "Scanning worktree {worktree} on {}: {} entries…",
+                "Replicating worktree {worktree} from {}: {} entries…",
                 self.server, snapshot.entries
             )
             .into(),
@@ -190,20 +180,6 @@ impl ServerConnection {
                 Some(progress) => format!("Connecting to {}: {progress}…", self.server).into(),
                 None => format!("Connecting to {}…", self.server).into(),
             },
-        }
-    }
-
-    fn counts(&self) -> (usize, usize) {
-        match &self.worktree {
-            Some(worktree) => {
-                let files = worktree
-                    .is_dir_by_id
-                    .values()
-                    .filter(|is_dir| !**is_dir)
-                    .count();
-                (worktree.is_dir_by_id.len(), files)
-            }
-            None => (0, 0),
         }
     }
 }
@@ -264,37 +240,102 @@ impl Render for ServerConnection {
     }
 }
 
-/// The web client's window: the gallery, and the connection in a status bar.
+/// What the web client's window shows above the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The project: its tree and a file search.
+    Project,
+    /// The gallery of Zed's components, themes and fonts.
+    Gallery,
+}
+
+/// The web client's window: the project or the gallery, and the connection in a status bar.
 pub struct WebClientWindow {
-    gallery: Entity<Gallery>,
+    view: View,
+    gallery: Option<Entity<Gallery>>,
     connection: Option<Entity<ServerConnection>>,
+    panel: Option<Entity<ProjectPanel>>,
+    search: Option<Entity<FileSearch>>,
+    _subscription: Option<gpui::Subscription>,
 }
 
 impl WebClientWindow {
     pub fn new(
+        view: View,
         connection: Option<Entity<ServerConnection>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let gallery = cx.new(|cx| Gallery::new(window, cx));
+        let gallery = (view == View::Gallery).then(|| cx.new(|cx| Gallery::new(window, cx)));
+        let subscription = connection.as_ref().map(|connection| {
+            cx.observe_in(connection, window, |this, connection, window, cx| {
+                this.show_project(&connection, window, cx)
+            })
+        });
         Self {
+            view,
             gallery,
             connection,
+            panel: None,
+            search: None,
+            _subscription: subscription,
         }
+    }
+
+    fn show_project(
+        &mut self,
+        connection: &Entity<ServerConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view != View::Project || self.panel.is_some() {
+            return;
+        }
+        let Some((project, worktree)) = connection.read(cx).project().cloned() else {
+            return;
+        };
+        self.panel = Some(cx.new(|cx| ProjectPanel::new(worktree, cx)));
+        let search = cx.new(|cx| FileSearch::new(project, window, cx));
+        search.update(cx, |search, cx| search.focus(window, cx));
+        self.search = Some(search);
+        cx.notify();
     }
 }
 
 impl Render for WebClientWindow {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let main = match self.view {
+            View::Gallery => div()
+                .size_full()
+                .children(self.gallery.clone())
+                .into_any_element(),
+            View::Project => h_flex()
+                .size_full()
+                .child(
+                    div()
+                        .id("project-panel-container")
+                        .w(px(320.))
+                        .h_full()
+                        .flex_none()
+                        .border_r_1()
+                        .border_color(colors.border)
+                        .bg(colors.panel_background)
+                        .children(self.panel.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(colors.editor_background)
+                        .children(self.search.clone()),
+                )
+                .into_any_element(),
+        };
         v_flex()
             .size_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.gallery.clone()),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(main))
             .children(self.connection.clone())
     }
 }
@@ -304,41 +345,33 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    fn tree(entries: usize, files: usize, complete: bool) -> Tree {
+        Tree {
+            root_name: "repo".into(),
+            entries,
+            files,
+            complete,
+        }
+    }
+
     #[gpui::test]
-    fn counts_the_entries_of_the_workspace_worktree(cx: &mut TestAppContext) {
+    fn the_worktree_replication_drives_the_status(cx: &mut TestAppContext) {
         let connection = cx.new(|_| ServerConnection::new("127.0.0.1:4433", None));
         connection.update(cx, |connection, cx| {
             assert_eq!(connection.snapshot().connection, "connecting");
-            assert_eq!(connection.allocate_worktree_id(), 1);
             connection.set_link(Link::Up, cx);
-            // The root, `src` and `src/main.rs`, then `Cargo.toml`, with `src` repeated.
-            connection.update_worktree(
-                1,
-                "repo".into(),
-                [(1, true), (2, true), (3, false)],
-                [],
-                false,
-                cx,
-            );
+            connection.set_tree(tree(3, 1, false), cx);
             assert_eq!(connection.snapshot().connection, "connecting");
             assert_eq!(
                 connection.summary(),
-                "Scanning worktree repo on 127.0.0.1:4433: 3 entries…"
+                "Replicating worktree repo from 127.0.0.1:4433: 3 entries…"
             );
-            connection.update_worktree(1, "repo".into(), [(2, true), (4, false)], [], true, cx);
-            // Another worktree does not count.
-            connection.update_worktree(2, "other".into(), [(9, false)], [], true, cx);
+            connection.set_tree(tree(4, 2, true), cx);
             let snapshot = connection.snapshot();
             assert_eq!(snapshot.connection, "connected");
             assert_eq!(snapshot.worktree.as_deref(), Some("repo"));
             assert_eq!((snapshot.entries, snapshot.files), (4, 2));
             assert_eq!(connection.summary(), "connected — worktree repo, 2 files");
-
-            connection.update_worktree(1, "repo".into(), [(5, false)], [3], true, cx);
-            assert_eq!(
-                (connection.snapshot().entries, connection.snapshot().files),
-                (4, 2)
-            );
         });
     }
 
@@ -352,7 +385,7 @@ mod tests {
                 "Connecting to 127.0.0.1:4433: Requesting a session ticket…"
             );
             connection.set_link(Link::Up, cx);
-            connection.update_worktree(1, "repo".into(), [(1, true)], [], true, cx);
+            connection.set_tree(tree(1, 0, true), cx);
             connection.set_link(Link::Reconnecting, cx);
             assert_eq!(connection.snapshot().connection, "connecting");
             assert_eq!(connection.summary(), "Reconnecting to 127.0.0.1:4433…");
@@ -378,16 +411,12 @@ mod tests {
         });
         let (_window, cx) = cx.add_window_view({
             let connection = connection.clone();
-            |window, cx| WebClientWindow::new(Some(connection), window, cx)
+            |window, cx| WebClientWindow::new(View::Gallery, Some(connection), window, cx)
         });
         let steps: [&dyn Fn(&mut ServerConnection, &mut Context<ServerConnection>); 4] = [
             &|connection, cx| connection.set_link(Link::Up, cx),
-            &|connection, cx| {
-                connection.update_worktree(1, "repo".into(), [(1, true)], [], false, cx)
-            },
-            &|connection, cx| {
-                connection.update_worktree(1, "repo".into(), [(2, false)], [], true, cx)
-            },
+            &|connection, cx| connection.set_tree(tree(1, 0, false), cx),
+            &|connection, cx| connection.set_tree(tree(2, 1, true), cx),
             &|connection, cx| connection.fail(FailureKind::SessionFailed, "refused".into(), cx),
         ];
         for step in steps {
