@@ -4,8 +4,8 @@
 //! mode show. The terminals run on the server, in its process server.
 //!
 //! It replaces the window that showed the connection's progress, once the project has the
-//! server's worktree. The page's timeline gets `zed:workspace-ready` once the workspace shows
-//! the project panel.
+//! server's worktree, and asks whether to trust a restricted project. The page's timeline gets
+//! `zed:workspace-ready` once the workspace shows the project panel.
 
 use std::sync::Arc;
 
@@ -77,6 +77,9 @@ fn set_up(
                 workspace.add_panel(project_panel, window, cx);
                 workspace.add_panel(terminal_panel, window, cx);
                 workspace.open_panel::<ProjectPanel>(window, cx);
+                // Asks whether to trust a restricted project, as desktop does once it opens one:
+                // until then, the server starts no language server for it.
+                workspace.show_worktree_trust_security_modal(false, window, cx);
             })?;
             page::mark("zed:workspace-ready");
             anyhow::Ok(())
