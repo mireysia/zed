@@ -9,6 +9,8 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, Updat
 
 use crate::{Event, Terminal};
 
+// A browser has no PTY: nothing makes one there, nor reads its handle.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct ProcessIdGetter {
     handle: i32,
@@ -16,6 +18,7 @@ pub struct ProcessIdGetter {
 }
 
 impl ProcessIdGetter {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn new(handle: i32, fallback_pid: u32) -> ProcessIdGetter {
         ProcessIdGetter {
             handle,
@@ -25,6 +28,14 @@ impl ProcessIdGetter {
 
     pub fn fallback_pid(&self) -> Pid {
         Pid::from_u32(self.fallback_pid)
+    }
+}
+
+/// A browser has no PTY whose foreground process to ask for.
+#[cfg(target_family = "wasm")]
+impl ProcessIdGetter {
+    fn pid(&self) -> Option<Pid> {
+        None
     }
 }
 

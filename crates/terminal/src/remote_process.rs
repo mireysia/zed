@@ -2,12 +2,7 @@
 //! output of the process comes as events, and the input, size and signals go back as requests.
 //! The transport and its protocol belong to the caller.
 
-use std::{
-    path::Path,
-    process::ExitStatus,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::Path, process::ExitStatus, sync::Arc, time::Duration};
 
 use futures::{
     FutureExt as _, StreamExt as _,
@@ -16,6 +11,7 @@ use futures::{
     stream::BoxStream,
 };
 use gpui::{BackgroundExecutor, Bounds, Point as GpuiPoint, Size, Task, px};
+use web_time::Instant;
 
 use crate::{
     PtyEvent, TerminalBackendEvent, TerminalBounds,
@@ -555,6 +551,13 @@ fn backend_exit_event(status: RemoteExitStatus) -> TerminalBackendEvent {
         Some(status) => TerminalBackendEvent::ChildExit(status),
         None => TerminalBackendEvent::Exit,
     }
+}
+
+/// A browser has no process to report a status of its own kind: the terminal only says that the
+/// process exited.
+#[cfg(target_family = "wasm")]
+fn exit_status(_status: RemoteExitStatus) -> Option<ExitStatus> {
+    None
 }
 
 #[cfg(unix)]

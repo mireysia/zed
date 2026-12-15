@@ -8,9 +8,14 @@ mod hyperlinks;
 #[cfg(feature = "mirror")]
 pub(crate) mod snapshot;
 
+#[cfg(not(target_family = "wasm"))]
 use alacritty_terminal::{
-    event::{Event as AlacTermEvent, EventListener, Notify, WindowSize},
+    event::Notify,
     event_loop::{EventLoop, Msg, Notifier},
+    tty,
+};
+use alacritty_terminal::{
+    event::{Event as AlacTermEvent, EventListener, WindowSize},
     grid::{Dimensions, Grid, GridIterator, Row, Scroll as AlacScroll},
     index::{Boundary, Column, Direction as AlacDirection, Line, Point as AlacPoint},
     selection::{
@@ -23,17 +28,19 @@ use alacritty_terminal::{
         cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink},
         search::{Match, RegexIter, RegexSearch},
     },
-    tty,
     vi_mode::{ViModeCursor, ViMotion as AlacViMotion},
     vte::ansi::{
         ClearMode, CursorShape as AlacCursorShape, CursorStyle as AlacCursorStyle,
         NamedPrivateMode, PrivateMode,
     },
 };
-use anyhow::{Context as _, Result};
+#[cfg(not(target_family = "wasm"))]
+use anyhow::Context as _;
+use anyhow::Result;
 use futures::channel::mpsc::UnboundedSender;
 use util::paths::PathStyle;
-use vte::ansi::{Handler, Processor, Rgb, StdSyncHandler};
+use vte::ansi::{Handler, Processor, Rgb};
+use web_time::Instant;
 #[cfg(target_os = "windows")]
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
@@ -48,6 +55,7 @@ use crate::{
 
 pub(super) use hyperlinks::{HyperlinkMatch, RegexSearches};
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) type AlacrittyPty = tty::Pty;
 pub(super) type AlacrittyTerm = Term<ZedListener>;
 pub(super) type AlacrittyTermConfig = Config;
@@ -87,10 +95,12 @@ impl From<&AlacrittyPty> for ProcessIdGetter {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) struct PtySender {
     notifier: Notifier,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl PtySender {
     pub(super) fn notify(&self, input: impl Into<Cow<'static, [u8]>>) {
         self.notifier.notify(input);
@@ -158,11 +168,12 @@ pub(super) fn apply_config(term: &AlacrittyTermLock, config: &AlacrittyTermConfi
     term.lock().set_options(config.clone());
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_family = "wasm")))]
 pub(super) fn current_child_signal_mask() -> io::Result<tty::SignalMask> {
     tty::SignalMask::current()
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn pty_options(
     shell: Option<(String, Vec<String>)>,
     working_directory: Option<PathBuf>,
@@ -182,6 +193,7 @@ pub(super) fn pty_options(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn open_pty(
     options: &tty::Options,
     bounds: TerminalBounds,
@@ -213,6 +225,7 @@ pub(super) fn new_term(
     Arc::new(FairMutex::new(term))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn spawn_event_loop(
     term: Arc<AlacrittyTermLock>,
     events_tx: UnboundedSender<PtyEvent>,
@@ -236,6 +249,84 @@ pub(super) fn spawn_event_loop(
     Ok(PtySender {
         notifier: Notifier(pty_tx),
     })
+}
+
+/// A browser has no PTY: its terminals run on a server, as `TerminalType::Remote`. These stand
+/// in for alacritty's PTY and event loop there, so that the code of local terminals compiles; a
+/// PTY never opens, so nothing else is ever reached.
+#[cfg(target_family = "wasm")]
+pub(super) enum AlacrittyPty {}
+
+#[cfg(target_family = "wasm")]
+pub(super) enum PtySender {}
+
+#[cfg(target_family = "wasm")]
+impl PtySender {
+    pub(super) fn notify(&self, _input: impl Into<Cow<'static, [u8]>>) {
+        match *self {}
+    }
+
+    pub(super) fn resize(&self, _bounds: TerminalBounds) {
+        match *self {}
+    }
+
+    pub(super) fn shutdown(&self) {
+        match *self {}
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl From<&AlacrittyPty> for ProcessIdGetter {
+    fn from(pty: &AlacrittyPty) -> Self {
+        match *pty {}
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) struct PtyOptions {
+    pub(super) drain_on_exit: bool,
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) struct SignalMask;
+
+#[cfg(target_family = "wasm")]
+pub(super) fn current_child_signal_mask() -> io::Result<SignalMask> {
+    Ok(SignalMask)
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn pty_options(
+    _shell: Option<(String, Vec<String>)>,
+    _working_directory: Option<PathBuf>,
+    _env: impl IntoIterator<Item = (String, String)>,
+    _child_signal_mask: Option<SignalMask>,
+) -> PtyOptions {
+    PtyOptions {
+        drain_on_exit: true,
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn open_pty(
+    _options: &PtyOptions,
+    _bounds: TerminalBounds,
+    _window_id: u64,
+) -> io::Result<AlacrittyPty> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a browser has no PTY: its terminals run on the server",
+    ))
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn spawn_event_loop(
+    _term: Arc<AlacrittyTermLock>,
+    _events_tx: UnboundedSender<PtyEvent>,
+    pty: AlacrittyPty,
+    _drain_on_exit: bool,
+) -> Result<PtySender> {
+    match pty {}
 }
 
 pub(super) fn resize(term: &mut AlacrittyTerm, bounds: TerminalBounds) {
@@ -267,8 +358,27 @@ pub(super) fn renderable_cells(term: &AlacrittyTerm) -> RenderableCells<'_> {
     RenderableCells::new(term.renderable_content().display_iter)
 }
 
+/// When a synchronized update must be applied even if it has not ended. vte's `StdSyncHandler`
+/// reads std's clock, which panics in a browser: this one reads `web_time`'s, std's natively.
+#[derive(Default)]
+pub(crate) struct SyncTimeout(Option<Instant>);
+
+impl vte::ansi::Timeout for SyncTimeout {
+    fn set_timeout(&mut self, duration: std::time::Duration) {
+        self.0 = Some(Instant::now() + duration);
+    }
+
+    fn clear_timeout(&mut self) {
+        self.0 = None;
+    }
+
+    fn pending_timeout(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 /// Feeds output that doesn't come through the PTY event loop into a terminal.
-pub(super) struct OutputParser(Processor<StdSyncHandler>);
+pub(super) struct OutputParser(Processor<SyncTimeout>);
 
 impl OutputParser {
     pub(super) fn new() -> Self {
@@ -281,8 +391,8 @@ impl OutputParser {
 
     /// When the synchronized update in progress, if any, must be applied even if it has not
     /// ended.
-    pub(super) fn sync_deadline(&self) -> Option<std::time::Instant> {
-        self.0.sync_timeout().sync_timeout()
+    pub(super) fn sync_deadline(&self) -> Option<Instant> {
+        self.0.sync_timeout().0
     }
 
     /// Applies the synchronized update in progress, if any.

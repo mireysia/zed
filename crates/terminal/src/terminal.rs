@@ -53,11 +53,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use thiserror::Error;
-use vte::ansi::{Attr, Handler, Processor, StdSyncHandler};
+use vte::ansi::{Attr, Handler, Processor};
 pub use vte::ansi::{Color, NamedColor, Rgb};
+use web_time::Instant;
 
 use gpui::{
     App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter, Hsla,
@@ -203,14 +204,14 @@ pub struct ParsedAnsiText {
 
 pub fn parse_ansi_text(input: &[u8]) -> ParsedAnsiText {
     let mut handler = StyledAnsiTextHandler::default();
-    let mut processor = Processor::<StdSyncHandler>::default();
+    let mut processor = Processor::<alacritty::SyncTimeout>::default();
     processor.advance(&mut handler, input);
     handler.finish()
 }
 
 pub fn strip_ansi_text(input: &[u8]) -> String {
     let mut handler = PlainAnsiTextHandler::default();
-    let mut processor = Processor::<StdSyncHandler>::default();
+    let mut processor = Processor::<alacritty::SyncTimeout>::default();
     processor.advance(&mut handler, input);
     handler.text
 }

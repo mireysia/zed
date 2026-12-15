@@ -12,10 +12,11 @@ use log::{info, warn};
 use regex::Regex;
 use std::{
     ops::{Index, Range as StdRange},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use url::Url;
 use util::paths::{PathStyle, UrlExt};
+use web_time::Instant;
 
 use crate::Range;
 
