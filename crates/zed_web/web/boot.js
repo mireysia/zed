@@ -23,6 +23,10 @@ const WORKER_SCRIPT = "@WORKER@";
 // The fonts, files of their own next to the module (script/build-web): the browser keeps them
 // cached when a new build changes the module.
 const FONTS = "@FONTS@".split(",").filter((name) => name !== "");
+// The grammars, modules of their own too (script/build-web-grammars): names to their file and the
+// SHA-256 of its content, which the client checks before linking a grammar into its memory. The
+// client downloads a grammar when a file of its language opens.
+const GRAMMARS = "@GRAMMARS@";
 
 const panel = document.getElementById("preflight");
 const status = document.getElementById("status");
@@ -144,6 +148,19 @@ function describe(result) {
     );
 }
 
+/** The grammars of the bundle, with the address of each module. */
+function grammarUrls() {
+    if (typeof GRAMMARS !== "object") {
+        return {};
+    }
+    return Object.fromEntries(
+        Object.entries(GRAMMARS).map(([name, { file, sha256 }]) => [
+            name,
+            { url: new URL(`./${file}`, import.meta.url).href, sha256 },
+        ]),
+    );
+}
+
 async function start() {
     if (WORKER_SCRIPT !== "" && !globalThis.crossOriginIsolated) {
         fail(
@@ -207,6 +224,7 @@ async function start() {
             tokenWaitMs,
             workerScriptUrl,
             fonts: await download.fonts,
+            grammars: grammarUrls(),
         });
     } catch (error) {
         console.error(error);

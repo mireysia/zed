@@ -89,6 +89,11 @@ staging="$target_dir/web/staging"
 rm -rf "$staging"
 mkdir -p "$staging/assets"
 wasm-bindgen --target web --no-typescript --out-dir "$staging" --out-name zed_web "$module"
+# The JS files that crates bind with `#[wasm_bindgen(module = ...)]`, such as tree-sitter's loader
+# of grammars, which the glue imports relative to itself: next to it, in assets/.
+if [[ -d "$staging/snippets" ]]; then
+    mv "$staging/snippets" "$staging/assets/snippets"
+fi
 
 if [[ $profile == release-web ]]; then
     # The features rustc enables by default for wasm32-unknown-unknown, which wasm-opt must
@@ -138,6 +143,9 @@ for license in assets/fonts/*/*.txt; do
     cp "$license" "$staging/assets/fonts/$family/"
 done
 fonts=$(IFS=,; echo "${font_names[*]}")
+# The grammars are modules of their own too, downloaded when a file of their language opens:
+# their manifest, names to files and SHA-256, goes into boot.js.
+grammars=$(script/build-web-grammars "$staging/assets")
 worker_name=""
 if ((threads)); then
     sed -e "s/@SCRIPT@/$script_name/g" crates/zed_web/web/worker.js > "$staging/worker.js"
@@ -145,7 +153,7 @@ if ((threads)); then
 fi
 sed -e "s/@SCRIPT@/$script_name/g" -e "s/@WASM@/$wasm_name/g" \
     -e "s/@PREFLIGHT@/$preflight_name/g" -e "s/@WORKER@/$worker_name/g" \
-    -e "s/@FONTS@/$fonts/g" \
+    -e "s/@FONTS@/$fonts/g" -e "s/\"@GRAMMARS@\"/$grammars/g" \
     crates/zed_web/web/boot.js > "$staging/boot.js"
 boot_name=$(add_asset "$staging/boot.js" boot js)
 sed -e "s/@STYLE@/$style_name/g" -e "s/@PREFLIGHT@/$preflight_name/g" \
@@ -154,7 +162,7 @@ sed -e "s/@STYLE@/$style_name/g" -e "s/@PREFLIGHT@/$preflight_name/g" \
 
 if [[ $profile == release-web ]]; then
     # Served in place of the originals to browsers that accept brotli.
-    for file in "$staging/index.html" "$staging"/assets/*; do
+    for file in "$staging/index.html" "$staging"/assets/* "$staging"/assets/snippets/*/*/*.js; do
         # The fonts' licenses, in a directory of their own, are not downloaded.
         [[ -f "$file" ]] || continue
         brotli --best --keep --force "$file"
@@ -185,6 +193,18 @@ for name in "${font_names[@]}"; do
     fi
 done
 echo "  ${#font_names[@]} fonts: $fonts_size bytes, $fonts_compressed with brotli"
+grammars_size=0
+grammars_compressed=0
+grammar_count=0
+for file in "$output"/assets/tree-sitter-*.wasm; do
+    [[ -f "$file" ]] || continue
+    grammar_count=$((grammar_count + 1))
+    grammars_size=$((grammars_size + $(file_size "$file")))
+    if [[ -f "$file.br" ]]; then
+        grammars_compressed=$((grammars_compressed + $(file_size "$file.br")))
+    fi
+done
+echo "  $grammar_count grammars: $grammars_size bytes, $grammars_compressed with brotli"
 
 if [[ $profile == release-web ]] && ! script/web-size check "$output"; then
     # What the module is made of tells where the bytes went.

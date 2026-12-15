@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Compiles the tree-sitter grammars that Zed ships into WebAssembly modules for the web client.
+
+    script/build-web-grammars <assets directory>
+
+Each grammar of `grammars::native_grammars` (crates/grammars), at the revision of Cargo.lock, is
+compiled like the grammars of Zed's extensions (crates/extension/src/extension_builder.rs), with
+wasi-sdk's clang (script/download-wasi-sdk), but without their `--max-memory`: tree-sitter's
+loader for the browser (`js-loader`) only links a grammar without a maximum into the unshared
+memory of the single-threaded client, and gives it the maximum of a shared memory itself.
+
+The modules go to <assets directory> as `tree-sitter-<name>-<hash>.wasm`, named after their
+content like the other files of the bundle, so that browsers keep them for good. The manifest
+goes to the standard output: for each grammar name, its file and the SHA-256 of its content,
+which the client checks before linking it. A grammar shares the client's memory without
+isolation, so the client only loads the grammars of its own bundle, as built here.
+
+Compiled modules are cached in target/web/grammars/, under a hash of their sources, flags and
+compiler. ZED_WEB_GRAMMARS restricts the build to a comma-separated list of grammar names.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / "target/web/grammars"
+CLANG = ROOT / "target/wasi-sdk/bin/clang"
+
+# Grammar name → (package, directory of the grammar in the package, name of the exported
+# function without `tree_sitter_`), as `grammars::native_grammars` registers them.
+GRAMMARS = {
+    "bash": ("tree-sitter-bash", ".", "bash"),
+    "c": ("tree-sitter-c", ".", "c"),
+    "cpp": ("tree-sitter-cpp", ".", "cpp"),
+    "css": ("tree-sitter-css", ".", "css"),
+    "diff": ("tree-sitter-diff", ".", "diff"),
+    "gitcommit": ("tree-sitter-gitcommit", ".", "git_commit"),
+    "go": ("tree-sitter-go", ".", "go"),
+    "gomod": ("tree-sitter-gomod", ".", "gomod"),
+    "gowork": ("tree-sitter-gowork", ".", "gowork"),
+    "jsdoc": ("tree-sitter-jsdoc", ".", "jsdoc"),
+    "json": ("tree-sitter-json", ".", "json"),
+    "markdown": ("tree-sitter-md", "tree-sitter-markdown", "markdown"),
+    "markdown-inline": ("tree-sitter-md", "tree-sitter-markdown-inline", "markdown_inline"),
+    "python": ("tree-sitter-python", ".", "python"),
+    "regex": ("tree-sitter-regex", ".", "regex"),
+    "rust": ("tree-sitter-rust", ".", "rust"),
+    "tsx": ("tree-sitter-typescript", "tsx", "tsx"),
+    "typescript": ("tree-sitter-typescript", "typescript", "typescript"),
+    "yaml": ("tree-sitter-yaml", ".", "yaml"),
+}
+# Names that `grammars::native_grammars` gives to another grammar's module.
+ALIASES = {"jsonc": "json"}
+
+FLAGS = ["-fPIC", "-shared", "-Os"]
+
+
+def package_directories():
+    """The directory of each package of the workspace's dependency graph, from Cargo.lock."""
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    ).stdout
+    return {
+        package["name"]: Path(package["manifest_path"]).parent
+        for package in json.loads(metadata)["packages"]
+    }
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def compile_grammar(name, source, symbol, clang_version):
+    """The module of one grammar, from the cache or compiled now, and the seconds it took."""
+    inputs = [source / "parser.c"]
+    if (source / "scanner.c").exists():
+        inputs.append(source / "scanner.c")
+    headers = sorted((source / "tree_sitter").glob("*.h"))
+    key = hashlib.sha256()
+    for part in [clang_version, symbol, *FLAGS]:
+        key.update(part.encode() + b"\0")
+    for path in inputs + headers:
+        key.update(path.name.encode() + b"\0" + path.read_bytes())
+    cached = CACHE / f"{name}-{key.hexdigest()[:16]}.wasm"
+    if cached.exists():
+        return cached, None
+    started = time.monotonic()
+    temporary = cached.with_suffix(".partial")
+    subprocess.run(
+        [
+            str(CLANG),
+            *FLAGS,
+            f"-Wl,--export=tree_sitter_{symbol}",
+            "-o",
+            str(temporary),
+            "-I",
+            str(source),
+            *map(str, inputs),
+        ],
+        check=True,
+    )
+    temporary.rename(cached)
+    return cached, time.monotonic() - started
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    assets = Path(sys.argv[1])
+    assets.mkdir(parents=True, exist_ok=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+
+    selected = os.environ.get("ZED_WEB_GRAMMARS")
+    names = (
+        sorted([*GRAMMARS, *ALIASES])
+        if not selected
+        else [name for name in selected.split(",") if name]
+    )
+    for name in names:
+        if name not in GRAMMARS and name not in ALIASES:
+            sys.exit(f"error: unknown grammar {name}: see GRAMMARS in {__file__}")
+
+    subprocess.run([str(ROOT / "script/download-wasi-sdk")], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    clang_version = subprocess.run(
+        [str(CLANG), "--version"], check=True, capture_output=True, text=True
+    ).stdout.splitlines()[0]
+    directories = package_directories()
+
+    manifest = {}
+    total_size = 0
+    print(f"{'grammar':<16} {'size':>10} {'compiled in':>12}", file=sys.stderr)
+    for name in names:
+        grammar = ALIASES.get(name, name)
+        package, subdirectory, symbol = GRAMMARS[grammar]
+        if package not in directories:
+            sys.exit(f"error: {package} is not in Cargo.lock")
+        source = (directories[package] / subdirectory / "src").resolve()
+        module, seconds = compile_grammar(grammar, source, symbol, clang_version)
+        content = module.read_bytes()
+        digest = sha256(content)
+        file_name = f"tree-sitter-{grammar}-{digest[:16]}.wasm"
+        if not (assets / file_name).exists():
+            shutil.copyfile(module, assets / file_name)
+            total_size += len(content)
+        manifest[name] = {"file": file_name, "sha256": digest}
+        timing = "cached" if seconds is None else f"{seconds:.1f} s"
+        print(f"{name:<16} {len(content):>10} {timing:>12}", file=sys.stderr)
+    print(f"{'total':<16} {total_size:>10}", file=sys.stderr)
+    json.dump(manifest, sys.stdout, sort_keys=True, separators=(",", ":"))
+
+
+if __name__ == "__main__":
+    main()
