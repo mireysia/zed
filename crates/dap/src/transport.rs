@@ -11,11 +11,11 @@ use parking_lot::Mutex;
 use proto::ErrorExt;
 use settings::Settings as _;
 use smallvec::SmallVec;
-use smol::{
-    channel::{Receiver, Sender, unbounded},
-    io::{AsyncBufReadExt as _, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-};
+use async_channel::{Receiver, Sender, unbounded};
+use futures_lite::io::{AsyncBufReadExt as _, AsyncWriteExt, BufReader};
+// Debug adapters connect over local TCP: natively only.
+#[cfg(not(target_family = "wasm"))]
+use smol::net::{TcpListener, TcpStream};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
@@ -159,7 +159,7 @@ pub(crate) struct TransportDelegate {
     log_handlers: LogHandlers,
     pub(crate) pending_requests: Arc<Mutex<PendingRequests>>,
     pub(crate) transport: Mutex<Box<dyn Transport>>,
-    pub(crate) server_tx: smol::lock::Mutex<Option<Sender<Message>>>,
+    pub(crate) server_tx: async_lock::Mutex<Option<Sender<Message>>>,
     tasks: Mutex<Vec<Task<()>>>,
 }
 
@@ -531,6 +531,8 @@ fn interpolate_message(
 }
 
 pub struct TcpTransport {
+    // Connecting is native only.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     executor: BackgroundExecutor,
     pub port: u16,
     pub host: IpAddr,
@@ -550,11 +552,18 @@ impl TcpTransport {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub async fn unused_port(host: IpAddr) -> Result<u16> {
         Ok(TcpListener::bind(SocketAddr::new(host, 0))
             .await?
             .local_addr()?
             .port())
+    }
+
+    /// A browser can't listen on a port: the web client's debug adapters run on its server.
+    #[cfg(target_family = "wasm")]
+    pub async fn unused_port(host: IpAddr) -> Result<u16> {
+        Err(anyhow!("cannot listen on {host} in the browser"))
     }
 
     async fn start(
@@ -650,6 +659,7 @@ impl Transport for TcpTransport {
         })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn connect(
         &mut self,
     ) -> Task<
@@ -697,6 +707,23 @@ impl Transport for TcpTransport {
                 }).fuse() => result
             }
         })
+    }
+
+    /// A browser can't open a TCP connection: the web client's debug adapters run on its server.
+    #[cfg(target_family = "wasm")]
+    fn connect(
+        &mut self,
+    ) -> Task<
+        Result<(
+            Box<dyn AsyncWrite + Unpin + Send + 'static>,
+            Box<dyn AsyncRead + Unpin + Send + 'static>,
+        )>,
+    > {
+        Task::ready(Err(anyhow!(
+            "cannot connect to {}:{} in the browser",
+            self.host,
+            self.port
+        )))
     }
 }
 
@@ -774,7 +801,7 @@ impl StdioTransport {
 }
 
 async fn read_tcp_proxy_startup(
-    stderr: &mut (impl smol::io::AsyncBufRead + Unpin),
+    stderr: &mut (impl futures_lite::io::AsyncBufRead + Unpin),
     log_handlers: &LogHandlers,
     timeout: impl Future<Output = anyhow::Error>,
 ) -> Result<()> {
@@ -956,7 +983,7 @@ impl FakeTransport {
         use serde_json::json;
 
         let mut reader = BufReader::new(stdin_reader);
-        let stdout_writer = Arc::new(smol::lock::Mutex::new(stdout_writer));
+        let stdout_writer = Arc::new(async_lock::Mutex::new(stdout_writer));
         let mut buffer = String::new();
 
         loop {

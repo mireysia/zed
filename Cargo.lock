@@ -4542,7 +4542,9 @@ name = "dap"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "async-compression",
+ "async-lock",
  "async-pipe",
  "async-tar",
  "async-trait",
@@ -4552,6 +4554,7 @@ dependencies = [
  "dap-types",
  "fs",
  "futures 0.3.34",
+ "futures-lite 2.6.1",
  "github_releases",
  "gpui",
  "gpui_http_client",

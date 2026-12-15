@@ -8,7 +8,6 @@ pub mod command;
 pub mod fs;
 #[cfg(target_os = "linux")]
 pub mod libc_type;
-#[cfg(not(target_family = "wasm"))]
 pub mod process;
 pub mod shell;
 pub mod shell_builder;

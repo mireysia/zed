@@ -1,11 +1,8 @@
 use anyhow::{Context as _, Result, anyhow};
-use async_compression::futures::bufread::GzipDecoder;
-use async_tar::Archive;
 use async_trait::async_trait;
 use collections::HashMap;
 pub use dap_types::{StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest};
 use fs::Fs;
-use futures::io::BufReader;
 pub use github_releases::latest_github_release;
 use gpui::{AsyncApp, SharedString};
 pub use http_client::HttpClient;
@@ -14,7 +11,6 @@ use managed_resources::ManagedResourceStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::WorktreeId;
-use smol::fs::File;
 use std::{
     borrow::Borrow,
     ffi::OsStr,
@@ -25,7 +21,14 @@ use std::{
     sync::Arc,
 };
 use task::{DebugScenario, TcpArgumentsTemplate, ZedDebugConfig};
-use util::{archive::extract_zip, rel_path::RelPath};
+use util::rel_path::RelPath;
+
+// Adapters downloaded from GitHub are unpacked on the machine: natively only.
+#[cfg(not(target_family = "wasm"))]
+use {
+    async_compression::futures::bufread::GzipDecoder, async_tar::Archive,
+    futures::io::BufReader, smol::fs::File, util::archive::extract_zip,
+};
 
 #[async_trait]
 pub trait DapDelegate: Send + Sync + 'static {
@@ -272,6 +275,7 @@ pub enum DownloadedFileType {
     Zip,
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub async fn download_adapter_from_github(
     adapter_name: DebugAdapterName,
     github_version: AdapterVersion,
@@ -344,6 +348,17 @@ pub async fn download_adapter_from_github(
     .await;
 
     Ok(version_path)
+}
+
+/// A browser has no file system to install adapters to: the web client's run on its server.
+#[cfg(target_family = "wasm")]
+pub async fn download_adapter_from_github(
+    adapter_name: DebugAdapterName,
+    _github_version: AdapterVersion,
+    _file_type: DownloadedFileType,
+    _delegate: &dyn DapDelegate,
+) -> Result<PathBuf> {
+    Err(anyhow!("cannot install the debug adapter {adapter_name} in the browser"))
 }
 
 #[async_trait(?Send)]

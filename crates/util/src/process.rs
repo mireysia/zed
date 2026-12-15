@@ -1,6 +1,16 @@
+// A browser has no processes: `Child::spawn` fails there.
+#[cfg(target_family = "wasm")]
+mod web;
+
+#[cfg(target_family = "wasm")]
+pub use web::Child;
+
+#[cfg(not(target_family = "wasm"))]
 use anyhow::{Context as _, Result};
+#[cfg(not(target_family = "wasm"))]
 use std::process::Stdio;
 
+#[cfg(not(target_family = "wasm"))]
 /// A wrapper around `smol::process::Child` that attempts to clean up subprocess
 /// trees: on Unix by using process groups, and on Windows by using job objects.
 ///
@@ -14,6 +24,7 @@ pub struct Child {
     job: Option<windows_job::JobObject>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl std::ops::Deref for Child {
     type Target = smol::process::Child;
 
@@ -22,12 +33,14 @@ impl std::ops::Deref for Child {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl std::ops::DerefMut for Child {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.process
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Child {
     #[cfg(not(windows))]
     pub fn spawn(
