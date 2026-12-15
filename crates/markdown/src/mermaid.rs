@@ -12,8 +12,6 @@ use std::time::Duration;
 use ui::{CopyButton, ScrollAxes, Scrollbars, TintColor, Tooltip, WithScrollbar, prelude::*};
 
 use crate::parser::{CodeBlockKind, MarkdownEvent, MarkdownTag};
-use settings::Settings as _;
-use theme_settings::ThemeSettings;
 
 use super::{CopyButtonVisibility, Markdown, MarkdownStyle, MermaidZoomCallback, ParsedMarkdown};
 
@@ -215,7 +213,7 @@ impl CachedMermaidDiagram {
         let render_image = Arc::new(OnceLock::<anyhow::Result<Arc<RenderImage>>>::new());
         let parsed_svg = Arc::new(OnceLock::<Arc<ParsedSvg>>::new());
         let svg_renderer = cx.svg_renderer();
-        let mermaid_theme = build_mermaid_theme(cx);
+        let render_svg = mermaid_svg_renderer(cx);
 
         let task = cx.spawn({
             let render_image = render_image.clone();
@@ -224,11 +222,7 @@ impl CachedMermaidDiagram {
             async move |this, cx| {
                 let value = cx
                     .background_spawn(async move {
-                        let svg_string = mermaid_render::render_to_svg(
-                            &contents.contents,
-                            &mermaid_theme,
-                            &svg_renderer,
-                        )?;
+                        let svg_string = render_svg(&contents.contents, &svg_renderer)?;
                         let tree = svg_renderer
                             .parse_svg(svg_string.as_bytes())
                             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -347,7 +341,29 @@ impl CachedMermaidDiagram {
     }
 }
 
+/// Renders a diagram's source to SVG, in the colors of the current theme.
+#[cfg(not(target_family = "wasm"))]
+fn mermaid_svg_renderer(
+    cx: &Context<Markdown>,
+) -> impl FnOnce(&str, &gpui::SvgRenderer) -> anyhow::Result<String> + Send + 'static {
+    let theme = build_mermaid_theme(cx);
+    move |contents, svg_renderer| mermaid_render::render_to_svg(contents, &theme, svg_renderer)
+}
+
+/// The web client leaves Mermaid's renderer out, several megabytes of its module: its diagrams stay
+/// code blocks (`Markdown::new_with_options`), and nothing asks for an SVG.
+#[cfg(target_family = "wasm")]
+fn mermaid_svg_renderer(
+    _: &Context<Markdown>,
+) -> impl FnOnce(&str, &gpui::SvgRenderer) -> anyhow::Result<String> + Send + 'static {
+    |_, _| anyhow::bail!("Mermaid diagrams are not rendered in the browser")
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
+    use settings::Settings as _;
+    use theme_settings::ThemeSettings;
+
     let colors = cx.theme().colors();
     let theme_settings = ThemeSettings::get_global(cx);
     let is_dark = !cx.theme().appearance.is_light();

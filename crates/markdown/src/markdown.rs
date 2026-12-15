@@ -705,11 +705,16 @@ impl Markdown {
         source: SharedString,
         language_registry: Option<Arc<LanguageRegistry>>,
         fallback_code_block_language: Option<LanguageName>,
-        options: MarkdownOptions,
+        mut options: MarkdownOptions,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
 
+        // The web client leaves Mermaid's renderer out (several megabytes of its module): there,
+        // diagrams stay code blocks.
+        if cfg!(target_family = "wasm") {
+            options.render_mermaid_diagrams = false;
+        }
         let theme_subscription = if options.render_mermaid_diagrams {
             Some(
                 cx.observe_global::<theme::GlobalTheme>(|this: &mut Self, cx| {

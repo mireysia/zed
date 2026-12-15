@@ -28,7 +28,6 @@ language.workspace = true
 linkify.workspace = true
 log.workspace = true
 markup5ever_rcdom.workspace = true
-mermaid_render.workspace = true
 pulldown-cmark.workspace = true
 settings.workspace = true
 smallvec.workspace = true
@@ -38,6 +37,10 @@ theme.workspace = true
 theme_settings.workspace = true
 ui.workspace = true
 util.workspace = true
+
+# The web client leaves Mermaid's renderer out: it is several megabytes of its module.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+mermaid_render.workspace = true
 
 [dev-dependencies]
 assets.workspace = true
