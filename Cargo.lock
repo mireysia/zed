@@ -11765,6 +11765,7 @@ dependencies = [
  "tree-sitter",
  "unicode-segmentation",
  "util",
+ "web-time",
  "zlog",
  "ztracing",
 ]
