@@ -1,13 +1,16 @@
 //! A minimal project panel: the tree of the server's workspace, until the web client has Zed's
-//! own panel. Directories come first, in the order of Zed's panel, and fold; nothing acts on files
-//! yet. The rows the panel draws are reflected in the page (`#project-panel-rows`), with where
-//! they are, so that tests can read them and click them in the canvas.
+//! own panel. Directories come first, in the order of Zed's panel, and fold; a click on a file
+//! opens it. The rows the panel draws are reflected in the page (`#project-panel-rows`), with
+//! where they are, so that tests can read them and click them in the canvas.
 
 use std::{collections::HashSet, ops::Range, path::Path, sync::Arc};
 
 use file_icons::FileIcons;
-use gpui::{Entity, ListSizingBehavior, Subscription, UniformListScrollHandle, px, uniform_list};
-use project::{ProjectEntryId, Worktree};
+use gpui::{
+    Entity, EventEmitter, ListSizingBehavior, Subscription, UniformListScrollHandle, px,
+    uniform_list,
+};
+use project::{ProjectEntryId, ProjectPath, Worktree};
 use ui::{Icon, prelude::*};
 use util::{
     paths::{SortMode, SortOrder, compare_rel_paths_by},
@@ -34,6 +37,12 @@ pub struct ProjectPanel {
     viewport_width: Pixels,
     _subscription: Subscription,
 }
+
+/// A file to open, which the user picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFile(pub ProjectPath);
+
+impl EventEmitter<OpenFile> for ProjectPanel {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -138,6 +147,10 @@ impl ProjectPanel {
         };
         let id = row.id;
         let is_dir = row.is_dir;
+        let file = (!is_dir).then(|| ProjectPath {
+            worktree_id: self.worktree.read(cx).id(),
+            path: row.path.clone(),
+        });
         h_flex()
             .id(index)
             .h(ROW_HEIGHT)
@@ -169,10 +182,11 @@ impl ProjectPanel {
                     .size(LabelSize::Small)
                     .truncate(),
             )
-            .when(is_dir, |this| {
-                this.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)))
-            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| match &file {
+                Some(file) => cx.emit(OpenFile(file.clone())),
+                None => this.toggle(id, cx),
+            }))
             .into_any_element()
     }
 }

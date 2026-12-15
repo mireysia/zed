@@ -1,7 +1,8 @@
 //! A minimal file search, until the web client has Zed's file finder: the files of the project
 //! that match what the user types, with the matcher and the options of the file finder. Each
-//! keystroke cancels the search that the previous one started; nothing opens a file yet. The
-//! results are reflected in the page (`#file-search-results`), for tests.
+//! keystroke cancels the search that the previous one started. Enter opens the first result, a
+//! click the one clicked. The results are reflected in the page (`#file-search-results`), for
+//! tests.
 
 use std::{
     cell::Cell,
@@ -13,17 +14,25 @@ use std::{
 };
 
 use fuzzy_nucleo::{MaxResults, PathMatch, PathMatchOptions};
-use gpui::{Bounds, Entity, Focusable as _, Subscription, Task, canvas, px, uniform_list};
-use project::{Candidates, PathMatchCandidateSet, Project};
+use gpui::{
+    Bounds, Entity, EventEmitter, Focusable as _, Subscription, Task, canvas, px, uniform_list,
+};
+use project::{Candidates, PathMatchCandidateSet, Project, ProjectPath, WorktreeId};
 use ui::prelude::*;
 
 use crate::{
     page,
+    project_panel::OpenFile,
     text_field::{TextField, TextFieldEvent},
 };
 
+/// Where Enter opens the first result.
+pub const KEY_CONTEXT: &str = "FileSearch";
+
 /// As the file finder: more would not be read.
 const MAX_RESULTS: MaxResults = MaxResults::limit::<100>();
+/// The results that show at once, above the editor: the others scroll.
+const MAX_SHOWN_RESULTS: usize = 10;
 const ROW_HEIGHT: Pixels = px(22.);
 
 pub struct FileSearch {
@@ -42,6 +51,8 @@ pub struct FileSearch {
     viewport_width: Pixels,
     _subscription: Subscription,
 }
+
+impl EventEmitter<OpenFile> for FileSearch {}
 
 impl FileSearch {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -84,6 +95,20 @@ impl FileSearch {
             ],
             &[],
         );
+    }
+
+    /// Opens the result at `index`, and clears the search, as the file finder closes.
+    fn open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(result) = self.results.get(index) else {
+            return;
+        };
+        let path = ProjectPath {
+            worktree_id: WorktreeId::from_usize(result.worktree_id),
+            path: result.path.clone(),
+        };
+        cx.emit(OpenFile(path));
+        self.field
+            .update(cx, |field, cx| field.set_text("", window, cx));
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -180,7 +205,7 @@ impl FileSearch {
         cx.notify();
     }
 
-    fn render_result(&self, index: usize, cx: &App) -> AnyElement {
+    fn render_result(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let result = &self.results[index];
         let path = result.path.as_unix_str();
         let (directory, file_name) = match path.rsplit_once('/') {
@@ -194,6 +219,8 @@ impl FileSearch {
             .gap_2()
             .px_2()
             .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| this.open(index, window, cx)))
             .child(Label::new(file_name.to_string()).size(LabelSize::Small))
             .when_some(directory, |this, directory| {
                 this.child(
@@ -225,7 +252,10 @@ impl Render for FileSearch {
         let field_bounds = self.field_bounds.clone();
         let colors = cx.theme().colors();
         v_flex()
-            .size_full()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.open(0, window, cx)))
+            .w_full()
+            .flex_none()
             .child(
                 h_flex()
                     .id("file-search-field")
@@ -255,16 +285,18 @@ impl Render for FileSearch {
                     .child(self.field.clone()),
             )
             .child(
-                div().flex_1().min_h_0().child(
-                    uniform_list(
-                        "file-search-results",
-                        self.results.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                            range.map(|index| this.render_result(index, cx)).collect()
-                        }),
-                    )
-                    .size_full(),
-                ),
+                div()
+                    .h(ROW_HEIGHT * self.results.len().min(MAX_SHOWN_RESULTS) as f32)
+                    .child(
+                        uniform_list(
+                            "file-search-results",
+                            self.results.len(),
+                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                range.map(|index| this.render_result(index, cx)).collect()
+                            }),
+                        )
+                        .size_full(),
+                    ),
             )
     }
 }

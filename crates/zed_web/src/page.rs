@@ -13,6 +13,18 @@ pub fn mark(name: &str) {
     let _ = name;
 }
 
+/// The page's clock, `performance.now()`, in milliseconds. Natively, where there is no page,
+/// zero.
+pub fn now_ms() -> f64 {
+    #[cfg(target_family = "wasm")]
+    return web_sys::window()
+        .and_then(|window| window.performance())
+        .map(|performance| performance.now())
+        .unwrap_or_default();
+    #[cfg(not(target_family = "wasm"))]
+    0.0
+}
+
 /// Replaces the items of the hidden list `id`, created at the end of the page's body the first
 /// time.
 pub fn reflect_list(id: &str, attributes: &[(&'static str, String)], items: &[ReflectedItem]) {

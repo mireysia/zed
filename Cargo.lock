@@ -23763,6 +23763,7 @@ dependencies = [
  "client",
  "clock",
  "component",
+ "editor",
  "file_icons",
  "fs",
  "futures 0.3.34",
@@ -23796,6 +23797,7 @@ dependencies = [
  "wasm_thread",
  "web-sys",
  "web-time",
+ "workspace",
  "worktree",
 ]
 

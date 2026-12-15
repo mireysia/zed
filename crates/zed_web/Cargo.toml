@@ -25,6 +25,7 @@ multithreaded = ["gpui_platform_web/multithreaded", "dep:wasm_thread"]
 anyhow.workspace = true
 assets.workspace = true
 component.workspace = true
+editor.workspace = true
 file_icons.workspace = true
 futures.workspace = true
 fuzzy_nucleo.workspace = true
@@ -52,6 +53,8 @@ gpui = { workspace = true, features = ["test-support"] }
 grammars = { workspace = true, features = ["load-grammars"] }
 project = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
+# Linked through the editor: its test support matches the project's.
+workspace = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 client.workspace = true

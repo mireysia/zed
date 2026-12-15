@@ -9,7 +9,12 @@ use project::{Project, Worktree};
 use theme::ActiveTheme;
 use ui::{Indicator, prelude::*};
 
-use crate::{file_search::FileSearch, gallery::Gallery, project_panel::ProjectPanel};
+use crate::{
+    editor_pane::EditorPane,
+    file_search::FileSearch,
+    gallery::Gallery,
+    project_panel::{OpenFile, ProjectPanel},
+};
 
 /// Why the connection failed, as the page reports it in `data-connection-error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +248,7 @@ impl Render for ServerConnection {
 /// What the web client's window shows above the status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    /// The project: its tree and a file search.
+    /// The project: its tree, a file search, and the files that the user opens.
     Project,
     /// The gallery of Zed's components, themes and fonts.
     Gallery,
@@ -256,7 +261,8 @@ pub struct WebClientWindow {
     connection: Option<Entity<ServerConnection>>,
     panel: Option<Entity<ProjectPanel>>,
     search: Option<Entity<FileSearch>>,
-    _subscription: Option<gpui::Subscription>,
+    editors: Option<Entity<EditorPane>>,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl WebClientWindow {
@@ -267,18 +273,22 @@ impl WebClientWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let gallery = (view == View::Gallery).then(|| cx.new(|cx| Gallery::new(window, cx)));
-        let subscription = connection.as_ref().map(|connection| {
-            cx.observe_in(connection, window, |this, connection, window, cx| {
-                this.show_project(&connection, window, cx)
+        let subscriptions = connection
+            .iter()
+            .map(|connection| {
+                cx.observe_in(connection, window, |this, connection, window, cx| {
+                    this.show_project(&connection, window, cx)
+                })
             })
-        });
+            .collect();
         Self {
             view,
             gallery,
             connection,
             panel: None,
             search: None,
-            _subscription: subscription,
+            editors: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -294,10 +304,29 @@ impl WebClientWindow {
         let Some((project, worktree)) = connection.read(cx).project().cloned() else {
             return;
         };
-        self.panel = Some(cx.new(|cx| ProjectPanel::new(worktree, cx)));
-        let search = cx.new(|cx| FileSearch::new(project, window, cx));
+        let panel = cx.new(|cx| ProjectPanel::new(worktree, cx));
+        let search = cx.new(|cx| FileSearch::new(project.clone(), window, cx));
+        let editors = cx.new(|_| EditorPane::new(project));
         search.update(cx, |search, cx| search.focus(window, cx));
+        let open = |this: &mut Self,
+                    OpenFile(path): &OpenFile,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            if let Some(editors) = &this.editors {
+                editors.update(cx, |editors, cx| editors.open(path.clone(), window, cx));
+            }
+        };
+        self._subscriptions.extend([
+            cx.subscribe_in(&panel, window, move |this, _, event, window, cx| {
+                open(this, event, window, cx)
+            }),
+            cx.subscribe_in(&search, window, move |this, _, event, window, cx| {
+                open(this, event, window, cx)
+            }),
+        ]);
+        self.panel = Some(panel);
         self.search = Some(search);
+        self.editors = Some(editors);
         cx.notify();
     }
 }
@@ -324,12 +353,19 @@ impl Render for WebClientWindow {
                         .children(self.panel.clone()),
                 )
                 .child(
-                    div()
+                    v_flex()
                         .flex_1()
                         .min_w_0()
                         .h_full()
                         .bg(colors.editor_background)
-                        .children(self.search.clone()),
+                        .children(self.search.clone())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .children(self.editors.clone()),
+                        ),
                 )
                 .into_any_element(),
         };

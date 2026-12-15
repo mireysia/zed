@@ -6,6 +6,7 @@
 //! natively too.
 
 mod connection;
+mod editor_pane;
 mod file_search;
 mod gallery;
 #[cfg(target_family = "wasm")]
@@ -158,7 +159,19 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
     component::init();
     load_default_keymap(cx);
+    // The web client's own field backs `ui_input` fields: the editor's single-line mode would
+    // also do, but the gallery and the file search were built and tested with this one.
     text_field::init(cx);
+    editor::init(cx);
+    editor_pane::init(cx);
+    bind_keys(
+        vec![(
+            "enter",
+            Box::new(menu::Confirm),
+            Some(file_search::KEY_CONTEXT),
+        )],
+        cx,
+    );
     gallery::init(cx);
     Ok(())
 }
