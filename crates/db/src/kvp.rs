@@ -240,6 +240,8 @@ impl std::ops::Deref for GlobalKeyValueStore {
     }
 }
 
+// Not in a browser, which has no SQLite (see `sqlez`), and whose main thread can't block.
+#[cfg(not(target_family = "wasm"))]
 static GLOBAL_KEY_VALUE_STORE: std::sync::LazyLock<GlobalKeyValueStore> =
     std::sync::LazyLock::new(|| {
         let db_dir = crate::database_dir();
@@ -250,6 +252,7 @@ static GLOBAL_KEY_VALUE_STORE: std::sync::LazyLock<GlobalKeyValueStore> =
     });
 
 impl GlobalKeyValueStore {
+    #[cfg(not(target_family = "wasm"))]
     pub fn global() -> &'static Self {
         &GLOBAL_KEY_VALUE_STORE
     }

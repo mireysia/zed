@@ -5,8 +5,8 @@ use std::{
     ptr,
 };
 
+use crate::sqlite::*;
 use anyhow::Result;
-use libsqlite3_sys::*;
 
 pub struct Connection {
     pub(crate) sqlite3: *mut sqlite3,

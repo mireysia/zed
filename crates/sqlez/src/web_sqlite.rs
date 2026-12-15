@@ -1,0 +1,229 @@
+//! The part of SQLite's C API that `sqlez` calls, for a browser, where SQLite isn't built:
+//! `libsqlite3-sys` compiles SQLite against a C library that `wasm32-unknown-unknown` doesn't
+//! have. Opening a database fails, so a connection never exists and the other functions are
+//! never reached with one: they report a misuse.
+//!
+//! The web client keeps no state of its own in a database. Editors outside a workspace never
+//! query one, and the workspace's state will live on the server.
+
+#![allow(non_camel_case_types, clippy::missing_safety_doc)]
+
+use std::ffi::{c_char, c_int, c_uchar, c_void};
+
+pub enum sqlite3 {}
+pub enum sqlite3_stmt {}
+pub enum sqlite3_backup {}
+
+pub type sqlite3_int64 = i64;
+pub type sqlite3_destructor_type = Option<unsafe extern "C" fn(*mut c_void)>;
+pub type sqlite3_callback =
+    Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>;
+
+pub const SQLITE_OK: c_int = 0;
+pub const SQLITE_CANTOPEN: c_int = 14;
+pub const SQLITE_MISUSE: c_int = 21;
+pub const SQLITE_ROW: c_int = 100;
+pub const SQLITE_DONE: c_int = 101;
+
+pub const SQLITE_INTEGER: c_int = 1;
+pub const SQLITE_FLOAT: c_int = 2;
+pub const SQLITE_TEXT: c_int = 3;
+pub const SQLITE_BLOB: c_int = 4;
+pub const SQLITE_NULL: c_int = 5;
+
+pub const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+pub const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+pub const SQLITE_OPEN_NOMUTEX: c_int = 0x0000_8000;
+
+const NO_SQLITE: &std::ffi::CStr = c"SQLite is not available in the browser";
+
+#[allow(non_snake_case)]
+pub fn SQLITE_TRANSIENT() -> sqlite3_destructor_type {
+    None
+}
+
+pub unsafe fn sqlite3_open_v2(
+    _filename: *const c_char,
+    database: *mut *mut sqlite3,
+    _flags: c_int,
+    _vfs: *const c_char,
+) -> c_int {
+    // SAFETY: the caller passes a valid pointer, as SQLite requires.
+    unsafe { *database = std::ptr::null_mut() };
+    SQLITE_CANTOPEN
+}
+
+pub unsafe fn sqlite3_errcode(_database: *mut sqlite3) -> c_int {
+    SQLITE_CANTOPEN
+}
+
+pub unsafe fn sqlite3_errmsg(_database: *mut sqlite3) -> *const c_char {
+    NO_SQLITE.as_ptr()
+}
+
+pub unsafe fn sqlite3_error_offset(_database: *mut sqlite3) -> c_int {
+    -1
+}
+
+pub unsafe fn sqlite3_extended_result_codes(_database: *mut sqlite3, _on: c_int) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_busy_timeout(_database: *mut sqlite3, _milliseconds: c_int) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_close(_database: *mut sqlite3) -> c_int {
+    SQLITE_OK
+}
+
+pub unsafe fn sqlite3_exec(
+    _database: *mut sqlite3,
+    _sql: *const c_char,
+    _callback: sqlite3_callback,
+    _argument: *mut c_void,
+    error_message: *mut *mut c_char,
+) -> c_int {
+    if !error_message.is_null() {
+        // SAFETY: checked for null; SQLite's callers pass a valid pointer or null.
+        unsafe { *error_message = std::ptr::null_mut() };
+    }
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_prepare_v2(
+    _database: *mut sqlite3,
+    _sql: *const c_char,
+    _length: c_int,
+    statement: *mut *mut sqlite3_stmt,
+    tail: *mut *const c_char,
+) -> c_int {
+    // SAFETY: the caller passes valid pointers or null, as SQLite requires.
+    unsafe {
+        if !statement.is_null() {
+            *statement = std::ptr::null_mut();
+        }
+        if !tail.is_null() {
+            *tail = std::ptr::null();
+        }
+    }
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_finalize(_statement: *mut sqlite3_stmt) -> c_int {
+    SQLITE_OK
+}
+
+pub unsafe fn sqlite3_reset(_statement: *mut sqlite3_stmt) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_step(_statement: *mut sqlite3_stmt) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_sql(_statement: *mut sqlite3_stmt) -> *const c_char {
+    std::ptr::null()
+}
+
+pub unsafe fn sqlite3_stmt_readonly(_statement: *mut sqlite3_stmt) -> c_int {
+    0
+}
+
+pub unsafe fn sqlite3_bind_parameter_count(_statement: *mut sqlite3_stmt) -> c_int {
+    0
+}
+
+pub unsafe fn sqlite3_bind_null(_statement: *mut sqlite3_stmt, _index: c_int) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_bind_int(
+    _statement: *mut sqlite3_stmt,
+    _index: c_int,
+    _value: c_int,
+) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_bind_int64(
+    _statement: *mut sqlite3_stmt,
+    _index: c_int,
+    _value: sqlite3_int64,
+) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_bind_double(
+    _statement: *mut sqlite3_stmt,
+    _index: c_int,
+    _value: f64,
+) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_bind_text(
+    _statement: *mut sqlite3_stmt,
+    _index: c_int,
+    _text: *const c_char,
+    _length: c_int,
+    _destructor: sqlite3_destructor_type,
+) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_bind_blob(
+    _statement: *mut sqlite3_stmt,
+    _index: c_int,
+    _blob: *const c_void,
+    _length: c_int,
+    _destructor: sqlite3_destructor_type,
+) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_column_type(_statement: *mut sqlite3_stmt, _column: c_int) -> c_int {
+    SQLITE_NULL
+}
+
+pub unsafe fn sqlite3_column_int(_statement: *mut sqlite3_stmt, _column: c_int) -> c_int {
+    0
+}
+
+pub unsafe fn sqlite3_column_int64(_statement: *mut sqlite3_stmt, _column: c_int) -> sqlite3_int64 {
+    0
+}
+
+pub unsafe fn sqlite3_column_double(_statement: *mut sqlite3_stmt, _column: c_int) -> f64 {
+    0.0
+}
+
+pub unsafe fn sqlite3_column_text(_statement: *mut sqlite3_stmt, _column: c_int) -> *const c_uchar {
+    std::ptr::null()
+}
+
+pub unsafe fn sqlite3_column_blob(_statement: *mut sqlite3_stmt, _column: c_int) -> *const c_void {
+    std::ptr::null()
+}
+
+pub unsafe fn sqlite3_column_bytes(_statement: *mut sqlite3_stmt, _column: c_int) -> c_int {
+    0
+}
+
+pub unsafe fn sqlite3_backup_init(
+    _destination: *mut sqlite3,
+    _destination_name: *const c_char,
+    _source: *mut sqlite3,
+    _source_name: *const c_char,
+) -> *mut sqlite3_backup {
+    std::ptr::null_mut()
+}
+
+pub unsafe fn sqlite3_backup_step(_backup: *mut sqlite3_backup, _pages: c_int) -> c_int {
+    SQLITE_MISUSE
+}
+
+pub unsafe fn sqlite3_backup_finish(_backup: *mut sqlite3_backup) -> c_int {
+    SQLITE_OK
+}

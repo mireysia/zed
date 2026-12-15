@@ -16,7 +16,6 @@ anyhow.workspace = true
 collections.workspace = true
 futures.workspace = true
 indoc.workspace = true
-libsqlite3-sys.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 path.workspace = true
@@ -24,6 +23,10 @@ sqlformat.workspace = true
 thiserror.workspace = true
 thread_local = "1.1.4"
 uuid.workspace = true
+
+# SQLite needs a C library, which wasm32-unknown-unknown doesn't have: see src/web_sqlite.rs.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libsqlite3-sys.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true

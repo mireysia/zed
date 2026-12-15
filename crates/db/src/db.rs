@@ -61,6 +61,9 @@ impl Migrator for AppMigrator {
 impl AppDatabase {
     /// Opens the production database and runs all inventory-registered
     /// migrations in dependency order.
+    ///
+    /// Not in a browser, which has no SQLite (see `sqlez`), and whose main thread can't block.
+    #[cfg(not(target_family = "wasm"))]
     pub fn new() -> Self {
         let db_dir = database_dir();
         let connection = gpui::block_on(open_db::<AppMigrator>(db_dir, *RELEASE_CHANNEL));

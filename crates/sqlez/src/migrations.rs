@@ -6,9 +6,9 @@
 
 use std::ffi::CString;
 
+use crate::sqlite::sqlite3_exec;
 use anyhow::{Context as _, Result};
 use indoc::{formatdoc, indoc};
-use libsqlite3_sys::sqlite3_exec;
 use thiserror::Error;
 
 use crate::connection::Connection;

@@ -3,8 +3,8 @@ use std::marker::PhantomData;
 use std::mem::DropGuard;
 use std::{ptr, slice, str};
 
+use crate::sqlite::*;
 use anyhow::{Context as _, Result, bail};
-use libsqlite3_sys::*;
 
 use crate::bindable::{Bind, Column};
 use crate::connection::Connection;
