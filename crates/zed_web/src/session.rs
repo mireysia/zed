@@ -10,9 +10,12 @@ use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
 use client::{Client, UserStore};
-use fs::{Fs, WebFs};
+use db::kvp::KeyValueStore;
+use fs::WebFs;
 use futures::channel::oneshot;
-use gpui::{App, AppContext as _, AsyncApp, Entity, Global, Subscription, Task, WeakEntity};
+use gpui::{
+    App, AppContext as _, AsyncApp, Entity, Global, Subscription, Task, WeakEntity, WindowOptions,
+};
 use http_client::{BlockedHttpClient, HttpClientWithUrl};
 use js_sys::{Array, Function, Reflect, Uint8Array};
 use language::LanguageRegistry;
@@ -25,10 +28,12 @@ use remote::{
     web_transport::{SessionCloseReason, WebClientPage, WebTransportConnectionOptions},
 };
 use semver::Version;
+use session::{AppSession, Session};
 use settings::Settings as _;
 use theme::{ActiveTheme as _, GlobalTheme};
 use util::ResultExt as _;
 use wasm_bindgen::{JsCast as _, JsValue};
+use workspace::{AppState, WorkspaceStore};
 
 use crate::{
     connection::{FailureKind, Link, ServerConnection, Snapshot, Tree},
@@ -274,7 +279,8 @@ async fn open(
         .update(|cx| WebClientPage::workspace(cx))
         .context("the server did not report its workspace")
         .map_err(|error| (FailureKind::SessionFailed, error))?;
-    let project = cx.update(|cx| open_project(client, languages, cx));
+    let app_state = app_state(languages, cx).await;
+    let project = cx.update(|cx| open_project(client, &app_state, cx));
     cx.update(|cx| ActiveSession::global_mut(cx).project = Some(project.clone()));
     let (worktree, _) = project
         .update(cx, |project, cx| {
@@ -321,35 +327,57 @@ fn languages(grammars: Option<GrammarManifest>, cx: &mut App) -> Arc<LanguageReg
     languages
 }
 
-/// A remote project on the session, as Zed desktop opens one, with what a browser has: no
-/// connection to zed.dev (its HTTP client refuses every request, and the page's content security
-/// policy would block them anyway), and an empty file system in memory.
+/// What Zed's workspace needs, as desktop makes it, with what a browser has: no connection to
+/// zed.dev (the client's HTTP client refuses every request, and the page's content security
+/// policy would block them anyway), an empty file system in memory, and a session whose state the
+/// key-value store keeps for the life of the page. Set as the app's, with the workspace's
+/// actions.
+async fn app_state(languages: Arc<LanguageRegistry>, cx: &mut AsyncApp) -> Arc<AppState> {
+    let session_id = format!("{:08x}{:08x}", random_u32(), random_u32());
+    let key_value_store = cx.update(|cx| KeyValueStore::global(cx));
+    let session = Session::new(session_id, key_value_store).await;
+    cx.update(|cx| {
+        let http = Arc::new(HttpClientWithUrl::new_url(
+            Arc::new(BlockedHttpClient),
+            &client::ClientSettings::get_global(cx).server_url,
+            None,
+        ));
+        let client = Client::new(Arc::new(clock::RealSystemClock), http, cx);
+        Project::init(&client, cx);
+        // As on desktop, the client tracks which worktrees the user trusts, and trusts none
+        // until the user says so: the server then starts no language server, nor runs anything
+        // of the repository's.
+        project::trusted_worktrees::init(Default::default(), cx);
+        let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
+        let app_state = Arc::new(AppState {
+            languages,
+            workspace_store: cx.new(|cx| WorkspaceStore::new(client.clone(), cx)),
+            client,
+            user_store,
+            fs: Arc::new(WebFs::new()),
+            build_window_options: |_, _| WindowOptions::default(),
+            managed_resources: cx.new(|_| ManagedResourceStore::default()),
+            session: cx.new(|cx| AppSession::new(session, cx)),
+        });
+        AppState::set_global(app_state.clone(), cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    })
+}
+
+/// A remote project on the session, as Zed desktop opens one.
 fn open_project(
     remote_client: Entity<RemoteClient>,
-    languages: Arc<LanguageRegistry>,
+    app_state: &AppState,
     cx: &mut App,
 ) -> Entity<Project> {
-    let http = Arc::new(HttpClientWithUrl::new_url(
-        Arc::new(BlockedHttpClient),
-        &client::ClientSettings::get_global(cx).server_url,
-        None,
-    ));
-    let client = Client::new(Arc::new(clock::RealSystemClock), http, cx);
-    Project::init(&client, cx);
-    // As on desktop, the client tracks which worktrees the user trusts, and trusts none until the
-    // user says so: the server then starts no language server, nor runs anything of the
-    // repository's. The web client opens no file yet, and asks nothing.
-    project::trusted_worktrees::init(Default::default(), cx);
-    let node = cx.new(|_| ManagedResourceStore::default());
-    let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
-    let fs: Arc<dyn Fs> = Arc::new(WebFs::new());
     Project::remote(
         remote_client,
-        client,
-        node,
-        user_store,
-        languages,
-        fs,
+        app_state.client.clone(),
+        app_state.managed_resources.clone(),
+        app_state.user_store.clone(),
+        app_state.languages.clone(),
+        app_state.fs.clone(),
         true,
         cx,
     )

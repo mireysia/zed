@@ -2,20 +2,16 @@
 //!
 //! The session opens a remote project on the server's workspace. This model holds what the
 //! status bar draws, the state of the workspace's worktree included, and hands the project to the
-//! window. On wasm, the `session` module drives it and mirrors it in the page, where tests read it.
+//! window, which then opens Zed's workspace on it. On wasm, the `session` module drives it and
+//! mirrors it in the page, where tests read it.
 
 use gpui::{Entity, SharedString};
 use project::{Project, Worktree};
 use theme::ActiveTheme;
 use ui::{Indicator, prelude::*};
+use workspace::{AppState, HideStatusItem, ItemHandle, StatusItemView};
 
-use crate::{
-    editor_pane::EditorPane,
-    file_search::FileSearch,
-    gallery::Gallery,
-    project_panel::{OpenFile, ProjectPanel},
-    trust::WorktreeTrust,
-};
+use crate::gallery::Gallery;
 
 /// Why the connection failed, as the page reports it in `data-connection-error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,24 +242,36 @@ impl Render for ServerConnection {
     }
 }
 
-/// What the web client's window shows above the status bar.
+impl StatusItemView for ServerConnection {
+    fn set_active_pane_item(
+        &mut self,
+        _: Option<&dyn ItemHandle>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    // The connection to the server: what the client is, not a preference to hide.
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        None
+    }
+}
+
+/// What the web client's window shows until Zed's workspace replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    /// The project: its tree, a file search, and the files that the user opens.
+    /// The project: the connection's progress, then Zed's workspace on the remote project.
     Project,
     /// The gallery of Zed's components, themes and fonts.
     Gallery,
 }
 
-/// The web client's window: the project or the gallery, and the connection in a status bar.
+/// The web client's window while it connects, or the gallery, with the connection in a status
+/// bar. Once the project is there, Zed's workspace replaces it as the window's root.
 pub struct WebClientWindow {
     view: View,
     gallery: Option<Entity<Gallery>>,
     connection: Option<Entity<ServerConnection>>,
-    panel: Option<Entity<ProjectPanel>>,
-    search: Option<Entity<FileSearch>>,
-    editors: Option<Entity<EditorPane>>,
-    trust: Option<Entity<WorktreeTrust>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -279,7 +287,7 @@ impl WebClientWindow {
             .iter()
             .map(|connection| {
                 cx.observe_in(connection, window, |this, connection, window, cx| {
-                    this.show_project(&connection, window, cx)
+                    this.open_workspace(&connection, window, cx)
                 })
             })
             .collect();
@@ -287,123 +295,55 @@ impl WebClientWindow {
             view,
             gallery,
             connection,
-            panel: None,
-            search: None,
-            editors: None,
-            trust: None,
             _subscriptions: subscriptions,
         }
     }
 
-    fn show_project(
+    fn open_workspace(
         &mut self,
         connection: &Entity<ServerConnection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view != View::Project || self.panel.is_some() {
+        if self.view != View::Project {
             return;
         }
         let Some((project, worktree)) = connection.read(cx).project().cloned() else {
             return;
         };
-        let panel = cx.new(|cx| ProjectPanel::new(worktree.clone(), cx));
-        let search = cx.new(|cx| FileSearch::new(project.clone(), window, cx));
-        let editors = cx.new(|_| EditorPane::new(project.clone()));
-        let trust = cx.new(|cx| WorktreeTrust::new(project, worktree, cx));
-        search.update(cx, |search, cx| search.focus(window, cx));
-        let open = |this: &mut Self,
-                    OpenFile(path): &OpenFile,
-                    window: &mut Window,
-                    cx: &mut Context<Self>| {
-            if let Some(editors) = &this.editors {
-                editors.update(cx, |editors, cx| editors.open(path.clone(), window, cx));
-            }
+        let Some(app_state) = AppState::try_global(cx) else {
+            log::error!("the project opened before the app state was set");
+            return;
         };
-        self._subscriptions.extend([
-            cx.subscribe_in(&panel, window, move |this, _, event, window, cx| {
-                open(this, event, window, cx)
-            }),
-            cx.subscribe_in(&search, window, move |this, _, event, window, cx| {
-                open(this, event, window, cx)
-            }),
-            // For the dialog that asks for trust, drawn over the window.
-            cx.observe(&trust, |_, _, cx| cx.notify()),
-        ]);
-        self.panel = Some(panel);
-        self.search = Some(search);
-        self.editors = Some(editors);
-        self.trust = Some(trust);
-        cx.notify();
+        // Once: the workspace replaces this window's root.
+        self._subscriptions.clear();
+        crate::workspace_client::open(connection.clone(), project, worktree, app_state, window, cx);
     }
 }
 
 impl Render for WebClientWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let trust_dialog = self
-            .trust
-            .as_ref()
-            .and_then(|trust| trust.update(cx, |trust, cx| trust.dialog(cx)));
         let colors = cx.theme().colors();
         let main = match self.view {
             View::Gallery => div()
                 .size_full()
                 .children(self.gallery.clone())
                 .into_any_element(),
-            View::Project => h_flex()
+            View::Project => div()
                 .size_full()
-                .child(
-                    div()
-                        .id("project-panel-container")
-                        .w(px(320.))
-                        .h_full()
-                        .flex_none()
-                        .border_r_1()
-                        .border_color(colors.border)
-                        .bg(colors.panel_background)
-                        .children(self.panel.clone()),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .bg(colors.editor_background)
-                        .children(self.search.clone())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .children(self.editors.clone()),
-                        ),
-                )
+                .bg(colors.editor_background)
                 .into_any_element(),
         };
         v_flex()
             .size_full()
-            .relative()
             .child(div().flex_1().min_h_0().w_full().child(main))
             .child(
                 h_flex()
                     .w_full()
                     .flex_none()
                     .bg(colors.status_bar_background)
-                    .child(div().flex_1().min_w_0().children(self.connection.clone()))
-                    .children(self.trust.clone()),
+                    .child(div().flex_1().min_w_0().children(self.connection.clone())),
             )
-            .when_some(trust_dialog, |this, dialog| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::black().opacity(0.3))
-                        .child(dialog),
-                )
-            })
     }
 }
 

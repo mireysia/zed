@@ -25,16 +25,17 @@ multithreaded = ["gpui_platform_web/multithreaded", "dep:wasm_thread"]
 anyhow.workspace = true
 assets.workspace = true
 component.workspace = true
+db.workspace = true
 editor.workspace = true
-file_icons.workspace = true
+file_finder.workspace = true
 futures.workspace = true
-fuzzy_nucleo.workspace = true
 gpui.workspace = true
 grammars.workspace = true
 language.workspace = true
 log.workspace = true
 menu.workspace = true
 project.workspace = true
+project_panel.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 theme.workspace = true
@@ -43,10 +44,13 @@ ui.workspace = true
 ui_input.workspace = true
 unicode-segmentation.workspace = true
 util.workspace = true
+workspace.workspace = true
 worktree.workspace = true
 
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }
+# The file finder's settings, which the registry test reads.
+open_path_prompt.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # The tests check the languages against the grammars linked natively, whose sources are those of
 # the web client's grammars.
@@ -69,6 +73,7 @@ release_channel.workspace = true
 remote.workspace = true
 rpc.workspace = true
 semver.workspace = true
+session.workspace = true
 # The loader of grammars for the browser: see src/grammar_loader.rs.
 tree-sitter = { workspace = true, features = ["js-loader"] }
 # The browser has no checkout to read the assets from: they are embedded even in dev builds.

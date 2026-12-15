@@ -6,18 +6,17 @@
 //! natively too.
 
 mod connection;
-mod editor_pane;
-mod file_search;
 mod gallery;
 #[cfg(target_family = "wasm")]
 mod grammar_loader;
 pub mod languages;
 mod page;
-mod project_panel;
 #[cfg(target_family = "wasm")]
 mod session;
 mod text_field;
 mod trust;
+mod workspace_client;
+mod workspace_reflection;
 
 use std::rc::Rc;
 
@@ -73,6 +72,8 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
     gpui::Application::with_platform(std::rc::Rc::new(platform))
         .with_assets(Assets)
         .run(move |cx| {
+            // Before anything reads the key-value store or the database.
+            db::init_browser(cx);
             if let Err(error) = cx.text_system().add_fonts(fonts) {
                 log::error!("failed to load the fonts that the page downloaded: {error:#}");
             }
@@ -142,9 +143,10 @@ fn requested_view() -> connection::View {
     }
 }
 
-/// Sets up what the views need: fonts, settings, themes, key bindings and the editor behind
-/// `ui_input` fields. Settings and themes are initialized as on desktop. In a browser, the module
-/// embeds no font: `start` adds those that the page downloaded.
+/// Sets up what the views need: fonts, settings, themes, key bindings, the editor (also behind
+/// `ui_input` fields), the project panel and the file finder. Settings and themes are initialized
+/// as on desktop. In a browser, the module embeds no font: `start` adds those that the page
+/// downloaded. The workspace itself needs the app state, which the session makes.
 pub fn init(cx: &mut App) -> anyhow::Result<()> {
     #[cfg(not(target_family = "wasm"))]
     load_fonts(cx)?;
@@ -164,15 +166,8 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     // also do, but the gallery and the file search were built and tested with this one.
     text_field::init(cx);
     editor::init(cx);
-    editor_pane::init(cx);
-    bind_keys(
-        vec![(
-            "enter",
-            Box::new(menu::Confirm),
-            Some(file_search::KEY_CONTEXT),
-        )],
-        cx,
-    );
+    project_panel::init(cx);
+    file_finder::init(cx);
     gallery::init(cx);
     Ok(())
 }
@@ -354,6 +349,8 @@ mod tests {
             language::language_settings::AllLanguageSettings::get_global(cx);
             editor::EditorSettings::get_global(cx);
             workspace::WorkspaceSettings::get_global(cx);
+            project_panel::project_panel_settings::ProjectPanelSettings::get_global(cx);
+            open_path_prompt::file_finder_settings::FileFinderSettings::get_global(cx);
         });
     }
 }
