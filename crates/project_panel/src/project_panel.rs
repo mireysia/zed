@@ -3,7 +3,6 @@ mod undo;
 mod utils;
 
 use anyhow::{Context as _, Result};
-use web_time::Instant;
 use client::{ErrorCode, ErrorExt};
 use collections::{BTreeSet, HashMap, hash_map};
 use editor::{
@@ -73,6 +72,7 @@ use util::{
     paths::{PathExt, PathStyle, compare_paths},
     rel_path::{RelPath, RelPathBuf},
 };
+use web_time::Instant;
 use workspace::{
     DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
     SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
@@ -715,6 +715,15 @@ struct RemovalPrompt {
 enum RemovalKind {
     Trash,
     Delete,
+}
+
+/// A row of the panel as drawn last, see [`ProjectPanel::drawn_entries`].
+#[derive(Clone, Debug)]
+pub struct DrawnEntry {
+    pub path: Arc<RelPath>,
+    pub is_dir: bool,
+    pub is_expanded: bool,
+    pub bounds: Bounds<Pixels>,
 }
 
 impl ProjectPanel {
@@ -1391,6 +1400,38 @@ impl ProjectPanel {
     }
 
     /// The height of a single row in the entries list, as measured by the list during its last layout.
+    /// The rows the panel drew last, with their bounds in the window: for a client that mirrors
+    /// them where its tests can read them, such as the web client, whose canvas they can't.
+    pub fn drawn_entries(&self) -> Vec<DrawnEntry> {
+        let Some(row_height) = self.entry_row_height() else {
+            return Vec::new();
+        };
+        let viewport = self.scroll_handle.viewport();
+        let offset = self.scroll_handle.offset();
+        let mut drawn = Vec::new();
+        let mut index = 0;
+        for visible in &self.state.visible_entries {
+            let expanded = self.state.expanded_dir_ids.get(&visible.worktree_id);
+            for entry in &visible.entries {
+                let top = viewport.top() + offset.y + row_height * index as f32;
+                index += 1;
+                if top + row_height <= viewport.top() || top >= viewport.bottom() {
+                    continue;
+                }
+                drawn.push(DrawnEntry {
+                    path: entry.path.clone(),
+                    is_dir: entry.is_dir(),
+                    is_expanded: expanded.is_some_and(|ids| ids.binary_search(&entry.id).is_ok()),
+                    bounds: Bounds::new(
+                        Point::new(viewport.left(), top),
+                        gpui::size(viewport.size.width, row_height),
+                    ),
+                });
+            }
+        }
+        drawn
+    }
+
     fn entry_row_height(&self) -> Option<Pixels> {
         let item_count: usize = self
             .state

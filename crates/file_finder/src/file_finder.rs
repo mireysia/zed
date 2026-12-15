@@ -78,6 +78,24 @@ pub fn init(cx: &mut App) {
 }
 
 impl FileFinder {
+    /// The query of the matches shown, and the project paths of those matches, in their order:
+    /// for a client that mirrors them where its tests can read them, such as the web client,
+    /// whose canvas they can't.
+    pub fn query_and_matched_paths(&self, cx: &App) -> (Option<String>, Vec<Arc<RelPath>>) {
+        let delegate = &self.picker.read(cx).delegate;
+        let query = delegate
+            .latest_search_query
+            .as_ref()
+            .map(|query| query.raw_query.clone());
+        let paths = delegate
+            .matches
+            .matches
+            .iter()
+            .filter_map(|found| found.relative_path().cloned())
+            .collect();
+        (query, paths)
+    }
+
     fn register(
         workspace: &mut Workspace,
         _window: Option<&mut Window>,
