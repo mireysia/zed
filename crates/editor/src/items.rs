@@ -52,6 +52,7 @@ use util::{
     paths::{PathExt, UrlExt as _},
     rel_path::RelPath,
 };
+// A browser's main thread can't wait for scoped tasks: they run in place, see `worktree`.
 use workspace::item::{Dedup, ItemSettings, SerializableItem, TabContentParams};
 use workspace::{
     CollaboratorId, ItemId, ItemNavHistory, OpenOptions, OpenVisible, ToolbarItemLocation, ViewId,
@@ -68,6 +69,8 @@ use workspace::{
     item::{FollowEvent, ProjectItemKind},
     searchable::SearchOptions,
 };
+#[cfg(target_family = "wasm")]
+use worktree::ScopedExt as _;
 use zed_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
 };

@@ -1,5 +1,3 @@
-use std::fs;
-
 use anyhow::Context as _;
 use gpui::{App, AppContext as _, Context, Entity, TaskExt, Window};
 use language::{Capability, Language, proto::serialize_anchor};
@@ -14,7 +12,6 @@ use project::{
 };
 use rpc::proto;
 use text::ToPointUtf16;
-use url::Url;
 
 use crate::{
     CancelFlycheck, ClearFlycheck, Editor, ExpandMacroRecursively, GoToParentModule,
@@ -304,18 +301,22 @@ pub fn open_docs(editor: &mut Editor, _: &OpenDocs, window: &mut Window, cx: &mu
         }
 
         // Check if the local document exists, otherwise fallback to the online document.
+        #[cfg(not(target_family = "wasm"))]
         let url = if let Some(local_url) = docs_urls.local
-            && let Ok(url) = Url::parse(&local_url)
+            && let Ok(url) = url::Url::parse(&local_url)
             && url.scheme() == "file"
             && let Ok(path) = url.to_file_path()
             && cx
-                .background_spawn(async move { fs::metadata(path).is_ok() })
+                .background_spawn(async move { std::fs::metadata(path).is_ok() })
                 .await
         {
             Some(local_url)
         } else {
             docs_urls.web
         };
+        // A browser can't open the documentation on the server's disk: only the online one.
+        #[cfg(target_family = "wasm")]
+        let url = docs_urls.web;
 
         workspace.update(cx, |_workspace, cx| {
             if let Some(url) = url {

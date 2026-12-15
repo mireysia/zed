@@ -13436,3 +13436,39 @@ pub fn multibuffer_context_lines(cx: &App) -> u32 {
         .unwrap_or(2)
         .min(32)
 }
+
+/// Waits for `task` on the main thread, up to `budget`, so that what it computes shows in the
+/// next frame. A browser's main thread can't block: there, the task always comes back
+/// unfinished, to be awaited.
+pub(crate) fn block_with_timeout<T: 'static>(
+    cx: &App,
+    budget: Duration,
+    task: Task<T>,
+) -> Result<T, impl Future<Output = T> + use<T>> {
+    #[cfg(not(target_family = "wasm"))]
+    return cx.foreground_executor().block_with_timeout(budget, task);
+    #[cfg(target_family = "wasm")]
+    {
+        _ = (cx, budget);
+        Err(task)
+    }
+}
+
+/// Runs to completion, on the calling thread, a future that only yields to let other work run
+/// (`yield_now`) and never waits for anything else. Natively `gpui::block_on`. A browser's main
+/// thread can't block, and doesn't need to here: such a future wakes itself at once, so polling
+/// it again is all it takes.
+pub(crate) fn run_until_done<F: Future>(future: F) -> F::Output {
+    #[cfg(not(target_family = "wasm"))]
+    return gpui::block_on(future);
+    #[cfg(target_family = "wasm")]
+    {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+    }
+}

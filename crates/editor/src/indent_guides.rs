@@ -101,10 +101,7 @@ impl Editor {
             let task = cx.background_spawn(resolve_indented_range(snapshot, cursor_row));
 
             // Try to resolve the indent in a short amount of time, otherwise move it to a background task.
-            match cx
-                .foreground_executor()
-                .block_with_timeout(Duration::from_micros(200), task)
-            {
+            match crate::block_with_timeout(cx, Duration::from_micros(200), task) {
                 Ok(result) => state.active_indent_range = result,
                 Err(future) => {
                     state.pending_refresh = Some(cx.spawn_in(window, async move |editor, cx| {

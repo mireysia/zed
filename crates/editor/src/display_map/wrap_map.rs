@@ -308,7 +308,7 @@ impl WrapMap {
             }];
 
             if total_rows < WRAP_YIELD_ROW_INTERVAL {
-                let edits = gpui::block_on(new_snapshot.update(
+                let edits = crate::run_until_done(new_snapshot.update(
                     tab_snapshot.clone(),
                     &tab_edits,
                     wrap_width,
@@ -334,10 +334,7 @@ impl WrapMap {
                     (new_snapshot, edits)
                 });
 
-                match cx
-                    .foreground_executor()
-                    .block_with_timeout(Duration::from_millis(5), task)
-                {
+                match crate::block_with_timeout(cx, Duration::from_millis(5), task) {
                     Ok((snapshot, edits)) => {
                         self.snapshot = snapshot;
                         self.edits_since_sync = self.edits_since_sync.compose(&edits);
@@ -417,7 +414,7 @@ impl WrapMap {
                 let mut wrap_edits = Patch::default();
                 for (tab_snapshot, tab_edits) in pending_edits {
                     let indent_adjustment = self.indent_adjustment(tab_snapshot.tab_size);
-                    let edits = gpui::block_on(snapshot.update(
+                    let edits = crate::run_until_done(snapshot.update(
                         tab_snapshot,
                         &tab_edits,
                         wrap_width,
@@ -451,10 +448,7 @@ impl WrapMap {
                     (snapshot, edits)
                 });
 
-                match cx
-                    .foreground_executor()
-                    .block_with_timeout(Duration::from_millis(1), update_task)
-                {
+                match crate::block_with_timeout(cx, Duration::from_millis(1), update_task) {
                     Ok((snapshot, output_edits)) => {
                         self.snapshot = snapshot;
                         self.edits_since_sync = self.edits_since_sync.compose(&output_edits);

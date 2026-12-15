@@ -5619,6 +5619,7 @@ dependencies = [
  "vim_mode_setting",
  "web-time",
  "workspace",
+ "worktree",
  "zed_actions",
  "zlog",
  "ztracing",
