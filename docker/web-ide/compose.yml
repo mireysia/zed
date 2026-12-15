@@ -101,7 +101,8 @@ services:
   # Integration tests of the server, on Linux, and the check that the web client and the crates
   # it connects with still compile for wasm: `docker compose run --rm tests`. `remote` is checked
   # on its own too: features unify across the packages of one command, which could hide what it
-  # needs.
+  # needs. The crates of the project only compile for wasm with the web builds' patch of lsp-types:
+  # `script/cargo-web` applies it.
   tests:
     build:
       context: ../..
@@ -128,6 +129,8 @@ services:
         remote_process
         && cargo check --target wasm32-unknown-unknown --package zed_web
         && cargo check --target wasm32-unknown-unknown --package remote --package remote_codec
+        && script/cargo-web check --package project --package worktree --package fs
+        --package fuzzy_nucleo
     volumes:
       - ../..:/src:ro
       - cargo-registry:/usr/local/cargo/registry

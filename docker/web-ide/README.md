@@ -144,7 +144,9 @@ tickets, probe, resumption, take-over, oversized message, stream types),
 the `web_server`, `process_server`, `web_transport` and `process_stream` modules, of the stream
 framing (`remote_codec`), of the terminal mirror and of the remote terminal of Zed. It ends with
 `cargo check --target wasm32-unknown-unknown`, for `zed_web`, then for `remote` and
-`remote_codec` on their own: what the web client compiles for wasm must not regress.
+`remote_codec` on their own, then `script/cargo-web check` for `project`, `worktree`, `fs` and
+`fuzzy_nucleo` (E16), which only compile for wasm with the web builds' patch of `lsp-types`: what
+the web client compiles for wasm must not regress.
 
 ### E7 — Resumption and take-over
 
