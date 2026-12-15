@@ -17,7 +17,8 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::sync::LazyLock;
-use std::time::Instant;
+// The system clock's: `web_time`'s, which is std's natively.
+use web_time::Instant;
 use std::{env, mem, path::PathBuf, sync::Arc, time::Duration};
 use telemetry_events::{Event, EventRequestBody, EventWrapper};
 
@@ -455,7 +456,7 @@ impl Telemetry {
         drop(state);
 
         if let Some(mut last_event) = LAST_EVENT_TIME.try_lock() {
-            let current_time = std::time::Instant::now();
+            let current_time = Instant::now();
             let last_time = last_event.get_or_insert(current_time);
 
             if current_time.duration_since(*last_time) > Duration::from_secs(60 * 10) {

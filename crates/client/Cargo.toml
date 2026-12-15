@@ -52,6 +52,7 @@ thiserror.workspace = true
 time.workspace = true
 url.workspace = true
 util.workspace = true
+web-time.workspace = true
 worktree.workspace = true
 zed_credentials_provider.workspace = true
 

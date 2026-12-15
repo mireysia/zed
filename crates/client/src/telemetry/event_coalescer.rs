@@ -1,5 +1,7 @@
 use std::time;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
+// The system clock's: `web_time`'s, which is std's natively.
+use web_time::Instant;
 
 use clock::SystemClock;
 

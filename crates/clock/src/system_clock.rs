@@ -1,4 +1,6 @@
-use std::time::Instant;
+// `std::time::Instant::now` panics in a browser: `web_time`'s is std's natively, and reads the
+// page's clock in a browser.
+use web_time::Instant;
 
 pub trait SystemClock: Send + Sync {
     /// Returns the current date and time in UTC.

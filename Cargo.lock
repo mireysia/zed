@@ -3181,6 +3181,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "util",
+ "web-time",
  "windows 0.62.2",
  "worktree",
  "zed_credentials_provider",
@@ -3193,6 +3194,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "smallvec",
+ "web-time",
 ]
 
 [[package]]
