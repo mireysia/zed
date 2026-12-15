@@ -18,10 +18,10 @@ use std::rc::Rc;
 
 use assets::Assets;
 use gpui::{
-    Action, App, Entity, Focusable, Global, KeyBinding, KeyBindingContextPredicate,
-    OperatingSystem, UpdateGlobal as _, WindowOptions,
+    Action, App, Entity, Focusable, KeyBinding, KeyBindingContextPredicate, OperatingSystem,
+    UpdateGlobal as _, WindowOptions,
 };
-use settings::{KeymapFile, SettingsContent, SettingsStore, UserSettingsContent};
+use settings::{KeymapFile, SettingsContent, SettingsStore};
 use theme::ActiveTheme;
 use ui::{Vector, VectorName, prelude::*};
 use ui_input::InputField;
@@ -232,22 +232,21 @@ pub fn open_window(
     .detach_and_log_err(cx);
 }
 
-/// The user's settings: the web client's `settings.json`, kept in memory until the server
-/// stores it.
-#[derive(Default)]
-pub struct UserSettings(SettingsContent);
-
-impl Global for UserSettings {}
+/// The user's settings: the web client's `settings.json`, kept in memory by the settings store
+/// until the server stores it.
+pub struct UserSettings;
 
 impl UserSettings {
-    /// Changes the user's settings and applies them, like saving `settings.json` on desktop.
+    /// Changes the user's settings and applies them at once, like saving `settings.json` on
+    /// desktop. They start from those of the store, which other crates update too (see
+    /// `settings::update_settings_file`).
     pub fn update(cx: &mut App, update: impl FnOnce(&mut SettingsContent)) {
-        let settings = cx.default_global::<Self>();
-        update(&mut settings.0);
-        let content = UserSettingsContent {
-            content: Box::new(settings.0.clone()),
-            ..UserSettingsContent::default()
-        };
+        let mut content = cx
+            .global::<SettingsStore>()
+            .raw_user_settings()
+            .cloned()
+            .unwrap_or_default();
+        update(&mut content.content);
         let text = match serde_json::to_string_pretty(&content) {
             Ok(text) => text,
             Err(error) => {

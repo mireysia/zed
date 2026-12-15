@@ -35,12 +35,13 @@ use crate::{
     },
 };
 
+use futures::{FutureExt, channel::oneshot};
+
 // The web client doesn't watch, write or edit settings files.
 #[cfg(not(target_family = "wasm"))]
 use {
     crate::VsCodeSettings,
     fs::Fs,
-    futures::{FutureExt, channel::oneshot},
     settings_json::{infer_json_indent_size, update_value_in_json_text},
     std::ops::Range,
 };
@@ -164,8 +165,6 @@ pub struct SettingsStore {
 
     _settings_files_watcher: Option<Task<()>>,
     _setting_file_updates: Task<()>,
-    // Only writing settings files, which the web client doesn't do, sends updates.
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     setting_file_updates_tx:
         mpsc::UnboundedSender<Box<dyn FnOnce(AsyncApp) -> LocalBoxFuture<'static, Result<()>>>>,
     file_errors: BTreeMap<SettingsFile, SettingsParseResult>,
@@ -654,6 +653,51 @@ impl SettingsStore {
                 })
             }),
         )
+    }
+
+    /// Applies `update` to the user's settings, as writing `settings.json` does natively. A
+    /// browser has no settings file: the user's settings live in this store, and `fs`, which
+    /// natively holds the file, is ignored.
+    #[cfg(target_family = "wasm")]
+    pub fn update_settings_file(
+        &self,
+        fs: impl Sized,
+        update: impl 'static + Send + FnOnce(&mut SettingsContent, &App),
+    ) {
+        _ = self.update_settings_file_with_completion(fs, update);
+    }
+
+    /// See the browser's [`Self::update_settings_file`].
+    #[cfg(target_family = "wasm")]
+    pub fn update_settings_file_with_completion(
+        &self,
+        _fs: impl Sized,
+        update: impl 'static + Send + FnOnce(&mut SettingsContent, &App),
+    ) -> oneshot::Receiver<Result<()>> {
+        let (tx, rx) = oneshot::channel::<Result<()>>();
+        // Through the queue of updates, like the writes of settings files, so that they apply
+        // in order and outside of the caller's update of the store.
+        self.setting_file_updates_tx
+            .unbounded_send(Box::new(move |cx: AsyncApp| {
+                async move {
+                    let result = cx.update_global(|store: &mut SettingsStore, cx| {
+                        let mut user_settings =
+                            store.raw_user_settings().cloned().unwrap_or_default();
+                        update(&mut user_settings.content, cx);
+                        let text = serde_json::to_string(&user_settings)?;
+                        store.set_user_settings(&text, cx).result().map(|_| ())
+                    });
+                    _ = tx.send(match &result {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(anyhow::anyhow!("{error:?}")),
+                    });
+                    result
+                }
+                .boxed_local()
+            }))
+            .map_err(|error| anyhow::format_err!("Failed to update the user's settings: {error}"))
+            .log_with_level(log::Level::Warn);
+        rx
     }
 
     #[cfg(not(target_family = "wasm"))]

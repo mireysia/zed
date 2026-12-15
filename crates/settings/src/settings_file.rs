@@ -289,3 +289,23 @@ pub fn update_settings_file_with_completion(
 ) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
     SettingsStore::global(cx).update_settings_file_with_completion(fs, update)
 }
+
+/// In a browser, applies `update` to the user's settings in memory: see
+/// [`SettingsStore::update_settings_file`].
+#[cfg(target_family = "wasm")]
+pub fn update_settings_file(
+    fs: impl Sized,
+    cx: &gpui::App,
+    update: impl 'static + Send + FnOnce(&mut crate::SettingsContent, &gpui::App),
+) {
+    cx.global::<crate::SettingsStore>().update_settings_file(fs, update)
+}
+
+#[cfg(target_family = "wasm")]
+pub fn update_settings_file_with_completion(
+    fs: impl Sized,
+    cx: &gpui::App,
+    update: impl 'static + Send + FnOnce(&mut crate::SettingsContent, &gpui::App),
+) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
+    cx.global::<crate::SettingsStore>().update_settings_file_with_completion(fs, update)
+}
