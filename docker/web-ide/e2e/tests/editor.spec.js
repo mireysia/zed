@@ -1,7 +1,8 @@
 // @ts-check
-// The web client's editor (E17): a file opens from the panel in Zed's editor, colored once its
-// grammar arrives; it edits with the default keymap, several cursors included; once the user
-// trusts the workspace, rust-analyzer completes on the server; saving writes the file there.
+// The web client's editor (E17, in Zed's workspace since E18): a file opens from the panel in
+// Zed's editor, colored once its grammar arrives; it edits with the default keymap, several
+// cursors included; once the user trusts the workspace, rust-analyzer completes on the server;
+// saving (`workspace::Save`) writes the file there.
 //
 // The canvas draws the editor: the page reflects what it shows in hidden lists (`#editor`,
 // `#editor-lines`, `#editor-completions`, `#editor-diagnostics`, `#worktree-trust`), which these
@@ -62,6 +63,14 @@ async function openMainRs(page) {
             message: "the Rust grammar loaded and colored the file",
         })
         .toBe("true");
+    // A click in Zed's project panel opens the file and leaves the focus in the panel: a click
+    // in the editor gives it the keys.
+    const opened = await editor(page);
+    const canvas = await canvasGeometry(page, opened.viewportWidth);
+    await page.mouse.click(
+        canvas.left + (Number(opened.left) + Number(opened.width) / 2) * canvas.scale,
+        canvas.top + (Number(opened.top) + Number(opened.height) / 2) * canvas.scale,
+    );
     return status;
 }
 
@@ -92,7 +101,11 @@ test.afterEach(async ({ page }) => {
         await page.keyboard.press("Control+s");
         await expect.poll(async () => (await editor(page)).dirty).toBe("false");
     }
-    writeFileSync(file, original);
+    // Only when it differs: a write of the same text gives the file a new time, after which the
+    // next save of a later page finds a conflict and asks first (`workspace::Save`).
+    if (readFileSync(file, "utf8") !== original) {
+        writeFileSync(file, original);
+    }
 });
 
 test("opens src/main.rs colored, and edits it with several cursors", async ({ page }) => {
@@ -142,15 +155,15 @@ test("completes with rust-analyzer once trusted, and saves on the server", async
 
     // Restricted until the user trusts the workspace, from the status bar. The project server
     // keeps the trust for its life: a page that joins it after an earlier one trusted is trusted.
-    let trust = await reflected(page, "worktree-trust");
+    const trust = await reflected(page, "worktree-trust");
     if (trust?.state === "restricted") {
         expect(trust.asking).toBe("false");
         await clickBounds(page, trust.button, trust.viewportWidth);
+        // The workspace's trust dialog, which its confirm key accepts.
         await expect
-            .poll(async () => (await reflected(page, "worktree-trust"))?.trustButton ?? "")
-            .not.toBe("");
-        trust = await reflected(page, "worktree-trust");
-        await clickBounds(page, trust.trustButton, trust.viewportWidth);
+            .poll(async () => (await reflected(page, "worktree-trust"))?.asking)
+            .toBe("true");
+        await page.keyboard.press("Enter");
     } else {
         console.log("  already trusted by the project server");
     }
@@ -195,7 +208,14 @@ test("completes with rust-analyzer once trusted, and saves on the server", async
 
     // Saving writes the file on the server, whose volume this container shares.
     await page.keyboard.press("Control+s");
-    await expect.poll(async () => (await editor(page)).dirty).toBe("false");
+    await expect
+        .poll(async () => (await editor(page)).dirty)
+        .toBe("false")
+        .catch(async (error) => {
+            const panes = await reflected(page, "workspace-panes");
+            console.log(`  the save left the buffer modified; a question is open: ${panes?.prompt}`);
+            throw error;
+        });
     await expect
         .poll(() => readFileSync(file, "utf8"))
         .toContain('    let text = greeting("e2e");\n    text.len();\n');

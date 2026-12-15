@@ -1,11 +1,12 @@
 // @ts-check
-// The web client's project (E16): the panel shows the tree of the workspace, which the client
-// replicates and keeps up to date, and the search finds its files. The canvas draws them; the
-// page reflects the rows the panel draws, where they are, and the search's results, in hidden
-// lists that these tests read. They click the canvas where the reflection says a row is.
+// The web client's project (E16, Zed's workspace since E18): Zed's project panel shows the tree
+// of the workspace, which the client replicates and keeps up to date, and Zed's file finder finds
+// its files. The canvas draws them; the page reflects the rows the panel draws, where they are,
+// and the finder's matches, in hidden lists that these tests read. They click the canvas where
+// the reflection says a row is.
 const { test, expect } = require("@playwright/test");
 const { existsSync, rmSync, writeFileSync, statSync } = require("node:fs");
-const { canvasGeometry, clickRow, panelRows, report, submitToken } = require("./helpers");
+const { clickRow, panelRows, report, submitToken } = require("./helpers");
 
 // The workspace's volume, which this container shares with ws-demo, as compose.yml mounts it.
 const workspace = "/workspace/repo";
@@ -63,20 +64,18 @@ test("shows the tree of the workspace and follows its changes", async ({ page })
 test("finds src/main.rs first when typing main", async ({ page }) => {
     const status = await submitToken(page);
     await expect(status).toHaveAttribute("data-connection", "connected", { timeout: 90_000 });
-    await expect(page.locator("#file-search-field")).toHaveAttribute("data-viewport-width", /\d/);
-    const field = await page.evaluate(() => ({
-        .../** @type {HTMLElement} */ (document.getElementById("file-search-field")).dataset,
-    }));
-    const canvas = await canvasGeometry(page, field.viewportWidth);
-    await page.mouse.click(
-        canvas.left + (Number(field.left) + 20) * canvas.scale,
-        canvas.top + (Number(field.top) + Number(field.height) / 2) * canvas.scale,
-    );
-    await page.keyboard.type("main");
+    await expect.poll(async () => (await panelRows(page))?.rows.length ?? 0).toBeGreaterThan(2);
+    // Zed's file finder, with the key of the Linux keymap.
+    await page.keyboard.press("Control+p");
     const results = page.locator("#file-search-results");
+    // The finder opens asynchronously: keys typed before it has the focus would go elsewhere.
+    await expect(results).toHaveAttribute("data-open", "true");
+    await page.keyboard.type("main");
     await expect(results).toHaveAttribute("data-query", "main", { timeout: 30_000 });
     await expect(results.locator("li").first()).toHaveAttribute("data-path", "src/main.rs");
     console.log(
         `  results ${JSON.stringify(await results.locator("li").evaluateAll((items) => items.map((item) => /** @type {HTMLElement} */ (item).dataset.path)))}`,
     );
+    await page.keyboard.press("Escape");
+    await expect(results).toHaveAttribute("data-open", "false");
 });
