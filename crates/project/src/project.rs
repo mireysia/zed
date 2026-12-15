@@ -6993,6 +6993,7 @@ pub fn path_suffix(path: &Path, detail: usize) -> String {
     components.join("/")
 }
 
+#[derive(Clone)]
 pub struct PathMatchCandidateSet {
     pub snapshot: Snapshot,
     pub include_ignored: bool,
@@ -7000,6 +7001,7 @@ pub struct PathMatchCandidateSet {
     pub candidates: Candidates,
 }
 
+#[derive(Clone, Copy)]
 pub enum Candidates {
     /// Only consider directories.
     Directories,

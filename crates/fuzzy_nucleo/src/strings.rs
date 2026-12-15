@@ -5,17 +5,21 @@ use std::{
     ops::Range,
     sync::atomic::{self, AtomicBool},
 };
+#[cfg(any(test, target_family = "wasm"))]
+use std::sync::Arc;
 
 use gpui::{BackgroundExecutor, SharedString};
 use nucleo::Utf32Str;
 
 use crate::{
-    Cancelled, Case, LengthPenalty, MaxResults, Query, case_penalty, count_case_mismatches,
-    is_cancelled,
+    Cancelled, Case, LengthPenalty, MaxResults, Query,
+    case_penalty, count_case_mismatches, is_cancelled,
     matcher::{self, LENGTH_PENALTY},
     positions_from_sorted,
 };
 use fuzzy::CharBag;
+#[cfg(any(test, target_family = "wasm"))]
+use fuzzy::batches::{BATCH_SIZE, run_batches};
 
 #[derive(Clone, Debug)]
 pub struct StringMatchCandidate {
@@ -122,7 +126,29 @@ impl Default for StringMatchOptions<'_> {
     }
 }
 
+/// Matches the candidates in parallel on the background executor.
 pub async fn match_strings_async<T>(
+    candidates: &[T],
+    query: &str,
+    options: StringMatchOptions<'_>,
+    executor: BackgroundExecutor,
+) -> Vec<StringMatch>
+where
+    T: Borrow<StringMatchCandidate> + Sync,
+{
+    // A browser has no `scoped`, and runs background tasks either on web workers or, between
+    // frames, on its main thread: batches that own what they match, short enough for a frame (see
+    // `fuzzy::batches`). Natively, segments borrow the candidates, which batches would copy.
+    #[cfg(not(target_family = "wasm"))]
+    return match_strings_async_in_segments(candidates, query, options, executor).await;
+    #[cfg(target_family = "wasm")]
+    return match_strings_async_in_batches(candidates, query, options, executor).await;
+}
+
+/// Natively, one segment of the candidates per thread, under `scoped`: the segments borrow the
+/// candidates, where batches would copy them.
+#[cfg(not(target_family = "wasm"))]
+async fn match_strings_async_in_segments<T>(
     candidates: &[T],
     query: &str,
     options: StringMatchOptions<'_>,
@@ -193,6 +219,93 @@ where
     let mut results = segment_results.into_iter().flatten().collect::<Vec<_>>();
     gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
+}
+
+/// Matches the candidates in batches that run on the background executor (see
+/// [`fuzzy::batches`]). A batch owns clones of the candidates it matches, whose strings are
+/// shared.
+#[cfg(any(test, target_family = "wasm"))]
+async fn match_strings_async_in_batches<T>(
+    candidates: &[T],
+    query: &str,
+    options: StringMatchOptions<'_>,
+    executor: BackgroundExecutor,
+) -> Vec<StringMatch>
+where
+    T: Borrow<StringMatchCandidate> + Sync,
+{
+    let StringMatchOptions {
+        max_results,
+        cancel_flag,
+        case,
+        length_penalty,
+    } = options;
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let max_results = max_results.resolve(candidates.len());
+
+    let Some(query) = Query::build(query, case) else {
+        return empty_query_results(candidates, max_results);
+    };
+    let query = Arc::new(query);
+
+    // A batch only copies the candidates that have every character of the query, as the matcher
+    // only matches those: a precise query skips most of a long list, which would take longer to
+    // copy than to match.
+    let batches = candidates
+        .chunks(BATCH_SIZE)
+        .map(|batch| {
+            batch
+                .iter()
+                .map(Borrow::borrow)
+                .filter(|candidate| candidate.char_bag.is_superset(query.char_bag))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|batch| !batch.is_empty())
+        .map(|batch| string_batch(batch, query.clone(), length_penalty, max_results))
+        .collect::<Vec<_>>();
+    let Some(batch_results) = run_batches(batches, cancel_flag, &executor).await else {
+        return Vec::new();
+    };
+    if is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+
+    let mut results = batch_results.into_iter().flatten().collect::<Vec<_>>();
+    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
+    results
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+/// The task of a batch of `match_strings_async`: a function rather than a closure in its
+/// `map`, so that the task's type doesn't depend on the lifetime of the borrowed candidates.
+fn string_batch(
+    batch: Vec<StringMatchCandidate>,
+    query: Arc<Query>,
+    length_penalty: LengthPenalty,
+    max_results: usize,
+) -> impl FnOnce(&AtomicBool) -> Vec<StringMatch> + Send + 'static {
+    move |stop| {
+        let mut matcher = matcher::get_matcher(nucleo::Config::DEFAULT);
+        let mut results = Vec::new();
+        let outcome = match_string_helper(
+            &batch,
+            &query,
+            &mut matcher,
+            length_penalty,
+            &mut results,
+            Some(stop),
+        );
+        matcher::return_matcher(matcher);
+        if outcome.is_err() {
+            return Vec::new();
+        }
+        // The best matches of the search are among the best of each batch.
+        gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
+        results
+    }
 }
 
 pub fn match_strings<T>(
@@ -707,5 +820,69 @@ mod tests {
         assert!(matched.contains(&"ape"));
         assert!(matched.contains(&"axe"));
         assert!(!matched.contains(&"dog"));
+    }
+
+    #[gpui::test]
+    async fn test_batches_match_like_segments(executor: BackgroundExecutor) {
+        const WORDS: &[&str] = &[
+            "editor", "Backspace", "project", "panel", "café", "Straße", "日本語", "toggle",
+            "go", "to", "file", "workspace", "Zed",
+        ];
+        let candidates = (0..3_700)
+            .map(|id| {
+                let first = WORDS[id % WORDS.len()];
+                let second = WORDS[(id / WORDS.len()) % WORDS.len()];
+                StringMatchCandidate::new(id, format!("{first}: {second} {id}"))
+            })
+            .collect::<Vec<_>>();
+        for query in ["ed", "editor back", "Zed", "café", "traße", "日本", "zzzz", "go to f", " "] {
+            for max_results in [MaxResults::All, MaxResults::limit::<100>()] {
+                for case in [Case::Ignore, Case::Smart] {
+                    for length_penalty in [LengthPenalty::On, LengthPenalty::Off] {
+                        let options = StringMatchOptions {
+                            max_results,
+                            cancel_flag: None,
+                            case,
+                            length_penalty,
+                        };
+                        let summary = |matches: Vec<StringMatch>| {
+                            matches
+                                .into_iter()
+                                .map(|string_match| {
+                                    (
+                                        string_match.candidate_id,
+                                        string_match.score.to_bits(),
+                                        string_match.positions,
+                                        string_match.string,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        let expected = summary(
+                            super::match_strings_async_in_segments(
+                                &candidates,
+                                query,
+                                options,
+                                executor.clone(),
+                            )
+                            .await,
+                        );
+                        let actual = summary(
+                            super::match_strings_async_in_batches(
+                                &candidates,
+                                query,
+                                options,
+                                executor.clone(),
+                            )
+                            .await,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "query {query:?}, {max_results:?}, {case:?}, {length_penalty:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

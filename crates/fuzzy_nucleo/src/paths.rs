@@ -12,6 +12,8 @@ use nucleo::Utf32Str;
 use nucleo::pattern::Pattern;
 
 use fuzzy::CharBag;
+#[cfg(any(test, target_family = "wasm"))]
+use fuzzy::batches::{BATCH_SIZE, run_batches};
 
 use crate::matcher::{self, LENGTH_PENALTY};
 use crate::{
@@ -307,7 +309,33 @@ pub fn match_fixed_path_set(
     results
 }
 
-pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
+/// Matches the candidates of every set, in parallel on the background executor. A set must be
+/// cheap to clone, as a worktree's snapshot is: in a browser, each batch clones its set.
+pub async fn match_path_sets<Set>(
+    candidate_sets: &[Set],
+    query: &str,
+    relative_to: &Option<Arc<RelPath>>,
+    options: PathMatchOptions<'_>,
+    executor: BackgroundExecutor,
+) -> Vec<PathMatch>
+where
+    Set: for<'a> PathMatchCandidateSet<'a> + Clone + 'static,
+{
+    // A browser has no `scoped`, and runs background tasks either on web workers or, between
+    // frames, on its main thread: batches that own what they match, short enough for a frame (see
+    // `fuzzy::batches`). Natively, segments borrow the candidates, which batches would copy.
+    #[cfg(not(target_family = "wasm"))]
+    return match_path_sets_in_segments(candidate_sets, query, relative_to, options, executor)
+        .await;
+    #[cfg(target_family = "wasm")]
+    return match_path_sets_in_batches(candidate_sets, query, relative_to, options, executor)
+        .await;
+}
+
+/// Natively, one segment of the candidates per thread, under `scoped`: the segments borrow the
+/// candidates, where batches would copy them.
+#[cfg(not(target_family = "wasm"))]
+async fn match_path_sets_in_segments<'a, Set: PathMatchCandidateSet<'a>>(
     candidate_sets: &'a [Set],
     query: &str,
     relative_to: &Option<Arc<RelPath>>,
@@ -405,10 +433,102 @@ pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
     results
 }
 
+/// Matches the candidates of every set, in batches that run on the background executor (see
+/// [`fuzzy::batches`]). A batch gets its own clone of its set: a set must be cheap to clone, as a
+/// worktree's snapshot is.
+#[cfg(any(test, target_family = "wasm"))]
+async fn match_path_sets_in_batches<Set>(
+    candidate_sets: &[Set],
+    query: &str,
+    relative_to: &Option<Arc<RelPath>>,
+    options: PathMatchOptions<'_>,
+    executor: BackgroundExecutor,
+) -> Vec<PathMatch>
+where
+    Set: for<'a> PathMatchCandidateSet<'a> + Clone + 'static,
+{
+    let PathMatchOptions {
+        max_results,
+        cancel_flag,
+        case,
+    } = options;
+    let path_count: usize = candidate_sets.iter().map(|s| s.len()).sum();
+    if path_count == 0 {
+        return Vec::new();
+    }
+
+    let path_style = candidate_sets[0].path_style();
+
+    let query = if path_style.is_windows() {
+        query.replace('\\', "/")
+    } else {
+        query.to_owned()
+    };
+
+    let Some(query) = Query::build(&query, case) else {
+        return Vec::new();
+    };
+    let query = Arc::new(query);
+
+    let max_results = max_results.resolve(path_count);
+    let mut config = nucleo::Config::DEFAULT;
+    config.set_match_paths();
+    let batches = candidate_sets
+        .iter()
+        .flat_map(|set| {
+            (0..set.len())
+                .step_by(BATCH_SIZE)
+                .map(move |start| (set.clone(), start))
+        })
+        .map(|(set, start)| {
+            let query = query.clone();
+            let relative_to = relative_to.clone();
+            let config = config.clone();
+            move |stop: &AtomicBool| {
+                let mut matcher = matcher::get_matcher(config);
+                let mut results = Vec::new();
+                let count = (set.len() - start).min(BATCH_SIZE);
+                let outcome = path_match_helper(
+                    &mut matcher,
+                    &query,
+                    set.candidates(start).take(count),
+                    &mut results,
+                    set.id(),
+                    &set.prefix(),
+                    set.root_is_file(),
+                    &relative_to,
+                    path_style,
+                    Some(stop),
+                );
+                matcher::return_matcher(matcher);
+                if outcome.is_err() {
+                    return Vec::new();
+                }
+                // The best matches of the search are among the best of each batch.
+                gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| {
+                    b.cmp(a)
+                });
+                results
+            }
+        })
+        .collect::<Vec<_>>();
+    let Some(batch_results) = run_batches(batches, cancel_flag, &executor).await else {
+        return Vec::new();
+    };
+    if is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+
+    let mut results = batch_results.into_iter().flatten().collect::<Vec<_>>();
+    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Clone)]
     struct TestCandidateSet {
         candidates: Vec<PathMatchCandidate<'static>>,
     }
@@ -510,5 +630,152 @@ mod tests {
         )
         .await;
         assert!(cancelled.is_empty());
+    }
+
+    #[derive(Clone)]
+    struct NamedCandidateSet {
+        id: usize,
+        prefix: Arc<RelPath>,
+        candidates: Vec<PathMatchCandidate<'static>>,
+    }
+
+    impl<'a> PathMatchCandidateSet<'a> for NamedCandidateSet {
+        type Candidates = std::iter::Cloned<std::slice::Iter<'a, PathMatchCandidate<'a>>>;
+
+        fn id(&self) -> usize {
+            self.id
+        }
+
+        fn len(&self) -> usize {
+            self.candidates.len()
+        }
+
+        fn root_is_file(&self) -> bool {
+            false
+        }
+
+        fn prefix(&self) -> Arc<RelPath> {
+            self.prefix.clone()
+        }
+
+        fn candidates(&'a self, start: usize) -> Self::Candidates {
+            self.candidates
+                .get(start..)
+                .unwrap_or_default()
+                .iter()
+                .cloned()
+        }
+
+        fn path_style(&self) -> PathStyle {
+            PathStyle::Unix
+        }
+    }
+
+    /// Paths of a few thousand files, with multibyte characters in their names.
+    fn generated_paths(count: usize, seed: usize) -> Vec<&'static str> {
+        const DIRS: &[&str] = &[
+            "src",
+            "crates/editor/src",
+            "crates/project/src/lsp_store",
+            "docs/café",
+            "日本/テスト",
+            "tests/fixtures/deeply/nested/dir",
+        ];
+        const FILES: &[&str] = &[
+            "main.rs",
+            "lib.rs",
+            "mod.rs",
+            "Cargo.toml",
+            "README.md",
+            "zed_main.rs",
+            "Straße.txt",
+            "editor_tests.rs",
+        ];
+        (0..count)
+            .map(|index| {
+                let dir = DIRS[(index + seed) % DIRS.len()];
+                let file = FILES[(index / DIRS.len() + seed) % FILES.len()];
+                let path: &'static str = Box::leak(format!("{dir}/{index:05}_{file}").into_boxed_str());
+                path
+            })
+            .collect()
+    }
+
+    fn summary(matches: &[PathMatch]) -> Vec<(u64, Vec<usize>, usize, Arc<RelPath>, Arc<RelPath>, bool, usize)> {
+        matches
+            .iter()
+            .map(|path_match| {
+                (
+                    path_match.score.to_bits(),
+                    path_match.positions.clone(),
+                    path_match.worktree_id,
+                    path_match.path.clone(),
+                    path_match.path_prefix.clone(),
+                    path_match.is_dir,
+                    path_match.distance_to_relative_ancestor,
+                )
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn test_batches_match_like_segments(executor: BackgroundExecutor) {
+        let candidate_sets = (0..3)
+            .map(|id| {
+                let paths = generated_paths(2_500 + 700 * id, id);
+                NamedCandidateSet {
+                    id,
+                    prefix: RelPath::from_unix_str(&format!("tree{id}"))
+                        .unwrap()
+                        .into(),
+                    candidates: paths
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &path)| {
+                            PathMatchCandidate::new(
+                                RelPath::from_unix_str(path).unwrap(),
+                                index % 7 == 0,
+                                None,
+                            )
+                        })
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let relative_to = Some(RelPath::from_unix_str("crates/editor/src").unwrap().into());
+        for query in [
+            "main", "src lib", "a", "mod rs", "Zed", "café", "traße", "日本", "zzzz", "t/c/m",
+        ] {
+            for max_results in [MaxResults::All, MaxResults::limit::<100>()] {
+                for case in [Case::Ignore, Case::Smart] {
+                    let options = PathMatchOptions {
+                        max_results,
+                        cancel_flag: None,
+                        case,
+                    };
+                    let expected = super::match_path_sets_in_segments(
+                        &candidate_sets,
+                        query,
+                        &relative_to,
+                        options,
+                        executor.clone(),
+                    )
+                    .await;
+                    let actual = super::match_path_sets_in_batches(
+                        &candidate_sets,
+                        query,
+                        &relative_to,
+                        options,
+                        executor.clone(),
+                    )
+                    .await;
+                    assert_eq!(
+                        summary(&actual),
+                        summary(&expected),
+                        "query {query:?}, {max_results:?}, {case:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -6900,6 +6900,7 @@ dependencies = [
 name = "fuzzy"
 version = "0.1.0"
 dependencies = [
+ "futures 0.3.34",
  "gpui",
  "gpui_util",
  "log",
@@ -6911,6 +6912,7 @@ name = "fuzzy_nucleo"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "futures 0.3.34",
  "fuzzy",
  "gpui",
  "gpui_util",
