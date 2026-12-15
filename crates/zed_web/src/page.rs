@@ -78,3 +78,28 @@ mod web {
         Ok(())
     }
 }
+
+/// The text that the page asks to be told about, in `data-zed-terminal-watch` of its root
+/// element: the terminal marks `zed:terminal-watch` once it shows it, and clears it. Natively,
+/// none.
+pub fn watched_terminal_text() -> Option<String> {
+    #[cfg(target_family = "wasm")]
+    return web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.document_element())
+        .and_then(|root| root.get_attribute("data-zed-terminal-watch"))
+        .filter(|text| !text.is_empty());
+    #[cfg(not(target_family = "wasm"))]
+    None
+}
+
+pub fn clear_watched_terminal_text() {
+    #[cfg(target_family = "wasm")]
+    if let Some(root) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.document_element())
+        && let Err(error) = root.remove_attribute("data-zed-terminal-watch")
+    {
+        log::warn!("cannot clear the watched terminal text: {error:?}");
+    }
+}

@@ -5,19 +5,25 @@
 //!   `#editor-diagnostics`), as in E17;
 //! - the panes and their tabs (`#workspace-panes`);
 //! - the rows that the project panel drew (`#project-panel-rows`);
-//! - the file finder's query and matches (`#file-search-results`), while it is open.
+//! - the file finder's query and matches (`#file-search-results`), while it is open;
+//! - the active terminal of the terminal panel (`#terminal`): the lines it shows, its cursor.
 //!
 //! The page's timeline gets `zed:buffer-opened` when an editor of a file is added to a pane, and
-//! `zed:buffer-highlighted` once its colored text is drawn.
+//! `zed:buffer-highlighted` once its colored text is drawn; `zed:terminal-output` when the
+//! terminal gets output after a key typed in it, and `zed:terminal-drawn` once it is drawn, which
+//! time the echo of a key; `zed:terminal-watch` once the terminal shows the text that the page
+//! watches for (`data-zed-terminal-watch` on its root element).
 
 use std::{collections::HashMap, time::Duration};
 
 use editor::{Editor, EditorEvent};
 use file_finder::FileFinder;
-use gpui::{Entity, EntityId, Subscription, Task, WeakEntity};
+use gpui::{Entity, EntityId, Focusable as _, Subscription, Task, WeakEntity};
 use language::{Buffer, BufferEvent, LanguageAwareStyling, ParseStatus, Point};
 use project_panel::ProjectPanel;
 use settings::Settings as _;
+use terminal::{Terminal, TerminalNotice};
+use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use theme_settings::ThemeSettings;
 use ui::prelude::*;
 use workspace::Workspace;
@@ -44,8 +50,21 @@ struct BufferTimes {
 pub struct WorkspaceReflection {
     workspace: WeakEntity<Workspace>,
     active_editor: Option<(Entity<Editor>, Subscription)>,
-    /// The project panel, which notifies itself, not the workspace.
+    /// The project panel and the terminal panel, which notify themselves, not the workspace.
     panel: Option<(EntityId, Subscription)>,
+    terminal_panel: Option<(EntityId, Subscription)>,
+    /// The terminal panel's active terminal, and whether a key was typed in it since its last
+    /// output.
+    terminal: Option<(Entity<TerminalView>, Subscription)>,
+    awaiting_terminal_output: bool,
+    /// What the browser's policies last decided about a program's request, in any terminal.
+    last_terminal_notice: Option<TerminalNotice>,
+    /// Whether a check for the watched text waits for the terminal's next frames, and how many
+    /// outputs came since it was scheduled.
+    watch_check_pending: bool,
+    outputs_since_watch_check: u64,
+    /// Whether a reflection waits for the terminal to draw its latest output.
+    reflection_after_draw_pending: bool,
     buffers: HashMap<EntityId, BufferTimes>,
     reflection: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -81,19 +100,40 @@ impl WorkspaceReflection {
             }),
             // A question that a key opens or answers, such as whether to save a closing tab,
             // changes no entity that the reflection follows.
-            cx.observe_keystrokes(|this, _, window, cx| this.schedule_reflection(window, cx)),
+            cx.observe_keystrokes(|this, _, window, cx| {
+                this.follow_terminal(window, cx);
+                if let Some(workspace) = this.workspace.upgrade()
+                    && let Some(panel) = workspace.read(cx).panel::<TerminalPanel>(cx)
+                    && panel.focus_handle(cx).contains_focused(window, cx)
+                {
+                    this.awaiting_terminal_output = true;
+                }
+                this.schedule_reflection(window, cx)
+            }),
         ];
         Self {
             workspace: workspace.downgrade(),
             active_editor: None,
             panel: None,
+            terminal_panel: None,
+            terminal: None,
+            awaiting_terminal_output: false,
+            last_terminal_notice: None,
+            watch_check_pending: false,
+            outputs_since_watch_check: 0,
+            reflection_after_draw_pending: false,
             buffers: HashMap::new(),
             reflection: None,
             _subscriptions: subscriptions,
         }
     }
 
-    fn editor_added(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+    fn editor_added(
+        &mut self,
+        editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
             return;
         };
@@ -160,6 +200,100 @@ impl WorkspaceReflection {
             });
             self.panel = Some((panel.entity_id(), subscription));
         }
+        if let Some(panel) = workspace.read(cx).panel::<TerminalPanel>(cx)
+            && self.terminal_panel.as_ref().map(|(id, _)| *id) != Some(panel.entity_id())
+        {
+            // Its terminals come and go; the reflection follows the one it shows.
+            let subscription = cx.observe_in(&panel, window, |this, _, window, cx| {
+                this.follow_terminal(window, cx);
+                this.schedule_reflection(window, cx)
+            });
+            self.terminal_panel = Some((panel.entity_id(), subscription));
+        }
+    }
+
+    /// Follows the active terminal of the terminal panel, which may change with any key.
+    fn follow_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| active_terminal_view(&workspace, cx));
+        if self.terminal.as_ref().map(|(view, _)| view) == view.as_ref() {
+            return;
+        }
+        self.terminal = view.map(|view| {
+            let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+                match event {
+                    terminal::Event::Wakeup => {
+                        if std::mem::take(&mut this.awaiting_terminal_output) {
+                            page::mark("zed:terminal-output");
+                            window.on_next_frame(|_, _| page::mark("zed:terminal-drawn"));
+                        }
+                        this.outputs_since_watch_check += 1;
+                        if page::watched_terminal_text().is_some() && !this.watch_check_pending {
+                            this.schedule_watch_check(window, cx);
+                        }
+                        if !this.reflection_after_draw_pending {
+                            this.schedule_reflection_after_draw(window, cx);
+                        }
+                    }
+                    terminal::Event::Notice(notice) => {
+                        this.last_terminal_notice = Some(notice.clone());
+                    }
+                    _ => return,
+                }
+                this.schedule_reflection(window, cx);
+            });
+            (view, subscription)
+        });
+    }
+
+    /// Reflects the terminal once it drew its output: it takes the content that it shows when it
+    /// draws, after the output's event, and a frame may take longer than the reflection's delay.
+    fn schedule_reflection_after_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reflection_after_draw_pending = true;
+        let this = cx.entity().downgrade();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                this.update(cx, |this, cx| {
+                    this.reflection_after_draw_pending = false;
+                    this.schedule_reflection(window, cx);
+                })
+                .ok();
+            })
+        });
+    }
+
+    /// Looks for the watched text once the terminal drew its output: the terminal takes its
+    /// content when it draws, after the output's event.
+    fn schedule_watch_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_check_pending = true;
+        self.outputs_since_watch_check = 0;
+        let this = cx.entity().downgrade();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                this.update(cx, |this, cx| this.check_watched_text(window, cx))
+                    .ok();
+            })
+        });
+    }
+
+    fn check_watched_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_check_pending = false;
+        let Some(watched) = page::watched_terminal_text() else {
+            return;
+        };
+        let shown = self.terminal.as_ref().is_some_and(|(view, _)| {
+            terminal_lines(view.read(cx).terminal().read(cx))
+                .iter()
+                .any(|line| line.contains(&watched))
+        });
+        if shown {
+            page::clear_watched_terminal_text();
+            page::mark("zed:terminal-watch");
+        } else if self.outputs_since_watch_check > 0 {
+            self.schedule_watch_check(window, cx);
+        }
     }
 
     fn follow_active_editor(
@@ -173,16 +307,15 @@ impl WorkspaceReflection {
             return;
         }
         self.active_editor = editor.map(|editor| {
-            let subscription = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
-                match event {
+            let subscription =
+                cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                     EditorEvent::Edited { .. }
                     | EditorEvent::SelectionsChanged { .. }
                     | EditorEvent::ScrollPositionChanged { .. }
                     | EditorEvent::DirtyChanged
                     | EditorEvent::Saved => this.schedule_reflection(window, cx),
                     _ => {}
-                }
-            });
+                });
             (editor, subscription)
         });
     }
@@ -218,6 +351,7 @@ impl WorkspaceReflection {
         reflect_panes(&workspace, window.has_active_prompt(), cx);
         reflect_project_panel(&workspace, &viewport_width, cx);
         reflect_file_finder(&workspace, cx);
+        reflect_terminal(&workspace, self.last_terminal_notice.as_ref(), cx);
     }
 
     /// Mirrors the active editor: the file, the cursor and the selections, the lines on screen
@@ -450,6 +584,84 @@ fn reflect_file_finder(workspace: &Entity<Workspace>, cx: &App) {
         &paths
             .iter()
             .map(|path| vec![("path", path.as_unix_str().to_string())])
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// The terminal view that the terminal panel shows, if any.
+fn active_terminal_view(workspace: &Entity<Workspace>, cx: &App) -> Option<Entity<TerminalView>> {
+    let panel = workspace.read(cx).panel::<TerminalPanel>(cx)?;
+    let pane = panel.read(cx).panes().into_iter().next()?.clone();
+    pane.read(cx).active_item()?.downcast::<TerminalView>()
+}
+
+/// The lines that the terminal shows, without their trailing blanks.
+fn terminal_lines(terminal: &Terminal) -> Vec<String> {
+    let content = terminal.last_content();
+    let mut lines = vec![String::new(); content.screen_lines];
+    let first_line = content.cells.first().map_or(0, |cell| cell.point.line);
+    for cell in &content.cells {
+        let row = (cell.point.line - first_line) as usize;
+        if let Some(line) = lines.get_mut(row) {
+            line.push(cell.character());
+        }
+    }
+    for line in &mut lines {
+        line.truncate(line.trim_end().len());
+    }
+    lines
+}
+
+/// Mirrors the active terminal: the lines it shows (no more than its screen), where its cursor
+/// is, its title, and what the browser's policies last decided about a program's request.
+fn reflect_terminal(workspace: &Entity<Workspace>, notice: Option<&TerminalNotice>, cx: &App) {
+    let Some(view) = active_terminal_view(workspace, cx) else {
+        page::reflect_list("terminal", &[("open", "false".to_string())], &[]);
+        return;
+    };
+    let terminal = view.read(cx).terminal().read(cx);
+    let content = terminal.last_content();
+    let lines = terminal_lines(terminal);
+    page::reflect_list(
+        "terminal",
+        &[
+            ("open", "true".to_string()),
+            ("title", terminal.title(false)),
+            (
+                "notice",
+                notice.map_or_else(String::new, |notice| format!("{notice:?}")),
+            ),
+            ("columns", content.columns.to_string()),
+            (
+                "left",
+                format!("{:.1}", f32::from(content.terminal_bounds.bounds.left())),
+            ),
+            (
+                "top",
+                format!("{:.1}", f32::from(content.terminal_bounds.bounds.top())),
+            ),
+            (
+                "cell-width",
+                format!("{:.2}", f32::from(content.terminal_bounds.cell_width())),
+            ),
+            (
+                "line-height",
+                format!("{:.2}", f32::from(content.terminal_bounds.line_height())),
+            ),
+            ("lines", content.screen_lines.to_string()),
+            (
+                "cursor",
+                format!(
+                    "{}:{}",
+                    content.cursor.point.line + 1,
+                    content.cursor.point.column + 1
+                ),
+            ),
+        ],
+        &lines
+            .into_iter()
+            .enumerate()
+            .map(|(row, text)| vec![("row", (row + 1).to_string()), ("text", text)])
             .collect::<Vec<_>>(),
     );
 }

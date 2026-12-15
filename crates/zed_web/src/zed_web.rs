@@ -25,7 +25,7 @@ use gpui::{
     Action, App, Entity, Focusable, KeyBinding, KeyBindingContextPredicate, OperatingSystem,
     UpdateGlobal as _, WindowOptions,
 };
-use settings::{KeymapFile, SettingsContent, SettingsStore};
+use settings::{KeymapFile, Settings as _, SettingsContent, SettingsStore};
 use theme::ActiveTheme;
 use ui::{Vector, VectorName, prelude::*};
 use ui_input::InputField;
@@ -162,6 +162,17 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
     component::init();
     load_default_keymap(cx);
+    // Vim's bindings come and go with its setting, as on desktop.
+    let mut vim_mode = vim_mode_setting::VimModeSetting::get_global(cx).0;
+    cx.observe_global::<SettingsStore>(move |cx| {
+        let enabled = vim_mode_setting::VimModeSetting::get_global(cx).0;
+        if enabled != vim_mode {
+            vim_mode = enabled;
+            cx.clear_key_bindings();
+            load_default_keymap(cx);
+        }
+    })
+    .detach();
     // The web client's own field backs `ui_input` fields: the editor's single-line mode would
     // also do, but the gallery and the file search were built and tested with this one.
     text_field::init(cx);
@@ -169,26 +180,34 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     project_panel::init(cx);
     file_finder::init(cx);
     terminal_view::init(cx);
+    vim::init(cx);
     // A browser has no dialog of its own (GPUI web's prompts return none): Zed's, in the window.
     ui_prompt::init(cx);
     gallery::init(cx);
     Ok(())
 }
 
-/// Binds the default keymap of the OS the browser runs on, not of the wasm target. Most of its
-/// actions belong to crates that the web client doesn't have yet: only the others are bound.
+/// Binds the default keymap of the OS the browser runs on, not of the wasm target, and vim's
+/// when its setting is on. Some of their actions belong to crates that the web client doesn't
+/// have: only the others are bound.
 fn load_default_keymap(cx: &mut App) {
     let path = match cx.platform_info().os {
         OperatingSystem::Mac | OperatingSystem::Ios => "keymaps/default-macos.json",
         OperatingSystem::Windows => "keymaps/default-windows.json",
         _ => "keymaps/default-linux.json",
     };
-    match KeymapFile::load_asset_allow_partial_failure(path, cx) {
-        Ok(key_bindings) => {
-            log::info!("{} key bindings from {path}", key_bindings.len());
-            cx.bind_keys(key_bindings);
+    let mut paths = vec![path];
+    if vim_mode_setting::VimModeSetting::get_global(cx).0 {
+        paths.push(settings::VIM_KEYMAP_PATH);
+    }
+    for path in paths {
+        match KeymapFile::load_asset_allow_partial_failure(path, cx) {
+            Ok(key_bindings) => {
+                log::info!("{} key bindings from {path}", key_bindings.len());
+                cx.bind_keys(key_bindings);
+            }
+            Err(error) => log::error!("failed to load the keymap {path}: {error:#}"),
         }
-        Err(error) => log::error!("failed to load the default keymap: {error:#}"),
     }
 }
 
@@ -354,6 +373,7 @@ mod tests {
             workspace::WorkspaceSettings::get_global(cx);
             project_panel::project_panel_settings::ProjectPanelSettings::get_global(cx);
             terminal::terminal_settings::TerminalSettings::get_global(cx);
+            vim_mode_setting::VimModeSetting::get_global(cx);
             open_path_prompt::file_finder_settings::FileFinderSettings::get_global(cx);
         });
     }

@@ -38,6 +38,7 @@ project.workspace = true
 project_panel.workspace = true
 serde_json.workspace = true
 settings.workspace = true
+terminal.workspace = true
 terminal_view.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
@@ -46,14 +47,15 @@ ui_input.workspace = true
 ui_prompt.workspace = true
 unicode-segmentation.workspace = true
 util.workspace = true
+vim.workspace = true
+vim_mode_setting.workspace = true
 workspace.workspace = true
 worktree.workspace = true
 
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }
-# The file finder's and the terminal's settings, which the registry test reads.
+# The file finder's settings, which the registry test reads.
 open_path_prompt.workspace = true
-terminal.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # The tests check the languages against the grammars linked natively, whose sources are those of
 # the web client's grammars.

@@ -23808,6 +23808,8 @@ dependencies = [
  "ui_prompt",
  "unicode-segmentation",
  "util",
+ "vim",
+ "vim_mode_setting",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm_thread",
