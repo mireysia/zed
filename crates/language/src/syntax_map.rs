@@ -1633,7 +1633,7 @@ fn parse_text(
 
         let mut chunks = text.chunks_in_range(start_byte..text.len());
         parser.set_included_ranges(ranges)?;
-        parser.set_language(&grammar.ts_language)?;
+        parser.set_language(&grammar.parseable_language()?)?;
         parser
             .parse_with_options(
                 &mut move |offset, _| {

@@ -9788,6 +9788,7 @@ dependencies = [
  "unindent",
  "util",
  "watch",
+ "web-time",
  "zlog",
  "ztracing",
 ]
@@ -18890,6 +18891,7 @@ dependencies = [
  "rope",
  "smallvec",
  "util",
+ "web-time",
  "zlog",
 ]
 

@@ -35,8 +35,11 @@ use std::{
     ops::{self, Deref, Range, Sub},
     str,
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
+// `std::time::Instant::now` panics in a browser: `web_time`'s is std's natively, and reads the
+// page's clock in a browser.
+use web_time::Instant;
 pub use subscription::*;
 pub use sum_tree::Bias;
 use sum_tree::{Dimensions, FilterCursor, SumTree, Summary, TreeMap, TreeSet};

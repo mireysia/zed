@@ -3,7 +3,7 @@ use crate::{
     CachedLspAdapter, File, Language, LanguageConfig, LanguageId, LanguageMatcher,
     LanguageServerName, LspAdapter, ManifestName, PLAIN_TEXT, ToolchainLister,
     available_languages::AvailableLanguages, language_settings::all_language_settings,
-    load_wasm_grammar, task_context::ContextProvider,
+    TreeSitterGrammar, load_wasm_grammar, task_context::ContextProvider,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, HashMap, HashSet, hash_map};
@@ -125,11 +125,13 @@ pub struct FakeLanguageServerEntry {
 }
 
 enum AvailableGrammar {
-    Native(tree_sitter::Language),
-    Loaded(#[allow(unused)] PathBuf, tree_sitter::Language),
+    // Native grammars are linked into the binary, which the web client doesn't do yet.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Native(TreeSitterGrammar),
+    Loaded(#[allow(unused)] PathBuf, TreeSitterGrammar),
     Loading(
         #[allow(unused)] PathBuf,
-        Vec<oneshot::Sender<Result<tree_sitter::Language, Arc<anyhow::Error>>>>,
+        Vec<oneshot::Sender<Result<TreeSitterGrammar, Arc<anyhow::Error>>>>,
     ),
     Unloaded(PathBuf),
     LoadFailed(Arc<anyhow::Error>),
@@ -531,6 +533,7 @@ impl LanguageRegistry {
 
     /// Adds grammars to the registry. Language configurations reference a grammar by name. The
     /// grammar controls how the source code is parsed.
+    #[cfg(not(target_family = "wasm"))]
     pub fn register_native_grammars(
         &self,
         grammars: impl IntoIterator<Item = (impl Into<Arc<str>>, impl Into<tree_sitter::Language>)>,
@@ -929,7 +932,7 @@ impl LanguageRegistry {
     fn get_or_load_grammar(
         self: &Arc<Self>,
         name: Arc<str>,
-    ) -> impl Future<Output = Result<tree_sitter::Language>> {
+    ) -> impl Future<Output = Result<TreeSitterGrammar>> {
         let span = ztracing::debug_span!("get_or_load_grammar", name = &*name.clone());
         let _enter = span.enter();
         let (tx, rx) = oneshot::channel();

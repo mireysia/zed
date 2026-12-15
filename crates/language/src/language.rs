@@ -137,14 +137,44 @@ pub(crate) fn to_settings_soft_wrap(value: language_core::SoftWrap) -> settings:
 }
 
 static QUERY_CURSORS: Mutex<Vec<QueryCursor>> = Mutex::new(vec![]);
+#[cfg(not(target_family = "wasm"))]
 static PARSERS: Mutex<Vec<Parser>> = Mutex::new(vec![]);
+
+// In a browser, each thread is an instance of its own of the module, and a parser is only valid
+// on the thread that made it (tree-sitter's `Parser` is not `Send` there).
+#[cfg(target_family = "wasm")]
+thread_local! {
+    static PARSERS: std::cell::RefCell<Vec<Parser>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_parser() -> Option<Parser> {
+    #[cfg(not(target_family = "wasm"))]
+    return PARSERS.lock().pop();
+    #[cfg(target_family = "wasm")]
+    return PARSERS.with_borrow_mut(Vec::pop);
+}
+
+fn return_parser(parser: Parser) {
+    #[cfg(not(target_family = "wasm"))]
+    PARSERS.lock().push(parser);
+    #[cfg(target_family = "wasm")]
+    PARSERS.with_borrow_mut(|parsers| parsers.push(parser));
+}
+
+/// What a [`Language`] parses with: natively a [`tree_sitter::Language`]. In a browser, a
+/// [`ParseableLanguage`], which links a copy of the grammar for each thread that parses, since a
+/// grammar there is only valid on the thread that linked it.
+#[cfg(not(target_family = "wasm"))]
+pub type TreeSitterGrammar = tree_sitter::Language;
+#[cfg(target_family = "wasm")]
+pub type TreeSitterGrammar = language_core::ParseableLanguage;
 
 #[ztracing::instrument(skip_all)]
 pub fn with_parser<F, R>(func: F) -> R
 where
     F: FnOnce(&mut Parser) -> R,
 {
-    let mut parser = PARSERS.lock().pop().unwrap_or_else(|| {
+    let mut parser = take_parser().unwrap_or_else(|| {
         // Natively, the grammars of extensions run in wasmtime. The browser has no wasmtime.
         #[cfg(not(target_family = "wasm"))]
         {
@@ -165,7 +195,7 @@ where
     parser.reset();
     parser.set_included_ranges(&[]).unwrap();
     let result = func(&mut parser);
-    PARSERS.lock().push(parser);
+    return_parser(parser);
     result
 }
 
@@ -184,7 +214,7 @@ static WASM_ENGINE: LazyLock<wasmtime::Engine> = LazyLock::new(|| {
 
 /// Loads a grammar compiled to WebAssembly, as extensions ship them.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn load_wasm_grammar(name: &str, wasm_bytes: &[u8]) -> Result<tree_sitter::Language> {
+pub(crate) fn load_wasm_grammar(name: &str, wasm_bytes: &[u8]) -> Result<TreeSitterGrammar> {
     Ok(with_parser(|parser| {
         let mut store = parser.take_wasm_store().unwrap();
         let grammar = store.load_language(name, wasm_bytes);
@@ -195,7 +225,7 @@ pub(crate) fn load_wasm_grammar(name: &str, wasm_bytes: &[u8]) -> Result<tree_si
 
 /// The web client will load grammars with tree-sitter's loader for the browser.
 #[cfg(target_family = "wasm")]
-pub(crate) fn load_wasm_grammar(name: &str, _wasm_bytes: &[u8]) -> Result<tree_sitter::Language> {
+pub(crate) fn load_wasm_grammar(name: &str, _wasm_bytes: &[u8]) -> Result<TreeSitterGrammar> {
     anyhow::bail!("cannot load the grammar {name}: the web client does not load grammars yet")
 }
 
@@ -1003,7 +1033,7 @@ pub struct Language {
 }
 
 impl Language {
-    pub fn new(config: LanguageConfig, ts_language: Option<tree_sitter::Language>) -> Self {
+    pub fn new(config: LanguageConfig, ts_language: Option<TreeSitterGrammar>) -> Self {
         Self::new_with_id(LanguageId::new(), config, ts_language)
     }
 
@@ -1014,7 +1044,7 @@ impl Language {
     fn new_with_id(
         id: LanguageId,
         config: LanguageConfig,
-        ts_language: Option<tree_sitter::Language>,
+        ts_language: Option<TreeSitterGrammar>,
     ) -> Self {
         Self {
             id,
@@ -1254,6 +1284,7 @@ impl Language {
                 Arc::try_unwrap(grammar).map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
             let language = grammar.parseable_language()?;
             let mut pending = queries.pending();
+            #[cfg(not(target_family = "wasm"))]
             executor
                 .scoped(|scope| {
                     for query in &mut pending {
@@ -1262,6 +1293,14 @@ impl Language {
                     }
                 })
                 .await;
+            // A browser has no `scoped`, and the grammar is only valid on this thread there.
+            #[cfg(target_family = "wasm")]
+            {
+                _ = executor;
+                for query in &mut pending {
+                    query.compile(&language);
+                }
+            }
             let grammar = grammar.with_pending_queries(pending, &mut self.config)?;
             self.grammar = Some(Arc::new(grammar));
         }
@@ -1522,7 +1561,7 @@ impl HighlightSource for str {
 
     fn parse(&self, grammar: &Grammar) -> Result<Tree> {
         with_parser(|parser| {
-            parser.set_language(&grammar.ts_language)?;
+            parser.set_language(&grammar.parseable_language()?)?;
             parser
                 .parse(self, None)
                 .context("tree-sitter returned no tree")
@@ -1554,7 +1593,7 @@ impl HighlightSource for Rope {
 
 pub(crate) fn parse_text(grammar: &Grammar, text: &Rope, old_tree: Option<Tree>) -> Result<Tree> {
     with_parser(|parser| {
-        parser.set_language(&grammar.ts_language)?;
+        parser.set_language(&grammar.parseable_language()?)?;
         let mut chunks = text.chunks_in_range(0..text.len());
         parser
             .parse_with_options(

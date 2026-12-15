@@ -91,13 +91,24 @@ pub enum IoKind {
 
 /// Represents a launchable language server. This can either be a standalone binary or the path
 /// to a runtime with arguments to instruct it to launch the actual language server file.
-// serde serializes an `OsString` only on unix and windows.
-#[derive(Clone)]
-#[cfg_attr(not(target_family = "wasm"), derive(Serialize))]
+#[derive(Clone, Serialize)]
 pub struct LanguageServerBinary {
     pub path: PathBuf,
+    // serde serializes an `OsString` only on unix and windows.
+    #[cfg_attr(
+        target_family = "wasm",
+        serde(serialize_with = "serialize_arguments_lossily")
+    )]
     pub arguments: Vec<OsString>,
     pub env: Option<HashMap<String, String>>,
+}
+
+#[cfg(target_family = "wasm")]
+fn serialize_arguments_lossily<S: serde::Serializer>(
+    arguments: &[OsString],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(arguments.iter().map(|argument| argument.to_string_lossy()))
 }
 
 /// Configures the search (and installation) of language servers.

@@ -57,9 +57,11 @@ use std::{
     path::PathBuf,
     rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
     vec,
 };
+// `std::time::Instant::now` panics in a browser: `web_time`'s is std's natively.
+use web_time::Instant;
 use sum_tree::TreeMap;
 use text::operation_queue::OperationQueue;
 use text::*;
@@ -2032,10 +2034,7 @@ impl Buffer {
                 }));
                 return;
             };
-            match cx
-                .foreground_executor()
-                .block_with_timeout(block_budget, indent_sizes)
-            {
+            match block_with_timeout(cx, block_budget, indent_sizes) {
                 Ok(indent_sizes) => self.apply_autoindents(indent_sizes, cx),
                 Err(indent_sizes) => {
                     self.pending_autoindent = Some(cx.spawn(async move |this, cx| {
@@ -6252,6 +6251,22 @@ pub(crate) fn trailing_whitespace_ranges(
     ranges
 }
 
+/// Waits for `task` on the main thread, up to `budget`. A browser's main thread can't block:
+/// there, the task always comes back unfinished, to be awaited.
+fn block_with_timeout<T: 'static>(
+    cx: &App,
+    budget: Duration,
+    task: Task<T>,
+) -> Result<T, impl Future<Output = T> + use<T>> {
+    #[cfg(not(target_family = "wasm"))]
+    return cx.foreground_executor().block_with_timeout(budget, task);
+    #[cfg(target_family = "wasm")]
+    {
+        _ = (cx, budget);
+        Err(task)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AutoindentMode, Buffer};
@@ -6297,3 +6312,4 @@ mod tests {
         }
     }
 }
+
