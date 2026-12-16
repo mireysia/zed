@@ -9609,8 +9609,19 @@ impl Editor {
         color_fetcher: impl Fn(&usize, &Theme) -> Hsla + Send + Sync + 'static,
         cx: &mut Context<Self>,
     ) {
+        // No ranges where there were none, as a refresh that found nothing, such as document
+        // highlights without a language server after each cursor move: nothing new to paint, so no
+        // frame, as `clear_background_highlights` reasons.
+        let paints_nothing_new = ranges.is_empty()
+            && self
+                .background_highlights
+                .get(&key)
+                .is_none_or(|(_, previous)| previous.is_empty());
         self.background_highlights
             .insert(key, (Arc::new(color_fetcher), Arc::from(ranges)));
+        if paints_nothing_new {
+            return;
+        }
         self.scrollbar_marker_state.dirty = true;
         cx.notify();
     }
