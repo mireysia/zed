@@ -1,0 +1,31 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# On the web, input at a high rate no longer presents the unchanged scene again at each
+# animation frame: GPUI keeps presenting after such input so that a desktop display doesn't
+# underclock, but a browser keeps its display's rate itself, and each presentation costs a full
+# GPU pass (16 presentations of an unchanged scene per 3 s of scrolling, measured). To propose
+# upstream.
+#
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index da9d37e2..c399b753 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2379,10 +2379,14 @@ impl Window {
+                 }
+ 
+                 let should_draw = invalidator.is_dirty() || force_render;
++                // A browser keeps its display's rate itself: presenting the unchanged scene again
++                // after high-rate input would only cost a full GPU pass per animation frame.
++                let present_for_high_rate_input =
++                    high_rate_input && !cfg!(target_family = "wasm");
+                 let needs_present = request_frame_options.require_presentation
+                     || needs_present.get()
+                     || scene_animation_interval.get().is_some()
+-                    || high_rate_input;
++                    || present_for_high_rate_input;
+                 if should_draw {
+                     measure("frame duration", || {
+                         handle
