@@ -19,7 +19,13 @@ pub fn init(cx: &mut App) {
 
 fn process_settings(cx: &mut App) {
     let settings = WorkspaceSettings::get_global(cx);
-    if settings.use_system_prompts && cfg!(not(any(target_os = "linux", target_os = "freebsd"))) {
+    // Neither Linux nor a browser has prompts of its own.
+    let has_system_prompts = cfg!(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_family = "wasm"
+    )));
+    if settings.use_system_prompts && has_system_prompts {
         cx.reset_prompt_builder();
     } else {
         cx.set_prompt_builder(zed_prompt_renderer);
