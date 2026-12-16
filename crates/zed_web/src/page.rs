@@ -1,9 +1,53 @@
 //! What the views show the page: marks on its performance timeline, and hidden lists that
 //! reflect what the canvas draws, for tests, which can't read the canvas. Natively, where the
 //! views are tested, there is no page: these do nothing.
+//!
+//! The reflections only run when the page asks for them, with `reflect` in its query
+//! (`?reflect=1`), as the tests and the benches do: they write to the page after every change of
+//! what they follow, work that a person using the client doesn't need.
+
+#[cfg(target_family = "wasm")]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// One item of a reflected list: the data attributes of an `<li>`, without their `data-` prefix.
 pub type ReflectedItem = Vec<(&'static str, String)>;
+
+/// Whether the page asked for the reflections (`?reflect=1`). Natively, where there is no page,
+/// never.
+pub fn reflections_requested() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        // Unknown, no, yes: an atomic rather than a `OnceLock`, which a worker initializing it
+        // would make the main thread wait for, and a browser's main thread can't wait.
+        static REQUESTED: AtomicU8 = AtomicU8::new(0);
+        match REQUESTED.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let requested = query_has_parameter("reflect");
+                REQUESTED.store(if requested { 2 } else { 1 }, Ordering::Relaxed);
+                requested
+            }
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    false
+}
+
+/// Whether the page's query has `name`, alone or with any value but `0`.
+#[cfg(target_family = "wasm")]
+fn query_has_parameter(name: &str) -> bool {
+    let search = web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default();
+    search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|parameter| match parameter.split_once('=') {
+            Some((key, value)) => key == name && value != "0",
+            None => parameter == name,
+        })
+}
 
 /// Marks a moment on the browser's performance timeline, where the bench reads it.
 pub fn mark(name: &str) {

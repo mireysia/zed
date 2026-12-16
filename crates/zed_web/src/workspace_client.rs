@@ -24,7 +24,7 @@ use crate::{
 
 /// Keeps what the workspace's window needs for the life of the page.
 struct WebClientWorkspace {
-    _reflection: Entity<WorkspaceReflection>,
+    _reflection: Option<Entity<WorkspaceReflection>>,
 }
 
 impl Global for WebClientWorkspace {}
@@ -58,7 +58,9 @@ fn set_up(
     cx: &mut App,
 ) {
     let trust = cx.new(|cx| WorktreeTrust::new(workspace, project, worktree, cx));
-    let reflection = cx.new(|cx| WorkspaceReflection::new(workspace, window, cx));
+    // Only for the tests and the benches, which ask for it (`page::reflections_requested`).
+    let reflection = page::reflections_requested()
+        .then(|| cx.new(|cx| WorkspaceReflection::new(workspace, window, cx)));
     cx.set_global(WebClientWorkspace {
         _reflection: reflection,
     });
