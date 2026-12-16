@@ -2,7 +2,7 @@
 # script/lib/wasm-toolchain.sh. Applies the patches of crates/zed_web/patches to copies of the
 # sources they change, and writes the cargo config that points the build at those copies:
 #
-#   web_patches_config <state directory> <with registry patches: 0 or 1>
+#   web_patches_config <state directory> <multithreaded build: 0 or 1>
 #
 # writes <state directory>/config.toml, to pass with --config, and a copy of Cargo.lock next to
 # it: the patched build resolves its own lock file, so that Cargo.lock stays untouched. Native
@@ -14,7 +14,9 @@
 #   multithreaded build takes those (wasm_thread, parking_lot_core);
 # - "# <package> <revision>": a git dependency at the revision Cargo.lock pins, whose repository
 #   is replaced package by package with [patch."<repository>"]. Every web build takes those
-#   (GPUI, lsp-types), plain checks for wasm included: script/cargo-web.
+#   (GPUI, lsp-types), plain checks for wasm included: script/cargo-web. With "multithreaded" after
+#   the revision, only the multithreaded build does (tree-sitter), so that the single-threaded
+#   module stays the same.
 #
 # Each copy is made again only when its source or its patch changed. A copy's files get new
 # modification times, and cargo rebuilds a path dependency, and everything that depends on it,
@@ -129,12 +131,25 @@ web_patch_git() {
             echo "\"$name\" = { path = \"$(dirname "$manifest")\" }" >> "$config"
         fi
     done
+    # A crate of the registry that Zed's manifest already takes from this repository, such as
+    # tree-sitter-language, must take the copy too: cargo doesn't patch what another patch put in
+    # place, and would link both. A patch of the configuration overrides the manifest's.
+    awk -v repository="$repository" '/^\[patch\.crates-io\]/ { in_patch = 1; next } /^\[/ { in_patch = 0 }
+        in_patch && index($0, "git = \"" repository "\"") { print $1 }' Cargo.toml |
+        while read -r name; do
+            find "$copy" -name Cargo.toml -not -path "*/target/*" | sort | while read -r manifest; do
+                if [[ "$(web_manifest_package "$manifest")" == "$name" ]]; then
+                    echo "[patch.crates-io.$name]" >> "$config"
+                    echo "path = \"$(dirname "$manifest")\"" >> "$config"
+                fi
+            done
+        done
 }
 
 web_patches_config() {
-    local state=$1 registry_patches=$2
+    local state=$1 multithreaded=$2
     local config="$state/config.toml"
-    local patch crate version
+    local patch crate version scope
     mkdir -p "$state"
     cp Cargo.lock "$state/Cargo.lock"
     {
@@ -145,13 +160,17 @@ web_patches_config() {
         [[ -f "$patch" ]] || continue
         crate=$(basename "$patch" .patch)
         version=$(awk 'NR == 1 { print $3 }' "$patch")
+        scope=$(awk 'NR == 1 { print $4 }' "$patch")
         if web_patch_skipped "$crate"; then
             echo "warning: building without the patch of $crate" >&2
             continue
         fi
         if [[ "$version" =~ ^[0-9a-f]{40}$ ]]; then
+            if [[ "$scope" == multithreaded ]] && ((!multithreaded)); then
+                continue
+            fi
             web_patch_git "$config" "$patch" "$crate" "$version"
-        elif ((registry_patches)); then
+        elif ((multithreaded)); then
             web_patched_copy "$(web_registry_source "$crate" "$version")" \
                 "$state/patched/$crate" "$patch"
             echo "[patch.crates-io.$crate]" >> "$config"

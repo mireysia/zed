@@ -1,0 +1,154 @@
+# tree-sitter cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0 multithreaded
+#
+# Lets a parser reuse an old tree that another WebAssembly instance parsed:
+# ts_tree_copy_with_language, and Tree::copy_with_language, copy a tree with another instance of
+# its language. Each worker of the multithreaded web client links its own copy of a grammar, and
+# ts_parser_parse refuses an old tree of another copy: a reparse on another worker than the
+# previous one parsed the whole file again, 98 % of the reparses while typing, at 45 times the
+# cost of an incremental one. The copies come from the same module: their tables only differ by
+# their addresses, and the nodes of a tree only hold symbols and states. Applied by
+# script/lib/wasm-patches.sh to the multithreaded build only, which calls it (the
+# rebind-syntax-trees feature of language). To propose upstream.
+--- a/lib/binding_rust/bindings.rs
++++ b/lib/binding_rust/bindings.rs
+@@ -275,6 +275,13 @@
+     pub fn ts_tree_copy(self_: *const TSTree) -> *mut TSTree;
+ }
+ unsafe extern "C" {
++    #[doc = " Create a shallow copy of the syntax tree that uses another instance of its\n language: a language generated from the same grammar, such as the same\n WebAssembly grammar module linked into another WebAssembly instance that\n shares the memory. A parser that uses that language can then reuse the copy\n as an old tree, which it can't with the original tree. This is very fast.\n\n The language must come from the same grammar as the tree's language.\n Tree-sitter only checks the dimensions of their tables and their names, and\n returns `NULL` if those differ or if the language can't parse."]
++    pub fn ts_tree_copy_with_language(
++        self_: *const TSTree,
++        language: *const TSLanguage,
++    ) -> *mut TSTree;
++}
++unsafe extern "C" {
+     #[doc = " Delete the syntax tree, freeing all of the memory that it used."]
+     pub fn ts_tree_delete(self_: *mut TSTree);
+ }
+--- a/lib/binding_rust/lib.rs
++++ b/lib/binding_rust/lib.rs
+@@ -1534,6 +1534,30 @@
+         )
+     }
+ 
++    /// Create a shallow copy of the syntax tree that uses another instance of
++    /// its language, such as the same WebAssembly grammar module linked into
++    /// another WebAssembly instance that shares the memory.
++    ///
++    /// [`Tree::language`] can't give a parser the language of a tree that
++    /// another WebAssembly instance created, so a parser of this instance can't
++    /// reuse that tree as an old tree. Its copy with this instance's language
++    /// can be reused.
++    ///
++    /// Returns `None` if `language` can't parse, or if its tables don't have the
++    /// same dimensions as those of the tree's language.
++    ///
++    /// # Safety
++    ///
++    /// `language` must be generated from the same grammar as the tree's
++    /// language: Tree-sitter only compares the dimensions of their tables, and
++    /// a parser would misread the nodes of another grammar's tree.
++    #[doc(alias = "ts_tree_copy_with_language")]
++    #[must_use]
++    pub unsafe fn copy_with_language(&self, language: &Language) -> Option<Self> {
++        NonNull::new(unsafe { ffi::ts_tree_copy_with_language(self.0.as_ptr(), language.0) })
++            .map(Self)
++    }
++
+     /// Edit the syntax tree to keep it in sync with source code that has been
+     /// edited.
+     ///
+--- a/lib/include/tree_sitter/api.h
++++ b/lib/include/tree_sitter/api.h
+@@ -415,6 +415,19 @@
+ TSTree *ts_tree_copy(const TSTree *self);
+ 
+ /**
++ * Create a shallow copy of the syntax tree that uses another instance of its
++ * language: a language generated from the same grammar, such as the same
++ * WebAssembly grammar module linked into another WebAssembly instance that
++ * shares the memory. A parser that uses that language can then reuse the copy
++ * as an old tree, which it can't with the original tree. This is very fast.
++ *
++ * The language must come from the same grammar as the tree's language.
++ * Tree-sitter only checks the dimensions of their tables and their names, and
++ * returns `NULL` if those differ or if the language can't parse.
++ */
++TSTree *ts_tree_copy_with_language(const TSTree *self, const TSLanguage *language);
++
++/**
+  * Delete the syntax tree, freeing all of the memory that it used.
+  */
+ void ts_tree_delete(TSTree *self);
+--- a/lib/src/tree.c
++++ b/lib/src/tree.c
+@@ -38,6 +38,49 @@
+   return result;
+ }
+ 
++// Whether two languages have tables of the same dimensions and the same name, as two instances
++// of one grammar do. Their contents aren't compared: they're large, and only some of their sizes
++// are known.
++static bool ts_language__same_dimensions(const TSLanguage *self, const TSLanguage *other) {
++  if (self == other) return true;
++  if (
++    self->abi_version != other->abi_version ||
++    self->symbol_count != other->symbol_count ||
++    self->alias_count != other->alias_count ||
++    self->token_count != other->token_count ||
++    self->external_token_count != other->external_token_count ||
++    self->state_count != other->state_count ||
++    self->large_state_count != other->large_state_count ||
++    self->production_id_count != other->production_id_count ||
++    self->field_count != other->field_count ||
++    self->max_alias_sequence_length != other->max_alias_sequence_length ||
++    self->keyword_capture_token != other->keyword_capture_token
++  ) return false;
++  if (self->abi_version >= LANGUAGE_VERSION_WITH_RESERVED_WORDS) {
++    if (
++      self->max_reserved_word_set_size != other->max_reserved_word_set_size ||
++      self->supertype_count != other->supertype_count
++    ) return false;
++    if (!self->name || !other->name) return self->name == other->name;
++    return strcmp(self->name, other->name) == 0;
++  }
++  return true;
++}
++
++TSTree *ts_tree_copy_with_language(const TSTree *self, const TSLanguage *language) {
++  if (
++    !ts_language_is_parseable(language) ||
++    !ts_language__same_dimensions(self->language, language)
++  ) return NULL;
++  ts_subtree_retain(self->root);
++  return ts_tree_new(
++    self->root,
++    language,
++    self->included_ranges,
++    self->included_range_count
++  );
++}
++
+ void ts_tree_delete(TSTree *self) {
+   if (!self) return;
+ 
+--- a/lib/src/tree_sitter.def
++++ b/lib/src/tree_sitter.def
+@@ -124,6 +124,7 @@
+     ts_range_edit
+     ts_set_allocator
+     ts_tree_copy
++    ts_tree_copy_with_language
+     ts_tree_cursor_copy
+     ts_tree_cursor_current_depth
+     ts_tree_cursor_current_descendant_index
+--- a/lib/src/tree_sitter_wasm.def
++++ b/lib/src/tree_sitter_wasm.def
+@@ -124,6 +124,7 @@
+     ts_range_edit
+     ts_set_allocator
+     ts_tree_copy
++    ts_tree_copy_with_language
+     ts_tree_cursor_copy
+     ts_tree_cursor_current_depth
+     ts_tree_cursor_current_descendant_index

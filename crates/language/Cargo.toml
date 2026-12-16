@@ -27,6 +27,11 @@ test-support = [
     "settings/test-support",
     "util/test-support",
 ]
+# Lets a reparse on a WebAssembly thread reuse an old tree that another thread parsed, by copying
+# it with this thread's instance of the grammar: the multithreaded web client links one per
+# worker. Needs `Tree::copy_with_language`, which crates/zed_web/patches/tree-sitter.patch adds to
+# tree-sitter in the web builds.
+rebind-syntax-trees = []
 
 [dependencies]
 anyhow.workspace = true

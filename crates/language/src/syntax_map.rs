@@ -126,10 +126,10 @@ impl DropQueue {
 }
 
 /// Drops the syntax trees that snapshots release on `executor`'s background tasks, which a
-/// multithreaded web client runs on workers. A reparse on another worker than the previous one
-/// can't reuse the old tree, which language bindings tie to the thread that loaded the grammar:
-/// the main thread would then free the whole previous tree at every keystroke (about 10 ms for
-/// the biggest files of a large repository), under the allocator's global lock.
+/// multithreaded web client runs on workers. A tree that no reparse reused, such as one that
+/// another thread parsed without the `rebind-syntax-trees` feature, is freed whole: about 10 ms
+/// for the biggest files of a large repository, under the allocator's global lock, which the
+/// main thread would otherwise pay at every keystroke.
 #[cfg(target_family = "wasm")]
 pub fn drop_syntax_trees_in_background(executor: gpui::BackgroundExecutor) {
     let queue = DropQueue {
@@ -1889,9 +1889,17 @@ fn parse_layer(
         }
         // In a browser with threads, each thread links a copy of the grammar of its own, and
         // tree-sitter only reuses an old tree of the same copy: a tree that another thread
-        // parsed doesn't help, and would fail the parse.
+        // parsed would fail the parse as it is, so it is copied with this thread's grammar.
         #[cfg(target_family = "wasm")]
-        let old_tree = old_tree.filter(|old_tree| *old_tree.language() == language);
+        let rebound_tree;
+        #[cfg(target_family = "wasm")]
+        let old_tree = match old_tree {
+            Some(old_tree) if *old_tree.language() != language => {
+                rebound_tree = rebind_syntax_tree(old_tree, &language);
+                rebound_tree.as_ref()
+            }
+            old_tree => old_tree,
+        };
         parser
             .parse_with_options(
                 &mut move |offset, _| {
@@ -1916,6 +1924,31 @@ fn parse_layer(
                 false => anyhow::anyhow!("parsing failed"),
             })
     }
+}
+
+/// `old_tree`, which another thread parsed with its own copy of `language`'s grammar, as a tree
+/// of this thread's copy, which this thread's parsers can reuse. Without the patch of tree-sitter
+/// that makes it possible, the reparse starts over.
+#[cfg(all(target_family = "wasm", feature = "rebind-syntax-trees"))]
+fn rebind_syntax_tree(
+    old_tree: &tree_sitter::Tree,
+    language: &tree_sitter::Language,
+) -> Option<tree_sitter::Tree> {
+    // SAFETY: the syntax map only gives a layer's tree as an old tree to a parse of the same
+    // `Language`, whose grammar every thread links from the same module.
+    let rebound = unsafe { old_tree.copy_with_language(language) };
+    if rebound.is_none() {
+        log::warn!("cannot reuse a syntax tree of another thread's copy of its grammar");
+    }
+    rebound
+}
+
+#[cfg(all(target_family = "wasm", not(feature = "rebind-syntax-trees")))]
+fn rebind_syntax_tree(
+    _old_tree: &tree_sitter::Tree,
+    _language: &tree_sitter::Language,
+) -> Option<tree_sitter::Tree> {
+    None
 }
 
 #[ztracing::instrument(skip_all)]

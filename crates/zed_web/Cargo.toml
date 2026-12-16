@@ -19,7 +19,11 @@ doctest = false
 [features]
 # The multithreaded web client, built by `script/build-web --threads` only: GPUI runs background
 # tasks on web workers that share the module's memory.
-multithreaded = ["gpui_platform_web/multithreaded", "dep:wasm_thread"]
+multithreaded = [
+    "gpui_platform_web/multithreaded",
+    "dep:wasm_thread",
+    "language/rebind-syntax-trees",
+]
 
 [dependencies]
 activity_indicator.workspace = true
