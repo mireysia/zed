@@ -1,122 +1,13 @@
 # gpui 66c3bc717f3930b216031296cecaadd5b5f78767
 #
-# Two changes, both to propose upstream:
+# GPUI's web dispatcher wakes the main thread with a MessageChannel instead of setTimeout(0), which
+# browsers clamp to 4 ms per nested timer: without it, a chain of tasks that each wake the next
+# waits 4 ms per step. Falls back to setTimeout(0) where MessageChannel is missing. To propose
+# upstream.
 #
-# - GPUI's web dispatcher wakes the main thread with a MessageChannel instead of setTimeout(0),
-#   which browsers clamp to 4 ms per nested timer: without it, a chain of tasks that each wake the
-#   next waits 4 ms per step. Falls back to setTimeout(0) where MessageChannel is missing.
-# - The prompt, the active drag and the tooltip hang off the window's root in the dispatch tree.
-#   Deferred draws left the parent of the last one active, so a prompt, prepainted next, became a
-#   child of that element (in Zed, an open dock): while a dialog was open, the dock counted as
-#   focused, its key context applied, and the actions the dialog didn't handle reached it and the
-#   workspace. The test runs in GPUI's repository: `cargo test -p gpui prompts`.
-#
-# Applied by script/build-web to a copy of GPUI at the revision Zed pins
-# (script/lib/wasm-patches.sh), in both the single-threaded and the multithreaded builds; native
-# builds and plain cargo checks for wasm never see it.
---- a/crates/gpui/src/window/prompts.rs
-+++ b/crates/gpui/src/window/prompts.rs
-@@ -230,3 +230,86 @@
-         }
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use crate::{
-+        App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-+        IntoElement, KeyBinding, ParentElement, PromptLevel, PromptResponse, Render, Styled,
-+        TestAppContext, Window, deferred, div, px,
-+    };
-+
-+    actions!(prompt_test, [Dismiss, Unfollow]);
-+
-+    struct TestPrompt {
-+        focus_handle: FocusHandle,
-+    }
-+
-+    impl Render for TestPrompt {
-+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-+            div()
-+                .key_context("Prompt")
-+                .track_focus(&self.focus_handle)
-+                .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(PromptResponse(0))))
-+        }
-+    }
-+
-+    impl EventEmitter<PromptResponse> for TestPrompt {}
-+
-+    impl Focusable for TestPrompt {
-+        fn focus_handle(&self, _: &App) -> FocusHandle {
-+            self.focus_handle.clone()
-+        }
-+    }
-+
-+    struct WindowWithDock {
-+        dock_focus_handle: FocusHandle,
-+    }
-+
-+    impl Render for WindowWithDock {
-+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-+            div().size_full().key_context("Workspace").child(
-+                div()
-+                    .key_context("Dock")
-+                    .track_focus(&self.dock_focus_handle)
-+                    .child(deferred(div().size(px(10.)))),
-+            )
-+        }
-+    }
-+
-+    #[gpui::test]
-+    fn test_prompt_is_not_dispatched_through_deferred_draws(cx: &mut TestAppContext) {
-+        cx.update(|cx| {
-+            cx.bind_keys([
-+                KeyBinding::new("escape", Dismiss, None),
-+                KeyBinding::new("escape", Unfollow, Some("Workspace")),
-+            ]);
-+            cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
-+                let prompt = cx.new(|cx| TestPrompt {
-+                    focus_handle: cx.focus_handle(),
-+                });
-+                handle.with_view(prompt, window, cx)
-+            });
-+        });
-+        let (view, cx) = cx.add_window_view(|_, cx| WindowWithDock {
-+            dock_focus_handle: cx.focus_handle(),
-+        });
-+
-+        let mut answer = cx
-+            .update(|window, cx| window.prompt(PromptLevel::Info, "Close?", None, &["Cancel"], cx));
-+        cx.run_until_parked();
-+
-+        cx.update(|window, cx| {
-+            let contexts = window.context_stack();
-+            assert!(contexts.iter().any(|context| context.contains("Prompt")));
-+            assert!(!contexts.iter().any(|context| context.contains("Dock")));
-+            assert!(!contexts.iter().any(|context| context.contains("Workspace")));
-+            let dock = view.read(cx).dock_focus_handle.clone();
-+            assert!(!dock.contains_focused(window, cx));
-+        });
-+
-+        cx.simulate_keystrokes("escape");
-+        assert_eq!(answer.try_recv(), Ok(Some(0)));
-+        cx.update(|window, _| assert!(!window.has_active_prompt()));
-+    }
-+}
---- a/crates/gpui/src/window.rs
-+++ b/crates/gpui/src/window.rs
-@@ -4543,6 +4543,11 @@
- 
-         self.prepaint_deferred_draws(cx);
- 
-+        // Deferred draws leave the parent of the last one active in the dispatch tree: the prompt,
-+        // the active drag and the tooltip belong to the window, not to that element.
-+        let root_node_id = self.next_frame.dispatch_tree.root_node_id();
-+        self.next_frame.dispatch_tree.set_active_node(root_node_id);
-+
-         let mut prompt_element = None;
-         let mut active_drag_element = None;
-         let mut tooltip_element = None;
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
 --- a/crates/gpui_platform_web/Cargo.toml
 +++ b/crates/gpui_platform_web/Cargo.toml
 @@ -75,6 +75,8 @@

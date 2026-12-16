@@ -8,7 +8,11 @@
 # it: the patched build resolves its own lock file, so that Cargo.lock stays untouched. Native
 # builds and plain `cargo check` for wasm never see the patches.
 #
-# A patch says what it applies to on its first line:
+# A patch is named after what it changes, `<package>.patch`, or `<package>.<subject>.patch` for one
+# subject among several: the patches of one package apply to one copy, in the order of their
+# names, so that each subject stays a small patch of its own; a number at the head of the subject
+# orders them, as a patch's context may hold an earlier one's lines (gpui.01-message-channel). A
+# patch says what it applies to on its first line, the same for every patch of a package:
 #
 # - "# <crate> <version>": a crate of the registry, replaced with [patch.crates-io]. Only the
 #   multithreaded build takes those (wasm_thread, parking_lot_core);
@@ -22,9 +26,9 @@
 # modification times, and cargo rebuilds a path dependency, and everything that depends on it,
 # when they change: copying GPUI at every build would rebuild the whole client.
 #
-# ZED_WEB_WITHOUT_PATCHES, a space-separated list of crates, leaves their patches out: to
-# reproduce what a patch prevents, such as the main thread's trap in a contended lock, or to
-# measure the web client without GPUI's patch.
+# ZED_WEB_WITHOUT_PATCHES, a space-separated list of packages (all their patches) or of patches
+# (`<package>.<subject>`), leaves them out: to reproduce what a patch prevents, such as the main
+# thread's trap in a contended lock, or to measure the web client without one of GPUI's patches.
 
 web_patches_directory=crates/zed_web/patches
 
@@ -48,19 +52,22 @@ web_content_hash() {
     fi | cut -c1-16
 }
 
-# Copies `source` to `copy` and applies `patch` to it, unless `copy` already holds that source
-# with that patch.
+# Copies `source` to `copy` and applies the patches to it, in order, unless `copy` already holds
+# that source with those patches.
 web_patched_copy() {
-    local source=$1 copy=$2 patch=$3
-    local stamp
-    stamp="$source $(web_content_hash < "$patch")"
+    local source=$1 copy=$2
+    shift 2
+    local stamp patch
+    stamp="$source $(cat "$@" | web_content_hash)"
     if [[ -f "$copy/.zed-web-patch" && "$(cat "$copy/.zed-web-patch")" == "$stamp" ]]; then
         return
     fi
     rm -rf "$copy"
     mkdir -p "$(dirname "$copy")"
     cp -R "$source" "$copy"
-    patch --quiet --directory "$copy" --strip 1 < "$patch"
+    for patch in "$@"; do
+        patch --quiet --directory "$copy" --strip 1 < "$patch"
+    done
     echo "$stamp" > "$copy/.zed-web-patch"
 }
 
@@ -88,9 +95,11 @@ web_manifest_package() {
 }
 
 # Writes the [patch] section that replaces every package of the repository of `package`, a git
-# dependency, with those of a patched copy of the repository.
+# dependency, with those of a copy of the repository with the patches applied.
 web_patch_git() {
-    local config=$1 patch=$2 package=$3 revision=$4
+    local config=$1 package=$2 revision=$3
+    shift 3
+    local patch=$1
     local source repository checkout copy used manifest name
     source=$(awk -v name="$package" '$0 == "name = \"" name "\"" { found = 1; next }
         found && /^source = / { print; exit }' Cargo.lock)
@@ -120,7 +129,7 @@ web_patch_git() {
     # checkout, so that two checkouts never rebuild each other's.
     copy="${TMPDIR:-/tmp}"
     copy="${copy%/}/zed-web-$package-$(echo "$PWD" | web_content_hash)"
-    web_patched_copy "$checkout" "$copy" "$patch"
+    web_patched_copy "$checkout" "$copy" "$@"
     # Only the packages that Cargo.lock takes from this repository: cargo warns about the others.
     used=$(awk -v source="${source#source = }" '/^name = / { name = $3 }
         $0 == "source = " source { gsub(/"/, "", name); print name }' Cargo.lock)
@@ -146,35 +155,62 @@ web_patch_git() {
         done
 }
 
+# Applies the patches of one package (web_patches_config).
+web_apply_patches() {
+    local config=$1 state=$2 multithreaded=$3 package=$4
+    shift 4
+    local version scope patch
+    version=$(awk 'NR == 1 { print $3 }' "$1")
+    scope=$(awk 'NR == 1 { print $4 }' "$1")
+    for patch in "$@"; do
+        if [[ "$(awk 'NR == 1 { print $3 }' "$patch")" != "$version" ||
+            "$(awk 'NR == 1 { print $4 }' "$patch")" != "$scope" ]]; then
+            echo "error: $patch is not for $package $version $scope, as $1 is" >&2
+            return 1
+        fi
+    done
+    if [[ "$version" =~ ^[0-9a-f]{40}$ ]]; then
+        if [[ "$scope" == multithreaded ]] && ((!multithreaded)); then
+            return
+        fi
+        web_patch_git "$config" "$package" "$version" "$@"
+    elif ((multithreaded)); then
+        web_patched_copy "$(web_registry_source "$package" "$version")" \
+            "$state/patched/$package" "$@"
+        echo "[patch.crates-io.$package]" >> "$config"
+        echo "path = \"$state/patched/$package\"" >> "$config"
+    fi
+}
+
 web_patches_config() {
     local state=$1 multithreaded=$2
     local config="$state/config.toml"
-    local patch crate version scope
+    local patch name package group_package=""
+    local group=()
     mkdir -p "$state"
     cp Cargo.lock "$state/Cargo.lock"
     {
         echo "[resolver]"
         echo "lockfile-path = \"$state/Cargo.lock\""
     } > "$config"
+    # The patches of a package are consecutive in the order of their names: `<package>.`
+    # starts them all, and a package's name has no dot.
     for patch in "$web_patches_directory"/*.patch; do
         [[ -f "$patch" ]] || continue
-        crate=$(basename "$patch" .patch)
-        version=$(awk 'NR == 1 { print $3 }' "$patch")
-        scope=$(awk 'NR == 1 { print $4 }' "$patch")
-        if web_patch_skipped "$crate"; then
-            echo "warning: building without the patch of $crate" >&2
+        name=$(basename "$patch" .patch)
+        package=${name%%.*}
+        if web_patch_skipped "$package" || web_patch_skipped "$name"; then
+            echo "warning: building without the patch $name" >&2
             continue
         fi
-        if [[ "$version" =~ ^[0-9a-f]{40}$ ]]; then
-            if [[ "$scope" == multithreaded ]] && ((!multithreaded)); then
-                continue
-            fi
-            web_patch_git "$config" "$patch" "$crate" "$version"
-        elif ((multithreaded)); then
-            web_patched_copy "$(web_registry_source "$crate" "$version")" \
-                "$state/patched/$crate" "$patch"
-            echo "[patch.crates-io.$crate]" >> "$config"
-            echo "path = \"$state/patched/$crate\"" >> "$config"
+        if [[ "$package" != "$group_package" && ${#group[@]} -gt 0 ]]; then
+            web_apply_patches "$config" "$state" "$multithreaded" "$group_package" "${group[@]}"
+            group=()
         fi
+        group_package=$package
+        group+=("$patch")
     done
+    if [[ ${#group[@]} -gt 0 ]]; then
+        web_apply_patches "$config" "$state" "$multithreaded" "$group_package" "${group[@]}"
+    fi
 }
