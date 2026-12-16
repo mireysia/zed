@@ -1,0 +1,25 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# A key's character is text when it is one character, not one byte: é, ñ or € now take
+# the keydown's fast path, as ASCII does, instead of reaching the input handler later, through
+# the IME mirror's input event. To propose upstream.
+#
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
+diff --git a/crates/gpui_platform_web/src/events.rs b/crates/gpui_platform_web/src/events.rs
+index bec38cc5..61a73dcc 100644
+--- a/crates/gpui_platform_web/src/events.rs
++++ b/crates/gpui_platform_web/src/events.rs
+@@ -1407,7 +1407,10 @@ fn compute_key_char(
+ 
+     let raw_key = event.key();
+ 
+-    if raw_key.len() == 1 {
++    // One character, not one byte: é, ñ or € are text too, and would otherwise reach the input
++    // handler only later, through the IME mirror's input event.
++    let mut chars = raw_key.chars();
++    if chars.next().is_some() && chars.next().is_none() {
+         return Some(raw_key);
+     }
+ 
