@@ -1,0 +1,173 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# A view that notifies while the window draws it no longer shows its previous state until
+# something else asks for a frame: the window asks for one more frame after the draw. Not after
+# a frame that was itself that request, so that a view notifying in every draw costs one frame
+# more, not a frame per display refresh, the loops that ignoring those notifications avoided
+# (zed-industries/zed#24172). The tests run in GPUI's repository:
+# `cargo test -p gpui notify`. To propose upstream.
+#
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 8e65a7ab..d86583e6 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -284,6 +284,12 @@ impl WindowInvalidator {
+         self.inner.borrow_mut().dirty_views = views;
+     }
+ 
++    /// Whether a view notified since the last draw began: during a draw, its notification
++    /// waits for the next frame.
++    pub(crate) fn has_dirty_views(&self) -> bool {
++        !self.inner.borrow().dirty_views.is_empty()
++    }
++
+     pub(crate) fn not_drawing(&self) -> bool {
+         self.inner.borrow().draw_phase == DrawPhase::None
+     }
+@@ -1618,6 +1624,8 @@ pub struct Window {
+     long_press_timer: Option<Task<()>>,
+     long_press_capture: Option<EntityId>,
+     pub(crate) refreshing: bool,
++    /// Whether the window asked for its next frame because views notified during the last draw.
++    redrawing_for_draw_notifications: bool,
+     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
+     pub(crate) focus: Option<FocusId>,
+     focus_enabled: bool,
+@@ -2825,6 +2833,7 @@ impl Window {
+             long_press_timer: None,
+             long_press_capture: None,
+             refreshing: false,
++            redrawing_for_draw_notifications: false,
+             activation_observers: SingleSubscriberSet::new(),
+             focus: None,
+             focus_enabled: true,
+@@ -4387,6 +4396,20 @@ impl Window {
+         self.reset_cursor_style(cx);
+         self.refreshing = false;
+         self.invalidator.set_phase(DrawPhase::None);
++        // A view that notified while this frame drew it would show its previous state until
++        // something else asks for a frame: ask for one. Not after a frame that was itself that
++        // request, so that a view notifying in every draw costs one frame more, not a frame per
++        // display refresh (the loops that ignoring those notifications avoids).
++        if self.invalidator.has_dirty_views() && !self.redrawing_for_draw_notifications {
++            self.redrawing_for_draw_notifications = true;
++            self.invalidator.set_dirty(
++                true,
++                #[cfg(feature = "profiler")]
++                || self.window_profiler.now(),
++            );
++        } else {
++            self.redrawing_for_draw_notifications = false;
++        }
+         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
+         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
+         // schedule another frame here to render the new focus state and dispatch the
+@@ -12511,6 +12534,105 @@ mod tests {
+             .collect::<SmallVec<[image::Frame; 1]>>();
+         Arc::new(RenderImage::new(frames))
+     }
++
++    struct DrawnValue {
++        value: usize,
++        rendered: Rc<Cell<usize>>,
++    }
++
++    impl Render for DrawnValue {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            self.rendered.set(self.value);
++            div().size(px(10.))
++        }
++    }
++
++    /// Updates an entity while it draws, as an element that measures itself and reports it,
++    /// once armed: the window follows an entity once it drew it.
++    struct UpdatesWhileDrawing {
++        value: Entity<DrawnValue>,
++        notify_itself: bool,
++        armed: Rc<Cell<bool>>,
++        renders: Rc<Cell<usize>>,
++    }
++
++    impl Render for UpdatesWhileDrawing {
++        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++            self.renders.set(self.renders.get() + 1);
++            let value = self.value.clone();
++            let this = cx.entity();
++            let notify_itself = self.notify_itself;
++            let armed = self.armed.clone();
++            div().size_full().child(self.value.clone()).child(
++                canvas(
++                    move |_, _, cx| {
++                        if !armed.get() {
++                            return;
++                        }
++                        if notify_itself {
++                            this.update(cx, |_, cx| cx.notify());
++                        } else {
++                            value.update(cx, |value, cx| {
++                                if value.value == 0 {
++                                    value.value = 1;
++                                    cx.notify();
++                                }
++                            });
++                        }
++                    },
++                    |_, _, _, _| {},
++                )
++                .size(px(10.)),
++            )
++        }
++    }
++
++    fn open_updates_while_drawing(
++        notify_itself: bool,
++        cx: &mut TestAppContext,
++    ) -> (Rc<Cell<usize>>, Rc<Cell<usize>>) {
++        let rendered = Rc::new(Cell::new(0));
++        let renders = Rc::new(Cell::new(0));
++        let armed = Rc::new(Cell::new(false));
++        let value = cx.new(|_| DrawnValue {
++            value: 0,
++            rendered: rendered.clone(),
++        });
++        let window = cx.open_window(size(px(200.), px(200.)), |_, _| UpdatesWhileDrawing {
++            value,
++            notify_itself,
++            armed: armed.clone(),
++            renders: renders.clone(),
++        });
++        cx.run_until_parked();
++        armed.set(true);
++        renders.set(0);
++        window
++            .update(cx, |_, _, cx| cx.notify())
++            .expect("window is open");
++        // A test window draws when the effects flush, if dirty: flush a few times, as a few
++        // display refreshes would.
++        for _ in 0..5 {
++            cx.update(|_| {});
++        }
++        (rendered, renders)
++    }
++
++    #[gpui::test]
++    fn test_notify_while_drawing_shows_in_a_frame(cx: &mut TestAppContext) {
++        let (rendered, _) = open_updates_while_drawing(false, cx);
++        assert_eq!(rendered.get(), 1, "the frame after the draw should show the update");
++    }
++
++    #[gpui::test]
++    fn test_notify_in_every_draw_costs_one_frame(cx: &mut TestAppContext) {
++        let (_, renders) = open_updates_while_drawing(true, cx);
++        assert!(
++            renders.get() <= 2,
++            "a view notifying in every draw should draw once more, not again and again: {} renders",
++            renders.get()
++        );
++    }
+ }
+ 
+ #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
