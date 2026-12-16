@@ -1208,6 +1208,8 @@ pub struct Editor {
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
     outline_symbols_at_cursor: Option<(BufferId, Vec<OutlineItem<Anchor>>)>,
     sticky_headers_task: Task<()>,
+    /// The git status that the tab of a single buffer last showed, as of its last diff change.
+    tab_git_status: Option<::git::status::GitSummary>,
     sticky_headers: Option<Vec<OutlineItem<Anchor>>>,
     pub(crate) colorize_brackets_task: Task<()>,
 }
@@ -2596,6 +2598,7 @@ impl Editor {
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
             outline_symbols_at_cursor: None,
             sticky_headers_task: Task::ready(()),
+            tab_git_status: None,
             sticky_headers: None,
             colorize_brackets_task: Task::ready(()),
         };
@@ -4023,6 +4026,19 @@ impl Editor {
                     .ok();
                 });
         }
+    }
+
+    /// The git status of the editor's buffer, as its tab shows it (see `tab_content`).
+    fn singleton_git_status(&self, cx: &App) -> Option<::git::status::GitSummary> {
+        let buffer_id = self.buffer.read(cx).as_singleton()?.read(cx).remote_id();
+        let status = self
+            .project
+            .as_ref()?
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .display_status_for_buffer_id(buffer_id, cx)?;
+        Some(status.summary())
     }
 
     /// Every cursor move refreshes the symbols at the cursor, which rarely change with it, as when
@@ -10321,8 +10337,20 @@ impl Editor {
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
-            multi_buffer::Event::Reloaded | multi_buffer::Event::BufferDiffChanged => {
-                cx.emit(EditorEvent::TitleChanged)
+            multi_buffer::Event::Reloaded => cx.emit(EditorEvent::TitleChanged),
+            multi_buffer::Event::BufferDiffChanged => {
+                // Every edit changes a buffer's diff, but rarely the git status that its tab
+                // shows: telling the tab only when that changes spares the pane and the workspace
+                // a notification, and the window a frame, after each keystroke.
+                if self.buffer.read(cx).is_singleton() {
+                    let status = self.singleton_git_status(cx);
+                    if status != self.tab_git_status {
+                        self.tab_git_status = status;
+                        cx.emit(EditorEvent::TitleChanged);
+                    }
+                } else {
+                    cx.emit(EditorEvent::TitleChanged);
+                }
             }
             multi_buffer::Event::DiagnosticsUpdated => {
                 self.update_diagnostics_state(window, cx);
