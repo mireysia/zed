@@ -4002,10 +4002,8 @@ impl Editor {
         let multi_buffer_snapshot = self.buffer().read(cx).snapshot(cx);
 
         if self.uses_lsp_document_symbols(cursor, &multi_buffer_snapshot, cx) {
-            self.outline_symbols_at_cursor =
-                self.lsp_symbols_at_cursor(cursor, &multi_buffer_snapshot, cx);
-            cx.emit(EditorEvent::OutlineSymbolsChanged);
-            cx.notify();
+            let symbols = self.lsp_symbols_at_cursor(cursor, &multi_buffer_snapshot, cx);
+            self.set_outline_symbols_at_cursor(symbols, cx);
         } else {
             let syntax = cx.theme().syntax().clone();
             let background_task = cx.background_spawn(async move {
@@ -4015,12 +4013,25 @@ impl Editor {
                 cx.spawn(async move |this, cx| {
                     let symbols = background_task.await;
                     this.update(cx, |this, cx| {
-                        this.outline_symbols_at_cursor = symbols;
-                        cx.emit(EditorEvent::OutlineSymbolsChanged);
-                        cx.notify();
+                        this.set_outline_symbols_at_cursor(symbols, cx)
                     })
                     .ok();
                 });
+        }
+    }
+
+    /// Every cursor move refreshes the symbols at the cursor, which rarely change with it, as when
+    /// typing: notifying only when they change spares a frame of the whole window after each
+    /// keystroke.
+    fn set_outline_symbols_at_cursor(
+        &mut self,
+        symbols: Option<(BufferId, Vec<OutlineItem<Anchor>>)>,
+        cx: &mut Context<Editor>,
+    ) {
+        if self.outline_symbols_at_cursor != symbols {
+            self.outline_symbols_at_cursor = symbols;
+            cx.emit(EditorEvent::OutlineSymbolsChanged);
+            cx.notify();
         }
     }
 
@@ -10104,6 +10115,13 @@ impl Editor {
                 edited_buffer,
                 source,
             } => {
+                // Without an edited buffer, the multi-buffer's rows changed otherwise: a diff's
+                // hunks changed, or were expanded. A text edit notifies through the observation of
+                // the buffer; these must notify here, rather than count on the refreshes that
+                // follow to do it.
+                if edited_buffer.is_none() {
+                    cx.notify();
+                }
                 self.scrollbar_marker_state.dirty = true;
                 self.active_indent_guides_state.dirty = true;
                 self.fit_gutter_line_number_width(false, cx);

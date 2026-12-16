@@ -6622,10 +6622,17 @@ impl EditorElement {
                         .await;
 
                     editor.update(cx, |editor, cx| {
+                        // Every buffer edit refreshes the markers, which rarely change with it, as
+                        // when typing: notifying only when they change spares a frame of the whole
+                        // window after each keystroke.
+                        let changed =
+                            !same_quads(&editor.scrollbar_marker_state.markers, &scrollbar_markers);
                         editor.scrollbar_marker_state.markers = scrollbar_markers;
                         editor.scrollbar_marker_state.scrollbar_size = scrollbar_size;
                         editor.scrollbar_marker_state.pending_refresh = None;
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     })?;
 
                     Ok(())
@@ -11634,6 +11641,19 @@ fn compute_auto_height_layout(
     };
 
     Some(size(width, final_height))
+}
+
+/// Whether two lists of quads paint the same.
+fn same_quads(left: &[PaintQuad], right: &[PaintQuad]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.bounds == right.bounds
+                && left.corner_radii == right.corner_radii
+                && left.background == right.background
+                && left.border_widths == right.border_widths
+                && left.border_color == right.border_color
+                && left.border_style == right.border_style
+        })
 }
 
 #[cfg(test)]

@@ -130,7 +130,7 @@ pub(super) fn refresh_linked_ranges(
 
         editor
             .update(cx, |this, cx| {
-                this.linked_edit_ranges.0.clear();
+                let previous_ranges = std::mem::take(&mut this.linked_edit_ranges.0);
                 if this.pending_rename.is_some() {
                     return;
                 }
@@ -153,7 +153,12 @@ pub(super) fn refresh_linked_ranges(
                     values.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0, &snapshot));
                 }
 
-                cx.notify();
+                // Every selection change refreshes the ranges, which rarely change with it, and
+                // stay empty without a language server that provides them: notifying only when
+                // they change spares a frame of the whole window after each keystroke.
+                if this.linked_edit_ranges.0 != previous_ranges {
+                    cx.notify();
+                }
             })
             .ok()?;
 
