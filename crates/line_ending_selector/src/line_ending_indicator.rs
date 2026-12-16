@@ -1,5 +1,5 @@
 use editor::Editor;
-use gpui::{App, Entity, Subscription, WeakEntity};
+use gpui::{App, Entity, EntityId, Subscription, WeakEntity};
 use language::LineEnding;
 use ui::{Tooltip, prelude::*};
 use workspace::{
@@ -12,11 +12,16 @@ use crate::{LineEndingSelector, Toggle};
 pub struct LineEndingIndicator {
     line_ending: Option<LineEnding>,
     active_editor: Option<WeakEntity<Editor>>,
-    _observe_active_editor: Option<Subscription>,
+    /// The editor that this follows, and the observation that follows it.
+    observed_editor: Option<(EntityId, Subscription)>,
 }
 
 impl LineEndingIndicator {
     fn update(&mut self, editor: Entity<Editor>, _: &mut Window, cx: &mut Context<Self>) {
+        let previous = (
+            self.line_ending,
+            self.active_editor.as_ref().map(|editor| editor.entity_id()),
+        );
         self.line_ending = None;
         self.active_editor = None;
 
@@ -26,7 +31,15 @@ impl LineEndingIndicator {
             self.active_editor = Some(editor.downgrade());
         }
 
-        cx.notify();
+        // Called whenever the editor notifies, every keystroke included: notifying only when the
+        // line ending changes spares the status bar a render, and keeps it reusable when cached.
+        let current = (
+            self.line_ending,
+            self.active_editor.as_ref().map(|editor| editor.entity_id()),
+        );
+        if current != previous {
+            cx.notify();
+        }
     }
 }
 
@@ -60,13 +73,28 @@ impl StatusItemView for LineEndingIndicator {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = active_pane_item.and_then(|item| item.downcast::<Editor>()) {
-            self._observe_active_editor = Some(cx.observe_in(&editor, window, Self::update));
+            // The status bar calls this whenever the active pane notifies, every keystroke
+            // included: the same editor needs neither a new observation nor a notification, the
+            // observation keeps this item up to date.
+            if self
+                .observed_editor
+                .as_ref()
+                .is_some_and(|(id, _)| *id == editor.entity_id())
+            {
+                return;
+            }
+            self.observed_editor = Some((
+                editor.entity_id(),
+                cx.observe_in(&editor, window, Self::update),
+            ));
             self.update(editor, window, cx);
         } else {
-            self.line_ending = None;
-            self._observe_active_editor = None;
+            self.observed_editor = None;
+            self.active_editor = None;
+            if self.line_ending.take().is_some() {
+                cx.notify();
+            }
         }
-        cx.notify();
     }
 
     fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {

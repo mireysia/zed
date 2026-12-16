@@ -57,16 +57,21 @@ impl StatusItemView for ActiveFileName {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(item) = active_pane_item {
-            self.project_path = item
-                .project_path(cx)
-                .map(|path| path.path.display(PathStyle::local()).into_owned().into());
-            self.full_path = item.tab_tooltip_text(cx);
-        } else {
-            self.project_path = None;
-            self.full_path = None;
+        let (project_path, full_path) = match active_pane_item {
+            Some(item) => (
+                item.project_path(cx)
+                    .map(|path| path.path.display(PathStyle::local()).into_owned().into()),
+                item.tab_tooltip_text(cx),
+            ),
+            None => (None, None),
+        };
+        // The status bar calls this whenever the active pane notifies, every keystroke included:
+        // the path of the same item rarely changes.
+        if (&project_path, &full_path) != (&self.project_path, &self.full_path) {
+            self.project_path = project_path;
+            self.full_path = full_path;
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {

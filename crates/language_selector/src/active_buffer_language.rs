@@ -1,7 +1,7 @@
 use editor::Editor;
 use gpui::{
-    App, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
-    Window, div,
+    App, Context, Entity, EntityId, IntoElement, ParentElement, Render, Styled, Subscription,
+    WeakEntity, Window, div,
 };
 use language::LanguageName;
 use settings::Settings as _;
@@ -13,7 +13,8 @@ use crate::{LanguageSelector, Toggle};
 pub struct ActiveBufferLanguage {
     active_language: Option<Option<LanguageName>>,
     workspace: WeakEntity<Workspace>,
-    _observe_active_editor: Option<Subscription>,
+    /// The editor whose language this shows, and the observation that follows it.
+    active_editor: Option<(EntityId, Subscription)>,
 }
 
 impl ActiveBufferLanguage {
@@ -21,21 +22,24 @@ impl ActiveBufferLanguage {
         Self {
             active_language: None,
             workspace: workspace.weak_handle(),
-            _observe_active_editor: None,
+            active_editor: None,
         }
     }
 
     fn update_language(&mut self, editor: Entity<Editor>, _: &mut Window, cx: &mut Context<Self>) {
-        self.active_language = Some(None);
-
         let editor = editor.read(cx);
-        if let Some(buffer) = editor.active_buffer(cx)
-            && let Some(language) = buffer.read(cx).language()
-        {
-            self.active_language = Some(Some(language.name()));
-        }
+        let active_language = Some(
+            editor
+                .active_buffer(cx)
+                .and_then(|buffer| buffer.read(cx).language().map(|language| language.name())),
+        );
 
-        cx.notify();
+        // Called whenever the editor notifies, every keystroke included: notifying only when the
+        // language changes spares the status bar a render, and keeps it reusable when cached.
+        if active_language != self.active_language {
+            self.active_language = active_language;
+            cx.notify();
+        }
     }
 }
 
@@ -78,15 +82,27 @@ impl StatusItemView for ActiveBufferLanguage {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = active_pane_item.and_then(|item| item.downcast::<Editor>()) {
-            self._observe_active_editor =
-                Some(cx.observe_in(&editor, window, Self::update_language));
+            // The status bar calls this whenever the active pane notifies, every keystroke
+            // included: the same editor needs neither a new observation nor a notification, the
+            // observation keeps this item up to date.
+            if self
+                .active_editor
+                .as_ref()
+                .is_some_and(|(id, _)| *id == editor.entity_id())
+            {
+                return;
+            }
+            self.active_editor = Some((
+                editor.entity_id(),
+                cx.observe_in(&editor, window, Self::update_language),
+            ));
             self.update_language(editor, window, cx);
         } else {
-            self.active_language = None;
-            self._observe_active_editor = None;
+            self.active_editor = None;
+            if self.active_language.take().is_some() {
+                cx.notify();
+            }
         }
-
-        cx.notify();
     }
 
     fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {

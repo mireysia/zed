@@ -3,8 +3,8 @@ use crate::{EncodingSelector, Toggle};
 use editor::Editor;
 use encoding_rs::{Encoding, UTF_8};
 use gpui::{
-    App, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
-    Window, div,
+    App, Context, Entity, EntityId, IntoElement, ParentElement, Render, Styled, Subscription,
+    WeakEntity, Window, div,
 };
 use project::Project;
 use ui::{Button, ButtonCommon, Clickable, LabelSize, Tooltip};
@@ -17,7 +17,8 @@ pub struct ActiveBufferEncoding {
     active_encoding: Option<&'static Encoding>,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
-    _observe_active_editor: Option<Subscription>,
+    /// The editor whose buffer this shows, and the observation that follows it.
+    active_editor: Option<(EntityId, Subscription)>,
     has_bom: bool,
     is_dirty: bool,
     is_shared: bool,
@@ -30,7 +31,7 @@ impl ActiveBufferEncoding {
             active_encoding: None,
             workspace: workspace.weak_handle(),
             project: workspace.project().clone(),
-            _observe_active_editor: None,
+            active_editor: None,
             has_bom: false,
             is_dirty: false,
             is_shared: false,
@@ -39,6 +40,7 @@ impl ActiveBufferEncoding {
     }
 
     fn update_encoding(&mut self, editor: Entity<Editor>, _: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.shown();
         self.active_encoding = None;
         self.has_bom = false;
         self.is_dirty = false;
@@ -54,7 +56,23 @@ impl ActiveBufferEncoding {
             self.is_dirty = buffer.is_dirty();
         }
 
-        cx.notify();
+        // Called whenever the editor notifies, every keystroke included: notifying only when what
+        // this item shows changes spares the status bar a render, and keeps it reusable when
+        // cached.
+        if self.shown() != previous {
+            cx.notify();
+        }
+    }
+
+    /// What the item's rendering depends on.
+    fn shown(&self) -> (Option<&'static str>, bool, bool, bool, bool) {
+        (
+            self.active_encoding.map(|encoding| encoding.name()),
+            self.has_bom,
+            self.is_dirty,
+            self.is_shared,
+            self.is_via_remote_server,
+        )
     }
 }
 
@@ -118,19 +136,33 @@ impl StatusItemView for ActiveBufferEncoding {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = active_pane_item.and_then(|item| item.downcast::<Editor>()) {
-            self._observe_active_editor =
-                Some(cx.observe_in(&editor, window, Self::update_encoding));
+            // The status bar calls this whenever the active pane notifies, every keystroke
+            // included: the same editor needs neither a new observation nor a notification, the
+            // observation keeps this item up to date.
+            if self
+                .active_editor
+                .as_ref()
+                .is_some_and(|(id, _)| *id == editor.entity_id())
+            {
+                return;
+            }
+            self.active_editor = Some((
+                editor.entity_id(),
+                cx.observe_in(&editor, window, Self::update_encoding),
+            ));
             self.update_encoding(editor, window, cx);
         } else {
+            let previous = self.shown();
             self.active_encoding = None;
             self.has_bom = false;
             self.is_dirty = false;
             self.is_shared = false;
             self.is_via_remote_server = false;
-            self._observe_active_editor = None;
+            self.active_editor = None;
+            if self.shown() != previous {
+                cx.notify();
+            }
         }
-
-        cx.notify();
     }
 
     fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {

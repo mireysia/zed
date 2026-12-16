@@ -252,6 +252,16 @@ impl StatusItemView for DiagnosticIndicator {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = active_pane_item.and_then(|item| item.downcast::<Editor>()) {
+            // The status bar calls this whenever the active pane notifies, every keystroke
+            // included: the same editor needs neither a new observation nor a notification, the
+            // observation keeps this item up to date.
+            if self
+                .active_editor
+                .as_ref()
+                .is_some_and(|active_editor| active_editor.entity_id() == editor.entity_id())
+            {
+                return;
+            }
             self.active_editor = Some(editor.downgrade());
             self._observe_active_editor = Some(cx.observe_in(&editor, window, Self::update));
             self.update(editor, window, cx);
