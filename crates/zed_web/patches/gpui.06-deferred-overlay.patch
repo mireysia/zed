@@ -1,0 +1,178 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# A prompt, a drag or a tooltip that defers a draw of its own, such as a popover, no longer
+# panics (`must call prepaint before paint`): the draws they defer are prepainted after them,
+# and painted after them, above them. The test runs in GPUI's repository:
+# `cargo test -p gpui deferred`. To propose upstream.
+#
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
+diff --git a/crates/gpui/src/elements/deferred.rs b/crates/gpui/src/elements/deferred.rs
+index 7bd29ffc..bdc97c86 100644
+--- a/crates/gpui/src/elements/deferred.rs
++++ b/crates/gpui/src/elements/deferred.rs
+@@ -149,6 +149,62 @@ mod tests {
+         }
+     }
+ 
++    struct PromptWithPopover {
++        focus_handle: crate::FocusHandle,
++        painted: Rc<Cell<bool>>,
++    }
++
++    impl Render for PromptWithPopover {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            let painted = self.painted.clone();
++            div().size_full().track_focus(&self.focus_handle).child(deferred(
++                canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true)).size(px(10.)),
++            ))
++        }
++    }
++
++    impl crate::EventEmitter<crate::PromptResponse> for PromptWithPopover {}
++
++    impl crate::Focusable for PromptWithPopover {
++        fn focus_handle(&self, _: &crate::App) -> crate::FocusHandle {
++            self.focus_handle.clone()
++        }
++    }
++
++    struct EmptyRoot;
++
++    impl Render for EmptyRoot {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div().size_full()
++        }
++    }
++
++    #[gpui::test]
++    fn test_deferred_draw_in_prompt(cx: &mut TestAppContext) {
++        let painted = Rc::new(Cell::new(false));
++        cx.update(|cx| {
++            let painted = painted.clone();
++            cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
++                let prompt = cx.new(|cx| PromptWithPopover {
++                    focus_handle: cx.focus_handle(),
++                    painted: painted.clone(),
++                });
++                handle.with_view(prompt, window, cx)
++            });
++        });
++        let window = cx.open_window(size(px(800.), px(600.)), |_, _| EmptyRoot);
++        cx.run_until_parked();
++
++        let _answer = window
++            .update(cx, |_, window, cx| {
++                window.prompt(crate::PromptLevel::Info, "Close?", None, &["Cancel"], cx)
++            })
++            .expect("prompt");
++        cx.run_until_parked();
++
++        assert!(painted.get(), "the prompt's deferred element should paint");
++    }
++
+     #[gpui::test]
+     fn test_cached_reuse_keeps_entity_subscriptions(cx: &mut TestAppContext) {
+         for deferred_child in [true, false] {
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index c399b753..8e65a7ab 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -4545,13 +4545,16 @@ impl Window {
+         #[cfg(any(feature = "inspector", debug_assertions))]
+         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
+ 
+-        self.prepaint_deferred_draws(cx);
++        self.prepaint_deferred_draws(0, cx);
+ 
+         // Deferred draws leave the parent of the last one active in the dispatch tree: the prompt,
+         // the active drag and the tooltip belong to the window, not to that element.
+         let root_node_id = self.next_frame.dispatch_tree.root_node_id();
+         self.next_frame.dispatch_tree.set_active_node(root_node_id);
+ 
++        // The prompt, the drag or the tooltip may defer draws of their own, such as a popover:
++        // prepainted after them, and painted after them, above them.
++        let overlay_deferred_draws = self.next_frame.deferred_draws.len();
+         let mut prompt_element = None;
+         let mut active_drag_element = None;
+         let mut tooltip_element = None;
+@@ -4574,6 +4577,7 @@ impl Window {
+         } else {
+             tooltip_element = self.prepaint_tooltip(cx);
+         }
++        self.prepaint_deferred_draws(overlay_deferred_draws, cx);
+ 
+         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+ 
+@@ -4586,7 +4590,7 @@ impl Window {
+         #[cfg(any(feature = "inspector", debug_assertions))]
+         self.paint_inspector(inspector_element, cx);
+ 
+-        self.paint_deferred_draws(cx);
++        self.paint_deferred_draws(0..overlay_deferred_draws, cx);
+ 
+         if let Some(mut prompt_element) = prompt_element {
+             prompt_element.paint(self, cx);
+@@ -4595,6 +4599,8 @@ impl Window {
+         } else if let Some(mut tooltip_element) = tooltip_element {
+             tooltip_element.paint(self, cx);
+         }
++        let deferred_draws = self.next_frame.deferred_draws.len();
++        self.paint_deferred_draws(overlay_deferred_draws..deferred_draws, cx);
+ 
+         #[cfg(any(feature = "inspector", debug_assertions))]
+         self.paint_inspector_hitbox(cx);
+@@ -4704,7 +4710,8 @@ impl Window {
+         None
+     }
+ 
+-    fn prepaint_deferred_draws(&mut self, cx: &mut App) {
++    /// Prepaints the deferred draws from `first` on, and those they defer in turn.
++    fn prepaint_deferred_draws(&mut self, first: usize, cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+ 
+         // Process deferred draws in multiple rounds to support nesting.
+@@ -4717,7 +4724,7 @@ impl Window {
+         // slices on the next frame. Moving the draws out and re-appending them
+         // shifts the indices of nested draws, causing reused subtrees to graft
+         // the wrong deferred draws and panic in the dispatch tree.
+-        let mut round_start = 0;
++        let mut round_start = first;
+         let mut depth = 0;
+         loop {
+             let round_end = self.next_frame.deferred_draws.len();
+@@ -4788,16 +4795,17 @@ impl Window {
+         }
+     }
+ 
+-    fn paint_deferred_draws(&mut self, cx: &mut App) {
++    /// Paints the deferred draws of `range`, prepainted with the draws they defer in turn.
++    fn paint_deferred_draws(&mut self, range: Range<usize>, cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+ 
+-        // Paint all deferred draws in priority order.
++        // Paint the deferred draws in priority order.
+         // Since prepaint has already processed nested deferreds, we just paint them all.
+-        if self.next_frame.deferred_draws.len() == 0 {
++        if range.is_empty() {
+             return;
+         }
+ 
+-        let traversal_order = self.deferred_draw_traversal_order();
++        let traversal_order = self.deferred_draw_traversal_order(range);
+         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
+         for deferred_draw_ix in traversal_order {
+             let deferred_draw = &mut deferred_draws[deferred_draw_ix];
+@@ -4830,9 +4838,8 @@ impl Window {
+         self.element_id_stack.clear();
+     }
+ 
+-    fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
+-        let deferred_count = self.next_frame.deferred_draws.len();
+-        let mut sorted_indices = (0..deferred_count).collect::<SmallVec<[_; 8]>>();
++    fn deferred_draw_traversal_order(&mut self, range: Range<usize>) -> SmallVec<[usize; 8]> {
++        let mut sorted_indices = range.collect::<SmallVec<[_; 8]>>();
+         sorted_indices.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
+         sorted_indices
+     }
