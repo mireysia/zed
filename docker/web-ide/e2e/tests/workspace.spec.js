@@ -155,11 +155,6 @@ test("asks before closing a modified tab", async ({ page }) => {
 });
 
 test("answers the question with the keyboard", async ({ page }) => {
-    // Zed's dialogs don't get the keyboard in the web client: GPUI paints the dialog after the
-    // window's other elements without a place in the tree that keys follow, so Escape and Enter
-    // go to the workspace (to the right dock while it is open); a click answers. Remove this line
-    // once they do.
-    test.fail();
     await startWorkspace(page);
     const path = await askToCloseModified(page, `close-escape-${Date.now()}.txt`);
     try {

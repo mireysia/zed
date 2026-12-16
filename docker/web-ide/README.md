@@ -544,9 +544,8 @@ megabytes)`, the emulator's parse time on the calling thread.
 
 `./dev.sh e2e` runs five more tests. `e2e/tests/workspace.spec.js`: the workspace starts, two
 files in two tabs, Ctrl-S saves the modified one on the server, after which it closes without
-asking; closing a modified tab asks first; and answering that question with Escape, which fails
-as expected while Zed's dialogs don't get the keyboard in the web client (a click answers them):
-the test then reports that it passes, and its `test.fail()` goes. `e2e/tests/terminal.spec.js`:
+asking; closing a modified tab asks first; and Escape answers that question, in Zed's own dialog.
+`e2e/tests/terminal.spec.js`:
 `echo`, `cargo build` in the demo project, Ctrl-C under `yes` followed by the next command
 within a second; OSC 52 copied from the focused terminal and refused from another focus, an
 OSC 8 link to `file://` refused. The E16 and E17 tests open files with Zed's panel and finder,
