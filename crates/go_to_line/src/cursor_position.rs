@@ -1,5 +1,5 @@
 use editor::{Editor, EditorEvent, MBTextSummary, MultiBufferSnapshot};
-use gpui::{App, Entity, FocusHandle, Focusable, Styled, Subscription, Task, WeakEntity};
+use gpui::{App, Entity, EntityId, FocusHandle, Focusable, Styled, Subscription, Task, WeakEntity};
 use settings::{RegisterSetting, Settings};
 use std::{fmt::Write, num::NonZeroU32, time::Duration};
 use text::{Point, Selection};
@@ -23,7 +23,8 @@ pub struct CursorPosition {
     context: Option<FocusHandle>,
     workspace: WeakEntity<Workspace>,
     update_position: Task<()>,
-    _observe_active_editor: Option<Subscription>,
+    /// The editor that this follows, and the subscription to its selections.
+    active_editor: Option<(EntityId, Subscription)>,
 }
 
 /// A position in the editor, where user's caret is located at.
@@ -74,7 +75,7 @@ impl CursorPosition {
             selected_count: Default::default(),
             workspace: workspace.weak_handle(),
             update_position: Task::ready(()),
-            _observe_active_editor: None,
+            active_editor: None,
         }
     }
 
@@ -96,62 +97,71 @@ impl CursorPosition {
                 cx.background_executor().timer(debounce).await;
             }
 
-            editor
-                .update(cx, |editor, cx| {
-                    cursor_position.update(cx, |cursor_position, cx| {
-                        cursor_position.selected_count = SelectionStats::default();
-                        cursor_position.selected_count.selections = editor.selections.count();
-                        match editor.mode() {
-                            editor::EditorMode::AutoHeight { .. }
-                            | editor::EditorMode::SingleLine
-                            | editor::EditorMode::Minimap { .. } => {
-                                cursor_position.position = None;
-                                cursor_position.context = None;
-                            }
-                            editor::EditorMode::Full { .. } => {
-                                let mut last_selection = None::<Selection<Point>>;
-                                let snapshot = editor.display_snapshot(cx);
-                                if snapshot.buffer_snapshot().excerpts().count() > 0 {
-                                    for selection in editor.selections.all_adjusted(&snapshot) {
-                                        let selection_summary = snapshot
-                                            .buffer_snapshot()
-                                            .text_summary_for_range::<MBTextSummary, _>(
-                                            selection.start..selection.end,
-                                        );
-                                        cursor_position.selected_count.characters +=
-                                            selection_summary.chars;
-                                        if selection.end != selection.start {
-                                            cursor_position.selected_count.lines +=
-                                                (selection.end.row - selection.start.row) as usize;
-                                            if selection.end.column != 0 {
-                                                cursor_position.selected_count.lines += 1;
-                                            }
-                                        }
-                                        if last_selection.as_ref().is_none_or(|last_selection| {
-                                            selection.id > last_selection.id
-                                        }) {
-                                            last_selection = Some(selection);
-                                        }
-                                    }
+            if let Some(editor) = editor.upgrade() {
+                cursor_position
+                    .update(cx, |cursor_position, cx| {
+                        cursor_position.refresh(&editor, cx)
+                    })
+                    .ok();
+            }
+        });
+    }
+
+    /// Reads the position and the selections from `editor`, and notifies when what this item
+    /// shows changed.
+    fn refresh(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let (position, selected_count, context) = editor.update(cx, |editor, cx| {
+            let mut selected_count = SelectionStats {
+                selections: editor.selections.count(),
+                ..SelectionStats::default()
+            };
+            match editor.mode() {
+                editor::EditorMode::AutoHeight { .. }
+                | editor::EditorMode::SingleLine
+                | editor::EditorMode::Minimap { .. } => (None, selected_count, None),
+                editor::EditorMode::Full { .. } => {
+                    let mut last_selection = None::<Selection<Point>>;
+                    let snapshot = editor.display_snapshot(cx);
+                    if snapshot.buffer_snapshot().excerpts().count() > 0 {
+                        for selection in editor.selections.all_adjusted(&snapshot) {
+                            let selection_summary = snapshot
+                                .buffer_snapshot()
+                                .text_summary_for_range::<MBTextSummary, _>(
+                                    selection.start..selection.end,
+                                );
+                            selected_count.characters += selection_summary.chars;
+                            if selection.end != selection.start {
+                                selected_count.lines +=
+                                    (selection.end.row - selection.start.row) as usize;
+                                if selection.end.column != 0 {
+                                    selected_count.lines += 1;
                                 }
-                                cursor_position.position = last_selection.map(|s| {
-                                    UserCaretPosition::at_selection_end(
-                                        &s,
-                                        snapshot.buffer_snapshot(),
-                                    )
-                                });
-                                cursor_position.context = Some(editor.focus_handle(cx));
+                            }
+                            if last_selection
+                                .as_ref()
+                                .is_none_or(|last_selection| selection.id > last_selection.id)
+                            {
+                                last_selection = Some(selection);
                             }
                         }
-
-                        cx.notify();
-                    })
-                })
-                .ok()
-                .transpose()
-                .ok()
-                .flatten();
+                    }
+                    let position = last_selection.map(|selection| {
+                        UserCaretPosition::at_selection_end(&selection, snapshot.buffer_snapshot())
+                    });
+                    (position, selected_count, Some(editor.focus_handle(cx)))
+                }
+            }
         });
+
+        if position != self.position
+            || selected_count != self.selected_count
+            || context != self.context
+        {
+            self.position = position;
+            self.selected_count = selected_count;
+            self.context = context;
+            cx.notify();
+        }
     }
 
     fn write_position(&self, text: &mut String, cx: &App) {
@@ -273,27 +283,47 @@ impl StatusItemView for CursorPosition {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = active_pane_item.and_then(|item| item.act_as::<Editor>(cx)) {
-            self._observe_active_editor = Some(cx.subscribe_in(
+            // The status bar calls this whenever the active pane notifies, every keystroke
+            // included: the same editor needs neither a new subscription nor a new position, the
+            // subscription keeps this item up to date.
+            if self
+                .active_editor
+                .as_ref()
+                .is_some_and(|(id, _)| *id == editor.entity_id())
+            {
+                return;
+            }
+            let subscription = cx.subscribe_in(
                 &editor,
                 window,
                 |cursor_position, editor, event, window, cx| match event {
-                    EditorEvent::SelectionsChanged { .. } => Self::update_position(
-                        cursor_position,
-                        editor,
-                        Some(UPDATE_DEBOUNCE),
-                        window,
-                        cx,
-                    ),
+                    EditorEvent::SelectionsChanged { .. } => {
+                        if editor.read(cx).buffer().read(cx).is_singleton() {
+                            // Events arrive after the editor's update: reading the position now
+                            // shows it in the frame of the selection change, a keystroke's,
+                            // rather than in a frame of its own after it.
+                            cursor_position.update_position = Task::ready(());
+                            cursor_position.refresh(editor, cx);
+                        } else {
+                            cursor_position.update_position(
+                                editor,
+                                Some(UPDATE_DEBOUNCE),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
                     _ => {}
                 },
-            ));
+            );
+            self.active_editor = Some((editor.entity_id(), subscription));
             self.update_position(&editor, None, window, cx);
         } else {
-            self.position = None;
-            self._observe_active_editor = None;
+            self.active_editor = None;
+            if self.position.take().is_some() {
+                cx.notify();
+            }
         }
-
-        cx.notify();
     }
 
     fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
