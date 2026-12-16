@@ -1,0 +1,133 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# The IME mirror's textarea follows the caret, so that an input method shows its candidate
+# window next to the caret rather than at the page's top left corner. GPUI reports the caret
+# during its frame; the element moves at the end of the animation frame, and only when the caret
+# moved, so that no style write lands between two reads of the page's layout. The element takes
+# no pointer events, once on the caret. To propose upstream.
+#
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
+diff --git a/crates/gpui_platform_web/src/ime_mirror.rs b/crates/gpui_platform_web/src/ime_mirror.rs
+index 5cb08b5a..b4dbd4e4 100644
+--- a/crates/gpui_platform_web/src/ime_mirror.rs
++++ b/crates/gpui_platform_web/src/ime_mirror.rs
+@@ -81,6 +81,10 @@ pub(crate) struct ImeMirror {
+     /// selection has moved; a rejected import means no import is coming,
+     /// so the next sync must reassert the app's state instead of waiting.
+     selection_import_rejected: Cell<bool>,
++    /// Where the element sits, on the caret (left, top and height in the page's CSS pixels), as
++    /// last written, and as GPUI last reported it, to write at the end of the animation frame.
++    caret: Cell<Option<(f64, f64, f64)>>,
++    pending_caret: Cell<Option<(f64, f64, f64)>>,
+ }
+ 
+ impl ImeMirror {
+@@ -104,6 +108,8 @@ impl ImeMirror {
+         style.set_property("width", "1px").ok();
+         style.set_property("height", "1px").ok();
+         style.set_property("opacity", "0").ok();
++        // Once on the caret, the element must not take the pointer's events from the canvas.
++        style.set_property("pointer-events", "none").ok();
+         // Android Chrome zooms the visual viewport onto a focused text input
+         // whose font is smaller than 16px; with page zoom disabled the user
+         // can never zoom back out, so keep the hidden IME input at 16px.
+@@ -129,6 +135,8 @@ impl ImeMirror {
+             window_hint: Cell::new(0),
+             sync_scheduled: Cell::new(false),
+             selection_import_rejected: Cell::new(false),
++            caret: Cell::new(None),
++            pending_caret: Cell::new(None),
+         };
+         // Until an input handler asks otherwise, the element is an IME
+         // conduit, not a form field: browser-side text assistance would
+@@ -137,6 +145,30 @@ impl ImeMirror {
+         Ok(this)
+     }
+ 
++    /// Remembers where the caret is, in the page's CSS pixels, for [`Self::write_caret`].
++    pub(crate) fn set_caret(&self, left: f64, top: f64, height: f64) {
++        self.pending_caret.set(Some((left, top, height)));
++    }
++
++    /// Moves the element onto the caret, so that an input method shows its candidates next to
++    /// it rather than at the page's top left corner. Called at the end of an animation frame, after
++    /// GPUI's frame has read the page's layout, and writes only when the caret moved: a style
++    /// write between two reads of the layout would make the browser compute it again.
++    pub(crate) fn write_caret(&self) {
++        let Some(caret) = self.pending_caret.take() else {
++            return;
++        };
++        if self.caret.get() == Some(caret) {
++            return;
++        }
++        self.caret.set(Some(caret));
++        let (left, top, height) = caret;
++        let style = self.element.style();
++        style.set_property("left", &format!("{left}px")).ok();
++        style.set_property("top", &format!("{top}px")).ok();
++        style.set_property("height", &format!("{height}px")).ok();
++    }
++
+     /// Maps a [`TextInputConfiguration`] onto the element's text-assistance
+     /// attributes. Callers must only invoke this on actual configuration
+     /// changes (GPUI diffs before forwarding): mutating the focused element
+diff --git a/crates/gpui_platform_web/src/viewport.rs b/crates/gpui_platform_web/src/viewport.rs
+index fad0e2c0..0d38c8f6 100644
+--- a/crates/gpui_platform_web/src/viewport.rs
++++ b/crates/gpui_platform_web/src/viewport.rs
+@@ -11,6 +11,8 @@ pub(crate) struct WebViewport {
+     safe_area_probes: [web_sys::HtmlElement; 4],
+     pub(crate) visible_bounds: Bounds<Pixels>,
+     pub(crate) insets: WindowInsets,
++    /// The canvas's top left corner in the page's CSS pixels, as of the last update.
++    pub(crate) canvas_origin: (f64, f64),
+     held_layout: Option<HeldLayout>,
+ }
+ 
+@@ -49,6 +51,7 @@ impl WebViewport {
+             safe_area_probes: [top?, right?, bottom?, left?],
+             visible_bounds: Bounds::default(),
+             insets: WindowInsets::default(),
++            canvas_origin: (0., 0.),
+             held_layout: None,
+         };
+         let body = document
+@@ -139,6 +142,7 @@ impl WebViewport {
+         let changed = self.visible_bounds != visible_bounds || self.insets != insets;
+         self.visible_bounds = visible_bounds;
+         self.insets = insets;
++        self.canvas_origin = (canvas_bounds.left(), canvas_bounds.top());
+         Ok(changed)
+     }
+ 
+diff --git a/crates/gpui_platform_web/src/window.rs b/crates/gpui_platform_web/src/window.rs
+index 01b0374f..ab408118 100644
+--- a/crates/gpui_platform_web/src/window.rs
++++ b/crates/gpui_platform_web/src/window.rs
+@@ -467,6 +467,7 @@ impl WebWindowInner {
+                     })
+                 },
+             );
++            this.ime_mirror.write_caret();
+         });
+ 
+         let js_func: js_sys::Function =
+@@ -1033,7 +1034,15 @@ impl PlatformWindow for WebWindow {
+         self.inner.state.borrow().renderer.gpu_specs()
+     }
+ 
+-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
++    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
++        // GPUI reports the caret during its frame: the element moves at the frame's end.
++        let (left, top) = self.inner.viewport.borrow().canvas_origin;
++        self.inner.ime_mirror.set_caret(
++            left + f64::from(f32::from(bounds.origin.x)),
++            top + f64::from(f32::from(bounds.origin.y)),
++            f64::from(f32::from(bounds.size.height)),
++        );
++    }
+ 
+     fn request_decorations(&self, _decorations: WindowDecorations) {}
+ 
