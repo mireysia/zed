@@ -1927,7 +1927,12 @@ impl Editor {
         display_snapshot: &DisplaySnapshot,
         cx: &mut Context<Editor>,
     ) {
-        if !self.mode.is_full() {
+        // Only while they show: every scroll and every edit refreshes them, and each change drew
+        // another frame of the whole window, for headers that sticky scroll, off by default,
+        // never paints.
+        if !self.mode.is_full() || !EditorSettings::get_global(cx).sticky_scroll.enabled {
+            self.sticky_headers = None;
+            self.sticky_headers_task = Task::ready(());
             return;
         }
         let multi_buffer = display_snapshot.buffer_snapshot().clone();
@@ -10415,6 +10420,10 @@ impl Editor {
 
         let old_cursor_shape = self.cursor_shape;
         let old_breadcrumbs_visible = self.breadcrumbs_visible();
+        if EditorSettings::get_global(cx).sticky_scroll.enabled != self.sticky_headers.is_some() {
+            let snapshot = self.snapshot(window, cx);
+            self.refresh_sticky_headers(&snapshot.display_snapshot, cx);
+        }
 
         {
             let editor_settings = EditorSettings::get_global(cx);
