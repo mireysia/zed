@@ -6,9 +6,12 @@ const { readFileSync } = require("node:fs");
 // Only ever typed into the page's password field: never printed.
 const token = readFileSync("/run/secrets/zed-token", "utf8").trim();
 
-/** Opens the page and types the access token, which starts the pre-test. */
+/**
+ * Opens the page and types the access token, which starts the pre-test. The page reflects what
+ * the canvas draws, for these tests, only when its address asks for it (`reflect=1`).
+ */
 async function submitToken(page) {
-    await page.goto("/?backend=webgl");
+    await page.goto("/?backend=webgl&reflect=1");
     const status = page.locator("#status");
     await expect(status).toHaveAttribute("data-state", "token");
     await page.locator("#token").fill(token);

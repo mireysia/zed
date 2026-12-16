@@ -416,7 +416,8 @@ project panel on the left (directories first, a click folds or unfolds one) and 
 the top, matched as the file finder matches (`fuzzy_nucleo`, at most 100 results, each keystroke
 cancelling the search before). `?view=gallery` shows E13's component gallery instead.
 
-The canvas draws them; the page reflects what they draw, for tests, in hidden lists:
+The canvas draws them; the page reflects what they draw, for tests, in hidden lists, when its
+address asks for it with `?reflect=1` (the tests do; a person using the client needs none of it):
 
 - `#project-panel-rows`: the rows the panel draws (`data-path`, `data-dir`, `data-expanded`,
   `data-depth`, `data-top`), with the list's `data-left`, `data-width`, `data-row-height`, and
@@ -463,7 +464,7 @@ The status bar shows `Restricted Mode` until the user trusts the workspace from 
 until then, the server starts no language server for it. Once trusted, rust-analyzer starts on
 the server, and its completions, diagnostics and hovers reach the editor.
 
-The page reflects what the editor shows, a little after it changes (50 ms):
+The page reflects what the editor shows, a little after it changes (50 ms), with `?reflect=1`:
 
 - `#editor`: the file (`data-path`), `data-dirty`, `data-language`, `data-highlighted` (its
   grammar loaded and its text parsed), `data-cursor` (`row:column`, from 1), `data-selections`,
@@ -520,7 +521,7 @@ only from a terminal that a person opened and that has the focus (64 KiB at most
 final line break), only `http` and `https` links open (`file://` ones are refused), and a link
 whose shown text isn't its target (OSC 8) asks first; a toast tells the user each decision.
 
-The page reflects, a little after they change (50 ms):
+The page reflects, a little after they change (50 ms), with `?reflect=1`:
 
 - E17's `#editor*` lists, for the workspace's active editor, and `#worktree-trust`, whose
   `data-asking` says whether the workspace's trust dialog is open (Enter trusts);
