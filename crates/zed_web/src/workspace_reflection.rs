@@ -32,6 +32,8 @@ use crate::page;
 
 /// How long the reflection waits after a change, so that a burst of keystrokes reflects once.
 const REFLECTION_DELAY: Duration = Duration::from_millis(50);
+/// How many reflections follow one another while the project panel drew no row yet: 5 s.
+const PANEL_ROWS_RETRIES: u32 = 100;
 /// The most lines that the reflection lists: more than a window shows.
 const MAX_REFLECTED_LINES: usize = 200;
 
@@ -67,6 +69,8 @@ pub struct WorkspaceReflection {
     reflection_after_draw_pending: bool,
     buffers: HashMap<EntityId, BufferTimes>,
     reflection: Option<Task<()>>,
+    /// The reflections that followed one another while the project panel drew no row.
+    panel_rows_retries: u32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -124,6 +128,7 @@ impl WorkspaceReflection {
             reflection_after_draw_pending: false,
             buffers: HashMap::new(),
             reflection: None,
+            panel_rows_retries: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -334,7 +339,24 @@ impl WorkspaceReflection {
                 let finder_open = this.workspace.upgrade().is_some_and(|workspace| {
                     workspace.read(cx).active_modal::<FileFinder>(cx).is_some()
                 });
-                if finder_open {
+                // The panel's rows are known once it drew them, which notifies nothing either: until
+                // then, such as while the trust dialog opens with the workspace, again a little
+                // later, for a while.
+                let panel_rows_pending = this.workspace.upgrade().is_some_and(|workspace| {
+                    workspace
+                        .read(cx)
+                        .panel::<ProjectPanel>(cx)
+                        .is_some_and(|panel| panel.read(cx).drawn_entries().is_empty())
+                });
+                if !panel_rows_pending {
+                    this.panel_rows_retries = 0;
+                }
+                let retry_panel_rows =
+                    panel_rows_pending && this.panel_rows_retries < PANEL_ROWS_RETRIES;
+                if retry_panel_rows {
+                    this.panel_rows_retries += 1;
+                }
+                if finder_open || retry_panel_rows {
                     this.schedule_reflection(window, cx);
                 }
             })
