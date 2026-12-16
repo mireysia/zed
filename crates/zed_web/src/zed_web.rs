@@ -290,7 +290,14 @@ pub fn open_window(
     connection: Option<Entity<connection::ServerConnection>>,
     cx: &mut App,
 ) {
-    cx.open_window(WindowOptions::default(), move |window, cx| {
+    let options = WindowOptions {
+        // A page without the focus may still be watched, while its developer tools have the
+        // focus or on a second screen: it keeps the display's rate rather than 30 frames per
+        // second. The browser itself stops the animation frames of a hidden page.
+        inactive_frame_interval: None,
+        ..WindowOptions::default()
+    };
+    cx.open_window(options, move |window, cx| {
         #[cfg(target_family = "wasm")]
         window.on_next_frame(|_, _| mark_startup("zed:first-frame"));
         cx.new(|cx| connection::WebClientWindow::new(view, connection, window, cx))
