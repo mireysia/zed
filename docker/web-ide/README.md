@@ -400,12 +400,15 @@ By hand:
 - `./dev.sh degrade`: write down `data-connected-ms`, then `./dev.sh restore`;
 - Firefox and Safari.
 
-`./dev.sh e2e` runs two more tests. It first runs `wt-client handshake`, and passes the number of
-entries it counted to the tests (`ZED_WEB_E2E_ENTRIES`): the reference is the same scan, on the
+`./dev.sh e2e` runs three more tests. It first runs `wt-client handshake`, and passes the number
+of entries it counted to the tests (`ZED_WEB_E2E_ENTRIES`): the reference is the same scan, on the
 same server.
 
 - connection: after the pre-test, `data-connection` becomes `connected`, `data-worktree` `repo`,
   and `data-entries` the number `wt-client` counted;
+- workers: once a background task ran, the page has two web workers at most, whatever the
+  container's cores: the multithreaded client caps GPUI's workers at two (P2b.4), the
+  single-threaded one starts none. The test prints both numbers;
 - take-over: a second page takes the server over; the first one stops with the take-over reason,
   and the second one is still connected 5 s later.
 

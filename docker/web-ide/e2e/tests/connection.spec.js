@@ -25,6 +25,24 @@ test("connects to the workspace and counts the entries of its worktree", async (
     await report(status);
 });
 
+// GPUI's dispatcher starts a web worker per logical core, unless the application caps them: the
+// multithreaded client caps them at two (crates/zed_web/src/zed_web.rs), whatever the cores of
+// the machine. The single-threaded client starts none.
+test("runs background tasks on two web workers at most", async ({ page }) => {
+    const status = await submitToken(page);
+    await expect(status).toHaveAttribute("data-connection", "connected", { timeout: 90_000 });
+    // Once a background task ran: on a worker, when the client has them.
+    await page.waitForFunction(
+        () => performance.getEntriesByName("zed:background-ready").length > 0,
+        null,
+        { timeout: 30_000 },
+    );
+    const cores = await page.evaluate(() => navigator.hardwareConcurrency);
+    const workers = page.workers().length;
+    console.log(`  ${workers} web workers, ${cores} logical cores`);
+    expect(workers).toBeLessThanOrEqual(2);
+});
+
 test("a tab taken over by another stops instead of taking the server back", async ({
     context,
 }) => {
