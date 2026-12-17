@@ -1,0 +1,65 @@
+# gpui 66c3bc717f3930b216031296cecaadd5b5f78767
+#
+# GPUI's web dispatcher starts at most as many workers as `set_max_background_threads` allows,
+# instead of always one per logical core (`navigator.hardwareConcurrency`, 12 on an M4 Pro): each
+# worker keeps a stack, thread-local storage and its own instance of each grammar it links, in a
+# memory that never shrinks, and the web client's background work doesn't gain from that many.
+# The function, rather than a parameter of WebPlatform's constructors, leaves every line that the
+# single-threaded build compiles where it was, so that its module stays the same byte for byte.
+# To propose upstream.
+#
+# Applied by script/build-web to a copy of GPUI at the revision Zed pins, after the patches
+# numbered before it (script/lib/wasm-patches.sh), in both the single-threaded and the
+# multithreaded builds; native builds and plain cargo checks for wasm never see it.
+diff --git a/crates/gpui_platform_web/src/dispatcher.rs b/crates/gpui_platform_web/src/dispatcher.rs
+index 528c195..3eb74a3 100644
+--- a/crates/gpui_platform_web/src/dispatcher.rs
++++ b/crates/gpui_platform_web/src/dispatcher.rs
+@@ -181,10 +181,10 @@ impl WebDispatcher {
+ 
+         #[cfg(feature = "multithreaded")]
+         let background_threads = if supports_threads {
+-            let thread_count = browser_window
+-                .navigator()
+-                .hardware_concurrency()
+-                .max(MIN_BACKGROUND_THREADS as f64) as usize;
++            // One per logical core, no more than `set_max_background_threads` allows, two at least.
++            let thread_count = (browser_window.navigator().hardware_concurrency() as usize)
++                .min(MAX_BACKGROUND_THREADS.load(std::sync::atomic::Ordering::Relaxed))
++                .max(MIN_BACKGROUND_THREADS);
+ 
+             // TODO-Wasm: Is it bad to have web workers blocking for a long time like this?
+             (0..thread_count)
+@@ -498,3 +498,19 @@ impl MessageLoop {
+         Ok(())
+     }
+ }
++
++/// The most workers that a dispatcher starts: see `set_max_background_threads`.
++#[cfg(feature = "multithreaded")]
++static MAX_BACKGROUND_THREADS: std::sync::atomic::AtomicUsize =
++    std::sync::atomic::AtomicUsize::new(usize::MAX);
++
++/// Caps the number of web workers that the dispatcher of a platform made afterwards starts for
++/// background tasks. By default it starts one per logical core (`navigator.hardwareConcurrency`),
++/// and never fewer than two, whatever the cap. Each worker keeps its own stack, its thread-local
++/// storage and whatever it sets up for itself, such as its own instance of a WebAssembly module
++/// that it links, in a memory that never shrinks; an application whose background work doesn't
++/// split across that many workers pays for them and gains nothing.
++#[cfg(feature = "multithreaded")]
++pub fn set_max_background_threads(max_background_threads: usize) {
++    MAX_BACKGROUND_THREADS.store(max_background_threads, std::sync::atomic::Ordering::Relaxed);
++}
+diff --git a/crates/gpui_platform_web/src/gpui_platform_web.rs b/crates/gpui_platform_web/src/gpui_platform_web.rs
+index f74cc3d..fad41e4 100644
+--- a/crates/gpui_platform_web/src/gpui_platform_web.rs
++++ b/crates/gpui_platform_web/src/gpui_platform_web.rs
+@@ -38,6 +38,8 @@ mod window;
+ 
+ #[cfg(target_family = "wasm")]
+ pub use dispatcher::WebDispatcher;
++#[cfg(all(target_family = "wasm", feature = "multithreaded"))]
++pub use dispatcher::set_max_background_threads;
+ #[cfg(target_family = "wasm")]
+ pub use display::WebDisplay;
+ #[cfg(target_family = "wasm")]

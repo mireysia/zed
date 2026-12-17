@@ -54,10 +54,10 @@ pub fn start(options: wasm_bindgen::JsValue) -> Result<(), wasm_bindgen::JsValue
     // every emoji it shapes. Desktop Zed logs at the info level by default.
     log::set_max_level(log::LevelFilter::Info);
     #[cfg(feature = "multithreaded")]
+    gpui_platform_web::set_max_background_threads(MAX_BACKGROUND_THREADS);
+    #[cfg(feature = "multithreaded")]
     match options.worker_script_url() {
-        // GPUI's dispatcher spawns its workers with `wasm_thread::Builder::new()`, which starts
-        // from this default. Without it, wasm_thread would build a `blob:` script with `eval`,
-        // which the page's content security policy refuses.
+        // GPUI's workers start from this default, not from a `blob:` script that the CSP refuses.
         Some(url) => wasm_thread::Builder::empty()
             .worker_script_url(url.to_string())
             .set_default(),
@@ -393,6 +393,18 @@ impl Render for HelloZed {
             )
     }
 }
+
+/// The most web workers that GPUI starts for background tasks, instead of one per logical core.
+/// More workers make nothing that the client does faster: the file finder's search splits into
+/// batches, but its workers then wait for one another in the allocator's lock (on buck2, a
+/// keystroke's search takes 23 ms at the 95th percentile with 2 workers, 28 with 4 and 59 with
+/// 12), and opening a large file starts parses that, past two workers, run at once, each slower
+/// and each with a tree of its own (gui_snapshots.rs: highlighted in 354 ms with 2 workers, 454
+/// with 3 or 4). Each worker also keeps its stack, its thread-local storage and its own copy of
+/// each grammar it links, in a memory that never shrinks. Declared here, after the rest, so that
+/// no line that the single-threaded build compiles moves: its panics and logs keep their lines.
+#[cfg(all(target_family = "wasm", feature = "multithreaded"))]
+const MAX_BACKGROUND_THREADS: usize = 2;
 
 #[cfg(test)]
 mod tests {
